@@ -119,6 +119,22 @@ func New(ctx context.Context, log *slog.Logger, o Options) (*Sim, error) {
 	}
 	blocks := (cfg.Threads + consumers) * 2
 
+	// A retention is given to the tables this run creates, and only to
+	// those: a table that is already there may hold someone's data.
+	retention, err := cfg.retention()
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case retention == 0:
+	case s.mode != modeNative || !cfg.CreateTables:
+		log.Warn("otelsim.retention has no effect on this run: it is given to the tables that create_tables creates, over native inserts", "retention", cfg.Retention)
+		retention = 0
+	case now.Sub(time.Unix(m.Start, 0)) > retention:
+		log.Warn("the backfill starts further back than otelsim.retention: ClickHouse deletes rows older than the retention",
+			"backfill_from", time.Unix(m.Start, 0).UTC().Format(time.RFC3339), "retention", cfg.Retention)
+	}
+
 	var schema *sink.Schema
 	if s.mode == modeNative {
 		if schema, err = sink.OpenSchema(ctx, &s.opts.Insert.ClickHouse); err != nil {
@@ -136,8 +152,14 @@ func New(ctx context.Context, log *slog.Logger, o Options) (*Sim, error) {
 		layout := sink.DefaultLayout(t)
 		if schema != nil {
 			if cfg.CreateTables {
-				if err := schema.Create(ctx, t, name); err != nil {
+				existed, err := schema.Create(ctx, t, name, retention)
+				if err != nil {
 					return nil, err
+				}
+				if existed && retention > 0 {
+					if err := s.checkRetention(ctx, schema, t, name, retention); err != nil {
+						return nil, err
+					}
 				}
 			}
 			if layout, err = schema.Layout(ctx, t, name); err != nil {
@@ -171,6 +193,28 @@ func New(ctx context.Context, log *slog.Logger, o Options) (*Sim, error) {
 		"tables", strings.Join(names, ","),
 	)
 	return s, nil
+}
+
+// checkRetention says so when a table that was already there does not have
+// the retention the configuration asks for, and how to give it that. The
+// table is left as it is.
+func (s *Sim) checkRetention(ctx context.Context, schema *sink.Schema, t sink.Table, name string, retention time.Duration) error {
+	have, err := schema.TableTTL(ctx, name)
+	if err != nil {
+		return err
+	}
+	want := sink.TTL(t, retention)
+	if sink.SameTTL(have, want) {
+		return nil
+	}
+	if have == "" {
+		have = "none"
+	}
+	table := sink.QuoteTable(s.opts.Insert.ClickHouse.Database, name)
+	s.log.Warn("the table already exists and keeps its own retention: otelsim.retention is only given to tables this run creates",
+		"table", table, "table_ttl", have, "retention", s.cfg.Retention,
+		"to_change_it", "ALTER TABLE "+table+" MODIFY TTL "+want)
+	return nil
 }
 
 func catalogVersions(cat *catalog.Catalog) string {

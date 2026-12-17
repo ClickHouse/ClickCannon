@@ -52,4 +52,5 @@ runloop.sh
 !internal/otelsim/**/*.yaml
 !internal/otelsim/**/*.sql
 !otelsim.default.yaml
+!docker/**/*.yaml
 /otelsim-sync

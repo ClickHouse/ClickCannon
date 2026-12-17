@@ -13,10 +13,13 @@ package otelsim
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
+	"strings"
 	"time"
 
 	"clickcannon/internal/otelsim/sink"
+	"clickcannon/internal/otelsim/world"
 )
 
 // Config is the otelsim section of ClickCannon's configuration.
@@ -45,6 +48,13 @@ type Config struct {
 	// CreateTables has the database and the tables created if they do not
 	// exist, with ClickStack's definitions. Native inserts only.
 	CreateTables bool `yaml:"create_tables"`
+
+	// Retention is how long ClickHouse keeps the rows of a table that
+	// create_tables creates, such as "7d" or "36h": the table is given a TTL
+	// on its timestamp, and drops a day once the day's last row is that old.
+	// Empty or "0" keeps rows for good. A table that already exists keeps the
+	// retention it has. Native inserts only.
+	Retention string `yaml:"retention"`
 
 	// Tables names the tables to insert into. Native inserts only.
 	Tables TablesConfig `yaml:"tables"`
@@ -139,6 +149,9 @@ func (c *Config) Validate() error {
 	if c.DrainTimeout < 0 {
 		return errors.New("drain_timeout must not be negative")
 	}
+	if _, err := c.retention(); err != nil {
+		return err
+	}
 	seen := map[string]sink.Table{}
 	for _, t := range sink.Tables {
 		name := c.Tables.name(t)
@@ -151,6 +164,19 @@ func (c *Config) Validate() error {
 		seen[name] = t
 	}
 	return nil
+}
+
+// retention returns the retention as a duration, zero for none.
+func (c *Config) retention() (time.Duration, error) {
+	r := strings.TrimSpace(c.Retention)
+	if r == "" || r == "0" {
+		return 0, nil
+	}
+	d, err := world.ParseDuration(r)
+	if err != nil || d <= 0 || d%time.Second != 0 {
+		return 0, fmt.Errorf(`retention %q is not a duration such as "7d" or "36h"`, c.Retention)
+	}
+	return d, nil
 }
 
 // withDefaults returns the section with its unset tunables filled in.

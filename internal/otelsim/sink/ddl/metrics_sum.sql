@@ -1,7 +1,8 @@
 -- The otel_metrics_sum table, as ClickStack creates it (the schema for ClickHouse
 -- versions without full-text indexes, which every version can create),
 -- without its TTL: generated data is often backfilled, and a TTL would
--- delete it. {{table}} is replaced by the quoted table name.
+-- delete it. {{table}} is replaced by the quoted table name, and the
+-- {{ttl}} line by a TTL clause when otelsim.retention asks for one.
 CREATE TABLE IF NOT EXISTS {{table}}
 (
     `ResourceAttributes` Map(LowCardinality(String), String) CODEC(ZSTD(3)),
@@ -38,4 +39,5 @@ CREATE TABLE IF NOT EXISTS {{table}}
 ENGINE = MergeTree
 PARTITION BY toDate(TimeUnix)
 ORDER BY (ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix)
+{{ttl}}
 SETTINGS ttl_only_drop_parts = 1

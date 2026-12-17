@@ -1,0 +1,46 @@
+# The configuration the otelsim image runs with: see "Docker" in
+# docs/otelsim/README.md. What a deployment has to choose comes from the
+# environment, and only CLICKHOUSE_ADDRESS has no default.
+#
+# For anything that is not here (the OTLP sink, for one), mount a file of
+# your own over this one: /etc/clickcannon/config.yaml.
+
+app:
+  name: otelsim
+  log_to_console: true
+  log_level: ${OTELSIM_LOG_LEVEL:-info}
+
+otelsim:
+  enabled: true
+  # What to simulate. The image's spec takes its own settings from the
+  # environment (OTELSIM_RPS, OTELSIM_INTERVAL, ...); to use a spec of your
+  # own, mount it and name it here.
+  spec: "${OTELSIM_SPEC:-/etc/clickcannon/spec.yaml}"
+  # Generator threads: 0 means four, or the number of CPUs if that is less.
+  threads: ${OTELSIM_THREADS:-0}
+  # Create the database and the tables if they are missing, and have
+  # ClickHouse delete rows older than the retention ("0" keeps them for good).
+  # A table that is already there is left as it is.
+  create_tables: ${OTELSIM_CREATE_TABLES:-true}
+  retention: "${OTELSIM_RETENTION:-7d}"
+  tables:
+    logs: "${OTELSIM_TABLE_LOGS:-otel_logs}"
+    traces: "${OTELSIM_TABLE_TRACES:-otel_traces}"
+    metrics_gauge: "${OTELSIM_TABLE_METRICS_GAUGE:-otel_metrics_gauge}"
+    metrics_sum: "${OTELSIM_TABLE_METRICS_SUM:-otel_metrics_sum}"
+    metrics_histogram: "${OTELSIM_TABLE_METRICS_HISTOGRAM:-otel_metrics_histogram}"
+
+insert:
+  enabled: true
+  # Connections per table, and the most rows one INSERT carries.
+  threads: ${OTELSIM_INSERT_THREADS:-4}
+  batch_size: ${OTELSIM_INSERT_BATCH_SIZE:-100000}
+  clickhouse:
+    # host:port of the native protocol: 9440 with TLS (ClickHouse Cloud),
+    # 9000 without.
+    address: "${CLICKHOUSE_ADDRESS}"
+    secure: ${CLICKHOUSE_SECURE:-true}
+    user: "${CLICKHOUSE_USER:-default}"
+    password: "${CLICKHOUSE_PASSWORD:-}"
+    database: "${CLICKHOUSE_DATABASE:-otelsim}"
+    compression: lz4

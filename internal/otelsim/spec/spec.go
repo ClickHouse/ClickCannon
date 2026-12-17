@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"clickcannon/internal/envsubst"
 	"clickcannon/internal/otelsim/catalog"
 	"clickcannon/internal/otelsim/world"
 
@@ -123,11 +124,15 @@ func New() *Spec {
 	}
 }
 
-// Load reads a spec file.
+// Load reads a spec file. References to environment variables in it,
+// ${NAME} and ${NAME:-default}, are replaced first (see package envsubst).
 func Load(path string) (*Spec, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
+	}
+	if data, err = envsubst.Expand(data, os.LookupEnv); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	s, err := Parse(data)
 	if err != nil {
@@ -178,7 +183,7 @@ func (s *Spec) Validate() error {
 	if d, err := s.backfill(); err != nil {
 		return err
 	} else if d > 0 && d < s.Time.Interval {
-		// The window is aligned to the interval: it would be empty.
+		// The window is a whole number of intervals long: it would be empty.
 		return fmt.Errorf("spec: time.backfill %q is shorter than time.interval (%s); the shortest backfill is one interval, and \"0\" is none", s.Time.Backfill, s.Time.Interval)
 	}
 	if s.Time.End != "" {
@@ -229,8 +234,15 @@ func (s *Spec) backfill() (time.Duration, error) {
 	return d, nil
 }
 
-// Window returns the backfill window [start, end). Both are aligned to the
-// metric interval. When time.end is not set, end is now.
+// Window returns the backfill window [start, end), in whole seconds. Its
+// length is a whole number of metric intervals. When time.end is not set,
+// end is now.
+//
+// The end is the second it is given and not the start of a metric interval:
+// a live run begins there, and a run that takes over from another (a
+// container that was restarted) must not begin before the other stopped, or
+// it would write the other's last seconds again. Metric report times do not
+// depend on it: they are fixed in absolute time.
 func (s *Spec) Window(now time.Time) (start, end time.Time, err error) {
 	end = now.UTC()
 	if s.Time.End != "" {
@@ -239,7 +251,7 @@ func (s *Spec) Window(now time.Time) (start, end time.Time, err error) {
 		}
 		end = end.UTC()
 	}
-	end = end.Truncate(s.Time.Interval)
+	end = end.Truncate(time.Second)
 	d, err := s.backfill()
 	if err != nil {
 		return time.Time{}, time.Time{}, err

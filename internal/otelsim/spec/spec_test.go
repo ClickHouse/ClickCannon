@@ -183,19 +183,37 @@ units:
 func TestWindow(t *testing.T) {
 	s := New()
 	s.Time.Backfill = "7d"
-	now := time.Date(2026, 3, 11, 12, 34, 56, 0, time.UTC)
+	// The window ends on the second it is asked for, not on a whole interval
+	// before it: a run that takes over from another starts where the clock
+	// is, after everything the other wrote.
+	now := time.Date(2026, 3, 11, 12, 34, 56, 789e6, time.UTC)
 	start, end, err := s.Window(now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !end.Equal(time.Date(2026, 3, 11, 12, 34, 0, 0, time.UTC)) || end.Sub(start) != 7*24*time.Hour {
+	if !end.Equal(time.Date(2026, 3, 11, 12, 34, 56, 0, time.UTC)) || end.Sub(start) != 7*24*time.Hour {
 		t.Errorf("window = %v .. %v", start, end)
 	}
-	s.Time.End = "2026-01-01T00:00:00Z"
+	// Its length is a whole number of intervals.
+	s.Time.Backfill = "150s"
+	if start, end, _ = s.Window(now); end.Sub(start) != 2*time.Minute {
+		t.Errorf("a backfill of 150s with an interval of 1m gives %v", end.Sub(start))
+	}
 	s.Time.Backfill = "0"
+	if start, end, _ = s.Window(now); !start.Equal(end) || !end.Equal(now.Truncate(time.Second)) {
+		t.Errorf("no backfill: window = %v .. %v", start, end)
+	}
+	// An end that is given is kept, to the second.
+	s.Time.End = "2026-01-01T00:00:00Z"
 	start, end, _ = s.Window(now)
-	if !start.Equal(end) || end.Year() != 2026 || end.Month() != 1 {
+	if !start.Equal(end) || !end.Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Errorf("fixed window = %v .. %v", start, end)
+	}
+	s.Time.End = "2026-01-01T02:00:42.5+02:00"
+	s.Time.Backfill = "1h"
+	start, end, _ = s.Window(now)
+	if !end.Equal(time.Date(2026, 1, 1, 0, 0, 42, 0, time.UTC)) || end.Sub(start) != time.Hour || end.Location() != time.UTC {
+		t.Errorf("fixed window with an end between intervals = %v .. %v", start, end)
 	}
 }
 

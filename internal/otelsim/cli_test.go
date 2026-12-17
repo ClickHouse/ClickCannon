@@ -320,6 +320,19 @@ func TestCLIUpgrade(t *testing.T) {
 		t.Error("upgrade changed a spec that was up to date")
 	}
 
+	// A spec that takes values from the environment is not rewritten: the
+	// references would be lost.
+	templated := filepath.Join(dir, "templated.yaml")
+	if err := os.WriteFile(templated, []byte("version: 1\nload:\n  rps: ${OTELSIM_RPS:-5}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errb := cli("upgrade", templated); code != 1 || !strings.Contains(errb, "takes values from the environment") {
+		t.Errorf("upgrade of a spec with references: exit %d, stderr %q", code, errb)
+	}
+	if got, _ := os.ReadFile(templated); !strings.Contains(string(got), "${OTELSIM_RPS:-5}") {
+		t.Error("upgrade rewrote a spec with references")
+	}
+
 	// A spec that says only what it changes, as one written against an
 	// older catalog would: units, a metric and an event are missing.
 	var evUnit, evOff, evAdded string

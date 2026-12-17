@@ -126,9 +126,10 @@ time:
 ```
 
 The backfill is written as fast as the sink accepts it. Set `end` together
-with a `seed` to regenerate exactly the same data later. The window starts
-and ends on a whole `interval`, so the shortest backfill is one interval; a
-shorter one is refused.
+with a `seed` to regenerate exactly the same data later. The window ends on
+the second that `end` names, or the current one, and is a whole number of
+`interval`s long, so the shortest backfill is one interval; a shorter one is
+refused.
 
 ### Load
 
@@ -267,6 +268,7 @@ spec. Every option is documented in [example.yaml](../../example.yaml).
 | `threads` | 4 (or the CPU count if less) | generator threads; the data does not depend on it |
 | `block_rows` | 8192 | rows collected per table before they are handed to the sink |
 | `create_tables` | `false` | create the database and tables if missing (native only) |
+| `retention` | none | how long ClickHouse keeps the rows of the tables `create_tables` creates, such as `7d` (native only) |
 | `tables.*` | `otel_logs`, `otel_traces`, `otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_histogram` | table names (native only) |
 | `live.lag` | `2s` | how far behind the clock live data is written |
 | `live.flush_interval` | `1s` | how often live rows are handed to the sink |
@@ -283,13 +285,34 @@ With `insert.enabled: true` the rows go straight into ClickHouse over the
 native protocol, as in the quick start. The tables are ClickStack's (which
 are also the OpenTelemetry Collector's ClickHouse exporter's): one for logs,
 one for traces and one each for gauges, sums and histograms.
-`create_tables: true` creates them, without a TTL, since backfilled data
-would otherwise expire. Existing tables are used as they are; otelsim reads
-each table's column types first and stops with an explanation if a table
-cannot hold the data.
+`create_tables: true` creates them. Existing tables are used as they are;
+otelsim reads each table's column types first and stops with an explanation
+if a table cannot hold the data.
 
 Each of the five tables has its own queue and its own set of insert
 workers: `insert.threads: 4` means four connections per table.
+
+The tables that `create_tables` creates keep their rows for good, since
+backfilled data would otherwise expire, unless `retention` says how long to
+keep them:
+
+```yaml
+otelsim:
+  create_tables: true
+  retention: 7d           # or 36h, 90m; left out or "0", rows are kept for good
+```
+
+Each table then gets a TTL on its timestamp, and ClickHouse deletes data as
+it passes that age. It deletes a part at a time and the tables are
+partitioned by day, so rows can stay up to a day or so longer.
+
+- Only tables that a run creates get the retention. A table that already
+  exists keeps what it has: if that differs, the run logs a warning with the
+  table's own TTL and the statement that would change it
+  (`ALTER TABLE ... MODIFY TTL ...`), for you to run if that is what you
+  want.
+- A backfill that starts further back than the retention writes rows that
+  ClickHouse then deletes. The run warns about that as well.
 
 ### Over OTLP
 
@@ -342,6 +365,11 @@ A run does not look at what the tables already hold:
   twice.
 - To continue an earlier run without overlap, start with `time.backfill` set
   to the length of the gap (or `0` for live only).
+- A live run starts at the current second, and a second is only written once
+  it is over. A run with `time.backfill: 0` that starts after another has
+  stopped therefore writes nothing the other wrote; the time in between
+  stays empty. In the same way a run whose `time.end` is the second a live
+  run started at stops exactly where that one begins.
 - Cumulative counters start at zero when a run starts, as they do when the
   process they describe restarts.
 - Traces that are still in flight when the backfill window ends are written
@@ -376,6 +404,163 @@ of the wall clock or of scheduling. The seed is `seed` in the spec, else
 `app.seed`, else ClickCannon's run id (different every run). With a seed and
 `time.end` set, the same data comes out again, with any number of threads,
 natively or over OTLP.
+
+### Values from the environment
+
+The configuration file and the spec file can take values from environment
+variables, so one file serves every deployment and a password need not be
+written into it:
+
+```yaml
+insert:
+  clickhouse:
+    address: "${CLICKHOUSE_ADDRESS}"              # the run stops if it is not set
+    password: "${CLICKHOUSE_PASSWORD:-}"          # empty if it is not set
+    database: "${CLICKHOUSE_DATABASE:-otelsim}"   # otelsim if it is not set or empty
+    secure: ${CLICKHOUSE_SECURE:-true}
+```
+
+- `${NAME}` is replaced by the variable's value. If the variable is not set
+  the file is refused, with an error that names the variable and the line.
+- `${NAME:-default}` uses the default when the variable is not set or empty.
+- `$${` stands for the two characters `${` themselves.
+- Quote a reference whose value is text, as above. A reference that is the
+  whole of a quoted value takes any text: spaces, quotes, `#`, `:`. Anywhere
+  else (unquoted, or beside other text) the value may only hold letters,
+  digits and `_ . / ~ + - : @ % =`, and anything else is refused, because
+  it could change what the rest of the line means.
+- An unquoted value is read as YAML reads it: `5` is a number and `true` a
+  boolean, which is what a setting such as `threads` or `secure` needs.
+- Comment lines are left alone.
+
+`otelsim upgrade` rewrites a spec, so it refuses one that has references:
+upgrade a copy without them.
+
+## Docker
+
+The `otelsim` target of the [Dockerfile](../../Dockerfile) is an image that
+runs otelsim into ClickHouse and takes its settings from the environment:
+
+```sh
+docker build --target otelsim -t clickcannon-otelsim .
+
+docker run --rm \
+  -e CLICKHOUSE_ADDRESS=my-service.clickhouse.cloud:9440 \
+  -e CLICKHOUSE_PASSWORD \
+  clickcannon-otelsim
+```
+
+(`-e NAME` without a value passes the variable on from the shell.) That
+creates the database `otelsim` and ClickStack's five tables in it if they
+are missing, with a retention of seven days, and writes live from then on:
+every unit, metric and signal of the default spec, at 500 user requests a
+second, with every metric reported every 10 seconds. That is about 18,000
+rows a second on average, from some 10,000 at night to 26,000 at the
+afternoon peak (UTC): roughly 1.5 billion rows and 80 GiB of disk a day.
+
+| Variable | Default | |
+|---|---|---|
+| `CLICKHOUSE_ADDRESS` | (required) | `host:port` of the native protocol: 9440 with TLS, 9000 without |
+| `CLICKHOUSE_SECURE` | `true` | TLS |
+| `CLICKHOUSE_USER` | `default` | |
+| `CLICKHOUSE_PASSWORD` | empty | |
+| `CLICKHOUSE_DATABASE` | `otelsim` | created if it is missing |
+| `OTELSIM_TABLE_LOGS` | `otel_logs` | table names |
+| `OTELSIM_TABLE_TRACES` | `otel_traces` | |
+| `OTELSIM_TABLE_METRICS_GAUGE` | `otel_metrics_gauge` | |
+| `OTELSIM_TABLE_METRICS_SUM` | `otel_metrics_sum` | |
+| `OTELSIM_TABLE_METRICS_HISTOGRAM` | `otel_metrics_histogram` | |
+| `OTELSIM_CREATE_TABLES` | `true` | create the database and the tables if they are missing |
+| `OTELSIM_RETENTION` | `7d` | how long ClickHouse keeps the rows of the tables this creates; `0` keeps them for good |
+| `OTELSIM_RPS` | `500` | user requests a second, on average over a day: about 12 spans and 20 log records each |
+| `OTELSIM_INTERVAL` | `10s` | how often every metric is reported |
+| `OTELSIM_BACKFILL` | `0` | history to write first, such as `7d` |
+| `OTELSIM_LIVE` | `true` | keep writing in real time |
+| `OTELSIM_END` | when the run starts | where the backfill ends (RFC 3339) |
+| `OTELSIM_SEED` | `otelsim` | decides the simulated system: the same seed gives the same hosts, pods and services |
+| `OTELSIM_SPEC` | `/etc/clickcannon/spec.yaml` | the spec to run |
+| `OTELSIM_THREADS` | `0` | generator threads; 0 is four, or the number of CPUs if that is less |
+| `OTELSIM_INSERT_THREADS` | `4` | connections per table |
+| `OTELSIM_INSERT_BATCH_SIZE` | `100000` | the most rows in one INSERT |
+| `OTELSIM_LOG_LEVEL` | `info` | |
+
+The two files behind this are
+[docker/otelsim/config.yaml](../../docker/otelsim/config.yaml) and
+[docker/otelsim/spec.yaml](../../docker/otelsim/spec.yaml), at
+`/etc/clickcannon` in the image. The spec sets only the seed, the time and
+the load, and everything else is as in the default spec.
+
+### Running it
+
+- Run one container per database. Two with the same seed write the same
+  simulated system twice.
+- The container runs as an unprivileged user (uid 65532), has no shell and
+  writes nothing to disk, so its root filesystem can be read-only.
+- Live, at the default load, it uses about a tenth of a CPU and 1.2 GiB of
+  memory.
+- `docker stop` (SIGTERM) ends it cleanly: it sends what it has generated,
+  which takes a second or two, and exits with status 0.
+- When it starts again it carries on from that moment. The time it was away
+  stays empty, and cumulative counters start again from zero, as they do
+  when the process they describe restarts.
+
+### History
+
+The image writes no history: a container is restarted now and then, a run
+does not look at what the tables already hold, and each start would write
+the same history again. To load some, run the image once more beside the
+live container, as a job that ends:
+
+```sh
+docker run --rm \
+  -e CLICKHOUSE_ADDRESS=my-service.clickhouse.cloud:9440 \
+  -e CLICKHOUSE_PASSWORD \
+  -e OTELSIM_BACKFILL=7d -e OTELSIM_LIVE=false \
+  -e OTELSIM_END=2026-12-17T11:42:50Z \
+  clickcannon-otelsim
+```
+
+`OTELSIM_END` is where the history stops. Give it the time the live
+container started at, which is `backfill_to` in the `planned` line of its
+log, and the two meet with no gap and no overlap.
+
+The history is written as fast as ClickHouse takes it, and a day of the
+default load is about 1.5 billion rows. A history run uses the CPUs it is
+given and about 3 GiB of memory: on two CPUs it generates some 700,000 rows
+a second, a day in a little over half an hour. With the retention at seven
+days, the oldest hours of a seven-day history are the first that ClickHouse
+deletes, and the run says so in a warning.
+
+### A spec or a configuration of your own
+
+The variables cover how a run is set up. To change what is simulated
+(switch units or metrics off, add incidents, another topology), write the
+whole spec out, edit it and mount it:
+
+```sh
+docker run --rm clickcannon-otelsim otelsim init -o - > my-spec.yaml
+
+docker run --rm \
+  -v "$PWD/my-spec.yaml:/config/spec.yaml:ro" -e OTELSIM_SPEC=/config/spec.yaml \
+  -e CLICKHOUSE_ADDRESS=my-service.clickhouse.cloud:9440 -e CLICKHOUSE_PASSWORD \
+  clickcannon-otelsim
+```
+
+A spec written by `init` asks for 24 hours of history and 5 requests a
+second and has no seed, which is not what a container that restarts should
+run. Give it the `seed`, the `time` section and the `load.rps` of
+[docker/otelsim/spec.yaml](../../docker/otelsim/spec.yaml) and the variables
+above keep working. The file has to be readable by uid 65532.
+
+For anything else, such as sending OTLP to a collector, mount a
+configuration of your own over `/etc/clickcannon/config.yaml`.
+
+The commands work in the image as well, and read the same variables:
+
+```sh
+docker run --rm clickcannon-otelsim otelsim plan /etc/clickcannon/spec.yaml
+docker run --rm -e OTELSIM_RPS=50 clickcannon-otelsim otelsim plan /etc/clickcannon/spec.yaml
+```
 
 ## Commands
 
@@ -532,11 +717,11 @@ live, on the default four threads.
 ## Tests
 
 `go test ./...` covers the catalog, the planner, the generators, the sinks
-and the commands. The insert workers' tests against a real server are
-skipped unless one is named:
+and the commands. The tests against a real server (the insert workers', and
+those of the tables' retention) are skipped unless one is named:
 
 ```sh
-CLICKCANNON_TEST_CLICKHOUSE=127.0.0.1:9000 go test ./internal/insert/
+CLICKCANNON_TEST_CLICKHOUSE=127.0.0.1:9000 go test ./internal/insert/ ./internal/otelsim/...
 # optional: CLICKCANNON_TEST_CLICKHOUSE_USER, _PASSWORD, _SECURE=true
 ```
 

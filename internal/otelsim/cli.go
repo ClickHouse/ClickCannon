@@ -356,6 +356,11 @@ func cliUpgrade(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if bytes.Contains(old, []byte("${")) {
+		// Upgrade writes the whole spec out again, with values where the
+		// references were.
+		return fmt.Errorf("%s takes values from the environment (${...}), which upgrade would replace with the values themselves: upgrade a copy without them", path)
+	}
 	sp, err := spec.Parse(old)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)

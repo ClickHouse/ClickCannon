@@ -2,6 +2,7 @@ package app
 
 import (
 	"clickcannon/internal/disk"
+	"clickcannon/internal/envsubst"
 	"clickcannon/internal/generate"
 	"clickcannon/internal/insert"
 	"clickcannon/internal/metricgen"
@@ -176,23 +177,39 @@ func LoadConfig() (*Config, string, error) {
 		return nil, "", errors.New("--config flag or CLICKCANNON_CONFIG env var is required")
 	}
 
-	configFileName := filepath.Base(configPath)
-
-	configBytes, err := os.ReadFile(configPath)
+	config, err := ReadConfig(configPath)
 	if err != nil {
 		return nil, "", err
+	}
+
+	return config, filepath.Base(configPath), nil
+}
+
+// ReadConfig reads and checks a configuration file. References to
+// environment variables in it, ${NAME} and ${NAME:-default}, are replaced
+// first (see package envsubst), so a container can be given its endpoint and
+// credentials without a file of its own.
+func ReadConfig(configPath string) (*Config, error) {
+	configBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, err
+	}
+
+	configBytes, err = envsubst.Expand(configBytes, os.LookupEnv)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", configPath, err)
 	}
 
 	var config Config
 	err = yaml.Unmarshal(configBytes, &config)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	err = config.Validate()
 	if err != nil {
-		return nil, "", fmt.Errorf("invalid config: %w", err)
+		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
-	return &config, configFileName, nil
+	return &config, nil
 }

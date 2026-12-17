@@ -102,7 +102,7 @@ func TestDDL(t *testing.T) {
 		Histogram: {Time: Seconds},
 	}
 	for _, tab := range Tables {
-		stmt := DDL(tab, "my db", "tab`le")
+		stmt := DDL(tab, "my db", "tab`le", 0)
 		if !strings.HasPrefix(stmt, "CREATE TABLE IF NOT EXISTS `my db`.`tab\\`le`") {
 			t.Errorf("%s: the statement begins %q", tab, stmt[:60])
 		}
@@ -729,6 +729,63 @@ func TestTableNames(t *testing.T) {
 		}
 		if got := [3]string{tab.String(), tab.DefaultName(), tab.Signal()}; got != want[tab] {
 			t.Errorf("table %d is %v; want %v", tab, got, want[tab])
+		}
+	}
+}
+
+// With a retention the statement carries a TTL on the table's time column,
+// between its keys and its settings, in the unit that divides the retention.
+func TestDDLRetention(t *testing.T) {
+	for _, tc := range []struct {
+		retention time.Duration
+		interval  string
+	}{
+		{7 * 24 * time.Hour, "toIntervalDay(7)"},
+		{36 * time.Hour, "toIntervalHour(36)"},
+		{90 * time.Minute, "toIntervalMinute(90)"},
+		{90 * time.Second, "toIntervalSecond(90)"},
+	} {
+		for _, tab := range Tables {
+			column := "Timestamp"
+			if tab.Signal() == "metrics" {
+				column = "TimeUnix"
+			}
+			want := "toDateTime(" + column + ") + " + tc.interval
+			if got := TTL(tab, tc.retention); got != want {
+				t.Errorf("%s, %s: TTL %q; want %q", tab, tc.retention, got, want)
+			}
+			stmt := DDL(tab, "db", tab.DefaultName(), tc.retention)
+			order, ttl, settings := strings.Index(stmt, "\nORDER BY "), strings.Index(stmt, "\nTTL "+want+"\n"), strings.Index(stmt, "\nSETTINGS ")
+			if order < 0 || ttl < order || settings < ttl {
+				t.Errorf("%s, %s: the TTL is not between ORDER BY and SETTINGS:\n%s", tab, tc.retention, stmt[max(0, order):])
+			}
+			if strings.Contains(stmt, "{{") {
+				t.Errorf("%s: the statement keeps a placeholder", tab)
+			}
+			// The rest of the statement is the one without a retention.
+			if strings.Replace(stmt, "\nTTL "+want, "", 1) != DDL(tab, "db", tab.DefaultName(), 0) {
+				t.Errorf("%s, %s: the retention changed more than the TTL", tab, tc.retention)
+			}
+		}
+	}
+	if got := TTL(Logs, 0); got != "" {
+		t.Errorf("no retention gives the TTL %q", got)
+	}
+	if !SameTTL("toDateTime(Timestamp) + toIntervalDay(7)", "toDateTime(`Timestamp`)+toIntervalDay(7)") ||
+		SameTTL("toDateTime(Timestamp) + toIntervalDay(7)", "toDateTime(Timestamp) + toIntervalDay(30)") {
+		t.Error("SameTTL does not compare expressions as it should")
+	}
+	for engine, want := range map[string]string{
+		"MergeTree PARTITION BY toDate(Timestamp) ORDER BY (ServiceName, Timestamp) SETTINGS index_granularity = 8192":                                                         "",
+		"MergeTree PARTITION BY toDate(Timestamp) ORDER BY (ServiceName, Timestamp) TTL toDateTime(Timestamp) + toIntervalDay(7) SETTINGS ttl_only_drop_parts = 1":             "toDateTime(Timestamp) + toIntervalDay(7)",
+		"SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}') PARTITION BY toDate(TimeUnix) ORDER BY (ServiceName) TTL toDateTime(TimeUnix) + toIntervalHour(36)": "toDateTime(TimeUnix) + toIntervalHour(36)",
+	} {
+		got := ""
+		if m := ttlClause.FindStringSubmatch(engine); m != nil {
+			got = strings.TrimSpace(m[1])
+		}
+		if got != want {
+			t.Errorf("TTL read from %q: %q; want %q", engine, got, want)
 		}
 	}
 }

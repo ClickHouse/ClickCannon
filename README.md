@@ -42,6 +42,14 @@ The config path can also be set via environment variable:
 CLICKCANNON_CONFIG=my-config.yaml go run clickcannon
 ```
 
+Values in the config can come from the environment too: `${NAME}` is replaced by the variable's value (the config is refused if it is not set) and `${NAME:-default}` falls back to a default. Quote a reference whose value is text:
+```yaml
+insert:
+  clickhouse:
+    address: "${CLICKHOUSE_ADDRESS}"
+    password: "${CLICKHOUSE_PASSWORD:-}"
+```
+
 By default a random UUID is generated as the run ID each time the program starts. To set a specific run ID, set `CLICKCANNON_RUN_ID`:
 ```sh
 CLICKCANNON_RUN_ID=my-run-id go run clickcannon --config my-config.yaml
@@ -123,9 +131,16 @@ insert:
 
 The run backfills the history the spec asks for (24 hours by default) as fast as ClickHouse takes it, then keeps generating in real time. Enable `otel` instead of `insert` to send the same data as OTLP to a collector, or neither for a dry run that only measures. A spec, a seed and a time window always give the same data, whatever the number of threads and whichever sink.
 
+The `otelsim` target of the Dockerfile builds an image that runs it into ClickHouse from environment variables alone: the address and credentials, the database and table names, the request rate, the metric interval, the retention. Its defaults are the database `otelsim`, 500 requests a second, metrics every 10 seconds and seven days' retention.
+
+```sh
+docker build --target otelsim -t clickcannon-otelsim .
+docker run --rm -e CLICKHOUSE_ADDRESS=host:9440 -e CLICKHOUSE_PASSWORD clickcannon-otelsim
+```
+
 A scheduled workflow (`.github/workflows/otelsim-sync.yml`, or `go run ./cmd/otelsim-sync` by hand) regenerates the catalog from the newest upstream releases and reports what changed; `clickcannon otelsim upgrade` then adds what is new to a spec without touching its choices.
 
-See [docs/otelsim/README.md](docs/otelsim/README.md) for the spec, the commands and the run options, [docs/otelsim/overlays.md](docs/otelsim/overlays.md) for how a unit's behaviour is described, and [docs/otelsim/DESIGN.md](docs/otelsim/DESIGN.md) for how it works.
+See [docs/otelsim/README.md](docs/otelsim/README.md) for the spec, the commands, the run options and the image, [docs/otelsim/overlays.md](docs/otelsim/overlays.md) for how a unit's behaviour is described, and [docs/otelsim/DESIGN.md](docs/otelsim/DESIGN.md) for how it works.
 
 ## Metric generator (OTLP metrics)
 

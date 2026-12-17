@@ -3,6 +3,13 @@
 # This is less of an example and more of a documentation of all the current options. #
 ######################################################################################
 
+# Any value can come from the environment. ${NAME} is replaced by the value of the
+# variable NAME, and the file is refused if it is not set; ${NAME:-default} uses the
+# default when it is not set or empty; $${ stands for the two characters themselves.
+# Quote a reference whose value is text, such as a password:
+#   password: "${CLICKHOUSE_PASSWORD}"
+# docker/otelsim/config.yaml is a configuration written this way.
+
 app:
   # A helpful name for identifying multiple runs from this config
   name: "insert traces 2 GiB/s"
@@ -225,6 +232,10 @@ otelsim:
   # Create the database and the tables if they do not exist, as ClickStack defines
   # them. Native inserts only.
   create_tables: false
+  # How long ClickHouse keeps the rows of the tables that create_tables creates, such
+  # as 7d or 36h: each gets a TTL on its timestamp. Empty or "0" keeps rows for good.
+  # A table that already exists keeps the retention it has. Native inserts only.
+  retention: ""
   # Table names, native inserts only. These are the defaults; for logs and traces,
   # insert.clickhouse.logs_table and traces_table are used when set.
   tables:

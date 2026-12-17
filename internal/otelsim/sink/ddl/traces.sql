@@ -1,7 +1,8 @@
 -- The otel_traces table, as ClickStack creates it (the schema for ClickHouse
 -- versions without full-text indexes, which every version can create),
 -- without its TTL: generated data is often backfilled, and a TTL would
--- delete it. {{table}} is replaced by the quoted table name.
+-- delete it. {{table}} is replaced by the quoted table name, and the
+-- {{ttl}} line by a TTL clause when otelsim.retention asks for one.
 CREATE TABLE IF NOT EXISTS {{table}}
 (
     `Timestamp` DateTime64(9) CODEC(Delta, ZSTD(3)),
@@ -40,4 +41,5 @@ CREATE TABLE IF NOT EXISTS {{table}}
 ENGINE = MergeTree
 PARTITION BY toDate(Timestamp)
 ORDER BY (ServiceName, SpanName, toDateTime(Timestamp))
+{{ttl}}
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1

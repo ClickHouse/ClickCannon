@@ -292,6 +292,17 @@ if a table cannot hold the data.
 Each of the five tables has its own queue and its own set of insert
 workers: `insert.threads: 4` means four connections per table.
 
+The account otelsim logs in with needs `INSERT` on the tables. To create
+what is missing it also needs `CREATE TABLE`, and `CREATE DATABASE` if the
+database itself is missing. It asks only for what is not there, so an
+account that may do nothing but insert is enough once the tables exist. It
+never reads the data and needs no `SELECT`:
+
+```sql
+CREATE USER otelsim IDENTIFIED WITH sha256_password BY '...';
+GRANT CREATE DATABASE, CREATE TABLE, INSERT ON otelsim.* TO otelsim;
+```
+
 The tables that `create_tables` creates keep their rows for good, since
 backfilled data would otherwise expire, unless `retention` says how long to
 keep them:

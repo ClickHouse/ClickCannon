@@ -125,17 +125,51 @@ func (s *Schema) Close() error { return s.c.Close() }
 // exist, and reports whether the table was there already. A table it creates
 // deletes rows older than the retention (zero keeps them for good); one that
 // was there keeps its definition.
+//
+// It asks the server only for what is missing. ClickHouse checks the right to
+// create before it looks whether there is anything to create, so a CREATE ...
+// IF NOT EXISTS for something that exists is refused to an account that may
+// only write: such an account must get through here once the tables are
+// there.
 func (s *Schema) Create(ctx context.Context, t Table, name string, retention time.Duration) (existed bool, err error) {
-	if err := s.c.Do(ctx, ch.Query{Body: "CREATE DATABASE IF NOT EXISTS " + quoteIdent(s.database)}); err != nil {
-		return false, fmt.Errorf("create database %s: %w", s.database, err)
+	if _, existed, err = s.engine(ctx, name); err != nil || existed {
+		return existed, err
 	}
-	if _, existed, err = s.engine(ctx, name); err != nil {
+	have, err := s.hasDatabase(ctx)
+	if err != nil {
 		return false, err
+	}
+	if !have {
+		if err := s.c.Do(ctx, ch.Query{Body: "CREATE DATABASE IF NOT EXISTS " + quoteIdent(s.database)}); err != nil {
+			return false, fmt.Errorf("create database %s: %w", s.database, err)
+		}
 	}
 	if err := s.c.Do(ctx, ch.Query{Body: DDL(t, s.database, name, retention)}); err != nil {
 		return false, fmt.Errorf("create table %s.%s: %w", s.database, name, err)
 	}
-	return existed, nil
+	return false, nil
+}
+
+// hasDatabase reports whether the database exists, as far as the account can
+// see: an account sees the databases it has some right on.
+func (s *Schema) hasDatabase(ctx context.Context) (bool, error) {
+	var (
+		names proto.ColStr
+		found bool
+	)
+	err := s.c.Do(ctx, ch.Query{
+		Body:   "SELECT name FROM system.databases WHERE name = " + quoteString(s.database),
+		Result: proto.Results{{Name: "name", Data: &names}},
+		OnResult: func(_ context.Context, b proto.Block) error {
+			found = found || b.Rows > 0
+			names.Reset()
+			return nil
+		},
+	})
+	if err != nil {
+		return false, fmt.Errorf("look up database %s: %w", s.database, err)
+	}
+	return found, nil
 }
 
 // ttlClause finds the TTL expression in a table's engine definition, which

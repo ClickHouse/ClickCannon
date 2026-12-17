@@ -2,6 +2,8 @@ package otel
 
 import (
 	"encoding/hex"
+	"encoding/json"
+	"strconv"
 	"time"
 
 	"clickcannon/internal/block"
@@ -75,28 +77,116 @@ func stringValue(s string) *commonpb.AnyValue {
 	return &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: s}}
 }
 
+// AttrType is the OTLP type an attribute's value is exported as.
+type AttrType uint8
+
+// Attribute types. Blocks hold every attribute value as a string, the way the
+// OpenTelemetry tables store them; a type says what the value was before.
+const (
+	AttrString AttrType = iota
+	AttrInt
+	AttrDouble
+	AttrBool
+	AttrStringArray
+	AttrIntArray
+	AttrDoubleArray
+	AttrBoolArray
+)
+
+// AttrTypes names the attributes whose values are not strings, by attribute
+// key. With it, "200" under http.response.status_code is exported as the
+// integer 200 and `["stop"]` under gen_ai.response.finish_reasons as an array.
+// A value that does not parse as its type is exported as the string it is.
+// Nil exports every value as a string.
+type AttrTypes map[string]AttrType
+
+// value converts one attribute value.
+func (t AttrTypes) value(key, s string) *commonpb.AnyValue {
+	if len(t) == 0 {
+		return stringValue(s)
+	}
+	switch t[key] {
+	case AttrInt:
+		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: v}}
+		}
+	case AttrDouble:
+		if v, err := strconv.ParseFloat(s, 64); err == nil {
+			return &commonpb.AnyValue{Value: &commonpb.AnyValue_DoubleValue{DoubleValue: v}}
+		}
+	case AttrBool:
+		switch s {
+		case "true":
+			return &commonpb.AnyValue{Value: &commonpb.AnyValue_BoolValue{BoolValue: true}}
+		case "false":
+			return &commonpb.AnyValue{Value: &commonpb.AnyValue_BoolValue{BoolValue: false}}
+		}
+	case AttrStringArray:
+		var vs []string
+		if json.Unmarshal([]byte(s), &vs) == nil {
+			out := make([]*commonpb.AnyValue, len(vs))
+			for i, v := range vs {
+				out[i] = stringValue(v)
+			}
+			return arrayValue(out)
+		}
+	case AttrIntArray:
+		var vs []int64
+		if json.Unmarshal([]byte(s), &vs) == nil {
+			out := make([]*commonpb.AnyValue, len(vs))
+			for i, v := range vs {
+				out[i] = &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: v}}
+			}
+			return arrayValue(out)
+		}
+	case AttrDoubleArray:
+		var vs []float64
+		if json.Unmarshal([]byte(s), &vs) == nil {
+			out := make([]*commonpb.AnyValue, len(vs))
+			for i, v := range vs {
+				out[i] = &commonpb.AnyValue{Value: &commonpb.AnyValue_DoubleValue{DoubleValue: v}}
+			}
+			return arrayValue(out)
+		}
+	case AttrBoolArray:
+		var vs []bool
+		if json.Unmarshal([]byte(s), &vs) == nil {
+			out := make([]*commonpb.AnyValue, len(vs))
+			for i, v := range vs {
+				out[i] = &commonpb.AnyValue{Value: &commonpb.AnyValue_BoolValue{BoolValue: v}}
+			}
+			return arrayValue(out)
+		}
+	}
+	return stringValue(s)
+}
+
+func arrayValue(vs []*commonpb.AnyValue) *commonpb.AnyValue {
+	return &commonpb.AnyValue{Value: &commonpb.AnyValue_ArrayValue{ArrayValue: &commonpb.ArrayValue{Values: vs}}}
+}
+
 // attrsFromKV converts neutral KV pairs to OTLP KeyValue attributes.
-func attrsFromKV(kvs []block.KV) []*commonpb.KeyValue {
+func attrsFromKV(kvs []block.KV, types AttrTypes) []*commonpb.KeyValue {
 	if len(kvs) == 0 {
 		return nil
 	}
 	out := make([]*commonpb.KeyValue, 0, len(kvs))
 	for _, kv := range kvs {
-		out = append(out, &commonpb.KeyValue{Key: kv.Key, Value: stringValue(kv.Value)})
+		out = append(out, &commonpb.KeyValue{Key: kv.Key, Value: types.value(kv.Key, kv.Value)})
 	}
 	return out
 }
 
 // buildResource builds an OTLP Resource. service.name is stored in a dedicated
 // column, so it is added explicitly unless the attribute set already carries it.
-func buildResource(serviceName string, attrs []block.KV) *resourcepb.Resource {
+func buildResource(serviceName string, attrs []block.KV, types AttrTypes) *resourcepb.Resource {
 	out := make([]*commonpb.KeyValue, 0, len(attrs)+1)
 	hasService := false
 	for _, kv := range attrs {
 		if kv.Key == "service.name" {
 			hasService = true
 		}
-		out = append(out, &commonpb.KeyValue{Key: kv.Key, Value: stringValue(kv.Value)})
+		out = append(out, &commonpb.KeyValue{Key: kv.Key, Value: types.value(kv.Key, kv.Value)})
 	}
 	if !hasService && serviceName != "" {
 		out = append(out, &commonpb.KeyValue{Key: "service.name", Value: stringValue(serviceName)})

@@ -1,0 +1,849 @@
+# A Linux node, as the collector's hostmetrics receiver reports it (cpu, load,
+# memory, paging, disk, filesystem, network, processes, process, system, nfs
+# and hardware scrapers), the system.*, process.* and nfs.* metrics of the
+# semantic conventions, and the node's syslog.
+#
+# Every node of the simulated cluster reports, under the resource a collector
+# with resource detection gives a host (host.*, os.type, cloud.*). A node is
+# what the world says it is: 8 logical CPUs, 32 GiB of memory and a 200 GiB
+# root volume (`per: cpu | memory | disk`), so the numbers here agree with what
+# the Kubernetes units say about the same node.
+#
+# The picture is an EKS worker at moderate load: about three tenths of its CPU
+# busy, half its memory used by workloads and most of the rest in the page
+# cache, one NVMe root volume (xfs) a third full, a primary network interface and
+# loopback, no swap, no huge pages, a quiet NFSv4.1 (EFS) client and no NFS
+# server.
+#
+# A saturated node is one whose pods have outgrown it: the CPUs fill up and
+# tasks queue for them, the workloads' memory grows at the expense of the page
+# cache until the kernel kills what exceeds its limit, files are read from
+# disk again, the root volume gets busy and slow, and packets are dropped.
+# Failures around the node (`errors`) show in its NFS client.
+unit: host
+emitter: world
+
+entities:
+  host: {world: host}
+  process: {world: process}
+  # The parts of a node that the receiver tells apart by data point attribute.
+  # Each row carries the attribute under both names in use: the receiver's
+  # (`device`) and the semantic conventions' (`system.device.name`, ...).
+  core:
+    in: host
+    point: true
+    attrs:
+      cpu: [cpu0, cpu1, cpu2, cpu3, cpu4, cpu5, cpu6, cpu7]
+  disk:
+    in: host
+    point: true
+    rows:
+      - {device: nvme0n1, system.device.name: nvme0n1}
+  filesystem:
+    in: host
+    point: true
+    rows:
+      - device: /dev/nvme0n1p1
+        mountpoint: "/"
+        type: xfs
+        mode: rw
+        system.device.name: /dev/nvme0n1p1
+        system.filesystem.mountpoint: "/"
+        system.filesystem.type: xfs
+        system.filesystem.mode: rw
+  interface:
+    in: host
+    point: true
+    rows:
+      - {device: eth0, system.device.name: eth0, network.interface.name: eth0}
+      - {device: lo, system.device.name: lo, network.interface.name: lo}
+  # The hwmon sensor of the NVMe controller, named the way the hardware
+  # scraper builds its attributes from /sys/class/hwmon.
+  sensor:
+    in: host
+    point: true
+    rows:
+      - {hw.id: nvme_nvme0_temp1, hw.name: nvme, hw.parent: nvme_nvme0, hw.sensor_location: Composite}
+
+scopes:
+  - {prefix: process., entity: process}
+  - {prefix: hw., entity: sensor}
+  - {prefix: system.cpu.frequency, entity: core}
+  - {prefix: system.disk., entity: disk}
+  - {prefix: system.filesystem., entity: filesystem}
+  - {prefix: system.network., entity: interface}
+
+defaults:
+  entity: host
+
+metrics:
+  # ---- CPU: one CPU-second per second per CPU, split by state. Utilization
+  # is the same split of 1, drawn from the same random stream, so that it is
+  # exactly the rate of system.cpu.time. What is not idle grows with
+  # saturation until 97% of the CPUs are busy.
+  system.cpu.time:
+    model: share_rate
+    by: state
+    total: 1
+    per: cpu
+    shares: {user: 0.215, system: 0.063, softirq: 0.009, wait: 0.007, steal: 0.003, interrupt: 0.002, nice: 0.001}
+    slack: idle
+    load: 0.6
+    noise: 0.12
+  system.cpu.utilization:
+    model: share
+    by: state
+    total: 1
+    shares: {user: 0.215, system: 0.063, softirq: 0.009, wait: 0.007, steal: 0.003, interrupt: 0.002, nice: 0.001}
+    slack: idle
+    load: 0.6
+    noise: 0.12
+    twin: system.cpu.time
+  system.cpu.logical.count: {model: constant, value: 1, per: cpu}
+  system.cpu.physical.count: {model: constant, value: 0.5, per: cpu}      # hyperthreads
+  system.cpu.frequency: {model: level, base: 2.9G, load: 0, noise: 0.012, max: 3.5G}
+  # Between two and three runnable tasks on eight CPUs; on a starved node
+  # more tasks than there are CPUs.
+  system.cpu.load_average.1m: {model: ratio, base: 2.6, max: 12, load: 0.6, noise: 0.15, spread: 0.12, role: saturation}
+  system.cpu.load_average.5m: {model: ratio, base: 2.6, max: 12, load: 0.6, noise: 0.07, spread: 0.12, role: saturation}
+  system.cpu.load_average.15m: {model: ratio, base: 2.6, max: 12, load: 0.6, noise: 0.035, spread: 0.12, role: saturation}
+  # Pressure stall time, in seconds stalled per second: next to nothing on a
+  # healthy node, a good part of every second on a starved one, where some
+  # task nearly always waits for a CPU and many wait for memory or the disk.
+  system.cpu.linux.pressure.some_time: {model: rate, base: 0.011, load: 1, noise: 0.25, role: saturation, surge: 0.45, max: 1}
+  system.io.linux.pressure.some_time: {model: rate, base: 0.0035, load: 0.5, noise: 0.3, role: saturation, surge: 0.2, max: 1}
+  system.io.linux.pressure.full_time: {model: rate, base: 0.0022, load: 0.5, noise: 0.3, role: saturation, surge: 0.12, max: 1, twin: system.io.linux.pressure.some_time}
+  system.memory.linux.pressure.some_time: {model: rate, base: 0.0003, load: 0.5, noise: 0.3, role: saturation, surge: 0.12, max: 1}
+  system.memory.linux.pressure.full_time: {model: rate, base: 0.0001, load: 0.5, noise: 0.3, role: saturation, surge: 0.05, max: 1, twin: system.memory.linux.pressure.some_time}
+  system.irq.linux.pressure.full_time: {model: rate, base: 0.0005, load: 1, noise: 0.2}
+
+  # ---- memory: the states Linux reports (no `inactive`) add up to the
+  # node's memory. The page cache is what is left over: when the node is
+  # saturated the workloads' memory grows and the cache gives way, by 37% of
+  # the memory at full strength.
+  system.memory.limit: {model: constant, value: 1, per: memory}
+  system.memory.page_size: {model: constant, value: 4096}
+  system.memory.usage:
+    model: share
+    by: state
+    total: 1
+    per: memory
+    attrs: {state: [used, free, buffered, cached, slab_reclaimable, slab_unreclaimable]}
+    shares: &memory_states {used: 0.48, cached: 0.4, free: 0.07, slab_reclaimable: 0.034, slab_unreclaimable: 0.013, buffered: 0.003}
+    slack: cached
+    load: 0
+    noise: 0.008
+  system.memory.utilization:
+    model: share
+    by: state
+    total: 1
+    attrs: {state: [used, free, buffered, cached, slab_reclaimable, slab_unreclaimable]}
+    shares: *memory_states
+    slack: cached
+    load: 0
+    noise: 0.008
+    twin: system.memory.usage
+  # The same quantities under their /proc/meminfo names. Available is free
+  # memory plus the cache and slab the kernel could reclaim, and goes as the
+  # cache goes.
+  system.memory.linux.free: {model: level, base: 0.07, per: memory, load: 0, noise: 0.008}
+  system.memory.linux.cached: {model: level, base: 0.4, per: memory, load: 0, noise: 0.008, role: saturation, surge: -0.37}
+  system.memory.linux.buffers: {model: level, base: 0.003, per: memory, load: 0, noise: 0.008}
+  system.memory.linux.available: {model: level, base: 0.47, per: memory, load: 0, noise: 0.008, role: saturation, surge: -0.37}
+  system.linux.memory.available: {model: level, base: 0.47, per: memory, load: 0, noise: 0.008, role: saturation, surge: -0.37, twin: system.memory.linux.available}
+  system.memory.linux.shared: {model: level, base: 0.006, per: memory, load: 0, noise: 0.01}
+  # Pages waiting to be written: a few megabytes, and hundreds when the disk
+  # cannot keep up.
+  system.linux.memory.dirty: {model: level, base: 9Mi, load: 0.5, noise: 0.35, role: saturation}
+  system.memory.linux.slab.usage:
+    model: share
+    by: system.memory.linux.slab.state
+    total: 0.047
+    per: memory
+    shares: {reclaimable: 0.034, unreclaimable: 0.013}
+    load: 0
+    noise: 0.008
+  # No huge pages are reserved; the page size is the kernel's 2 MiB.
+  system.memory.linux.hugepages.page_size: {model: constant, value: 2097152}
+  system.memory.linux.hugepages.limit: {model: constant, value: 0}
+  system.memory.linux.hugepages.reserved: {model: constant, value: 0}
+  system.memory.linux.hugepages.surplus: {model: constant, value: 0}
+  system.memory.linux.hugepages.usage: {model: constant, value: 0}
+  system.memory.linux.hugepages.utilization: {model: constant, value: 0}
+
+  # ---- paging: a Kubernetes node has no swap, so nothing is swapped (the
+  # major operations) and the usage is zero. Page-ins and page-outs are the
+  # kilobytes read from and written to disk, as /proc/vmstat counts them, and
+  # keep step with system.disk.io below. A major fault is a page that has to
+  # be read from disk: one every few seconds while the page cache holds
+  # everything, dozens a second once a saturated node has given the cache up.
+  system.paging.faults:
+    model: rate
+    base: 11000
+    load: 0.5
+    noise: 0.15
+    weights: {type: {minor: 1, major: 0.00003}}
+    cases:
+      - {when: {type: major}, role: saturation, surge: 60}
+  system.paging.operations:
+    model: rate
+    base: 410
+    load: 0.5
+    noise: 0.25
+    role: saturation
+    weights: {type: {minor: 1, major: 0}, direction: {page_out: 1, page_in: 0.084}}
+    cases:
+      - {when: {type: minor, direction: page_in}, base: 34.4, surge: 940}
+  system.paging.usage: {model: constant, value: 0, attrs: {device: []}}
+  system.paging.utilization: {model: constant, value: 0, attrs: {device: []}}
+
+  # ---- disk: the root volume. Writes are logs and container layers, 11.7 kB
+  # at a time and 0.8 ms each; nearly every read is served from the page
+  # cache, and the few that are not are 16 kB and take 2 ms. Bytes and time
+  # come with the operations (`each`), so bytes per operation and time per
+  # operation are what is written here. A saturated node writes four times as
+  # much and reads what its page cache no longer holds (the major faults
+  # above). The time counter's surge is larger than the operations' (it is
+  # in operations' worth of time), which is what makes an operation slower
+  # then: 1.7 ms for a write and 4.5 ms for a read at saturation 0.8.
+  system.disk.limit: {model: constant, value: 1, per: disk}
+  system.disk.operations:
+    model: rate
+    base: 36
+    load: 0.5
+    noise: 0.2
+    role: saturation
+    weights: &disk_directions {direction: {write: 1, read: 0.06}}
+    cases:
+      - {when: {direction: read}, base: 2.2, surge: 60}
+  system.disk.io:
+    model: rate
+    twin: system.disk.operations
+    each: 11700
+    sigma: 0.6
+    base: 36
+    load: 0.5
+    noise: 0.2
+    role: saturation
+    weights: *disk_directions
+    cases:
+      - {when: {direction: read}, base: 2.2, surge: 60, each: 16000}
+  system.disk.operation_time:
+    model: rate
+    twin: system.disk.operations
+    each: 0.0008
+    sigma: 0.6
+    base: 36
+    load: 0.5
+    noise: 0.2
+    role: saturation
+    surge: 250
+    weights: *disk_directions
+    cases:
+      - {when: {direction: read}, base: 2.2, surge: 150, each: 0.002}
+  # Adjacent requests merged into one: common for writes, unheard of for the
+  # scattered reads.
+  system.disk.merged:
+    model: rate
+    base: 14
+    load: 0.5
+    noise: 0.25
+    role: saturation
+    weights: {direction: {write: 1, read: 0.002}}
+  # The time the device had a request in flight (its utilisation: 1.3% at
+  # rest, a third on a saturated node) and the time requests spent queued and
+  # in flight, which counts flushes too. Neither can be tied to the
+  # operations' time, so they keep their distance from it: the one well
+  # below reads plus writes, the other well above.
+  system.disk.io_time: {model: rate, base: 0.013, load: 0.5, noise: 0.12, role: saturation, surge: 0.31, max: 1}
+  system.disk.weighted_io_time: {model: rate, base: 0.056, load: 0.5, noise: 0.12, role: saturation, surge: 0.86}
+  system.disk.pending_operations: {model: ratio, base: 0.06, max: 1, load: 0.5, noise: 0.5, role: saturation}
+
+  # ---- filesystem: used, free and reserved add up to the limit, which is the
+  # volume less the partition table and the xfs log. xfs reserves nothing for
+  # root and allocates inodes as needed, up to one per 2 KiB. An incident does
+  # not move it: at the megabyte or two a second a saturated node writes
+  # (above), half an hour adds a hundredth of the volume, and the Kubernetes
+  # units report the same filesystem as steadily 31% used.
+  system.filesystem.limit: {model: constant, value: 0.9994, per: disk}
+  system.filesystem.usage:
+    model: share
+    by: state
+    total: 0.9994
+    per: disk
+    shares: {used: 0.31, free: 0.69, reserved: 0}
+    slack: none
+    load: 0
+    noise: 0.0004
+  system.filesystem.utilization: {model: ratio, base: 0.31, load: 0, noise: 0.0004, role: none}
+  system.filesystem.inodes.usage:
+    model: share
+    by: state
+    total: 0.00048828125
+    per: disk
+    attrs: {state: [used, free]}
+    shares: {used: 0.0041, free: 0.9959}
+    slack: none
+    load: 0
+    noise: 0.002
+  # /proc/locks: advisory locks held by the container runtime, the kubelet
+  # and the databases among the pods.
+  system.filesystem.lock.count:
+    model: level
+    base: 1
+    load: 0.1
+    noise: 0.04
+    rows:
+      - {file.lock.mechanism: POSIX, file.lock.mode: ADVISORY, file.lock.type: write}
+      - {file.lock.mechanism: POSIX, file.lock.mode: ADVISORY, file.lock.type: read}
+      - {file.lock.mechanism: FLOCK, file.lock.mode: ADVISORY, file.lock.type: write}
+    weights:
+      file.lock.mechanism: {POSIX: 14, FLOCK: 22}
+      file.lock.type: {write: 1, read: 0.2}
+
+  # ---- network: each request the shop serves moves 27 packets of 704 bytes
+  # on average (19 kB) through a node's interface in each direction (a request
+  # fans out into a dozen calls between pods, spread over the nodes), and a
+  # seventh as many, smaller ones over loopback. The two interfaces are each
+  # given half the node's calls, hence 54 packets. Bytes come with the packets
+  # (`each`).
+  system.network.packets:
+    model: rate
+    base: 54
+    per: calls
+    load: 1
+    noise: 0.04
+    weights: &interfaces {device: {eth0: 1, lo: 0.14}}
+  system.network.io:
+    model: rate
+    twin: system.network.packets
+    each: 704
+    sigma: 0.8
+    base: 54
+    per: calls
+    load: 1
+    noise: 0.04
+    weights: *interfaces
+    cases:
+      - {when: {device: lo}, each: 420}
+  system.network.packet.count:
+    model: rate
+    base: 54
+    per: calls
+    load: 1
+    noise: 0.04
+    weights: {system.device.name: {eth0: 1, lo: 0.14}}
+  # An ENA interface reports an error once in a long while, whatever the
+  # services do. It drops nothing while the node keeps up; a saturated node
+  # does not empty the receive queue in time and loses the better part of a
+  # percent of what arrives, and a little of what it sends.
+  system.network.errors:
+    model: rate
+    base: 0.00002
+    load: 0
+    role: none
+    weights: {device: {eth0: 1, lo: 0}}
+  system.network.dropped:
+    model: rate
+    base: 0
+    per: calls
+    load: 1
+    role: saturation
+    surge: 0.5
+    weights: {device: {eth0: 1, lo: 0}, direction: {receive: 1, transmit: 0.1}}
+  system.network.packet.dropped:
+    model: rate
+    base: 0
+    per: calls
+    load: 1
+    role: saturation
+    surge: 0.5
+    weights: {network.interface.name: {eth0: 1, lo: 0}, network.io.direction: {receive: 1, transmit: 0.1}}
+  # Sockets of the host network namespace, by the state names the receiver
+  # uses.
+  system.network.connections:
+    entity: host
+    model: level
+    base: 1
+    load: 0.1
+    noise: 0.03
+    attrs:
+      protocol: [tcp]
+      state: [ESTABLISHED, LISTEN, TIME_WAIT, CLOSE_WAIT, SYN_SENT, SYN_RECV, FIN_WAIT_1, FIN_WAIT_2, LAST_ACK, CLOSING, CLOSE, DELETE]
+    weights:
+      state: {ESTABLISHED: 46, TIME_WAIT: 9, CLOSE_WAIT: 0.6, SYN_SENT: 0.3, SYN_RECV: 0.05, FIN_WAIT_1: 0.1, FIN_WAIT_2: 0.4, LAST_ACK: 0.05, CLOSING: 0, CLOSE: 0, DELETE: 0}
+    cases:
+      - {when: {state: LISTEN}, model: constant, value: 31}
+  system.network.connection.count:
+    entity: host
+    model: level
+    base: 1
+    load: 0.1
+    noise: 0.03
+    attrs:
+      network.transport: [tcp]
+      network.interface.name: []
+      network.connection.state: [established, listen, time_wait, close_wait, syn_sent, syn_received, fin_wait_1, fin_wait_2, last_ack, closing, closed]
+    weights:
+      network.connection.state: {established: 46, time_wait: 9, close_wait: 0.6, syn_sent: 0.3, syn_received: 0.05, fin_wait_1: 0.1, fin_wait_2: 0.4, last_ack: 0.05, closing: 0, closed: 0}
+    cases:
+      - {when: {network.connection.state: listen}, model: constant, value: 31}
+  # kube-proxy sizes the conntrack table at 32768 entries per CPU. A few
+  # thousand flows are in it, and three times as many on a saturated node,
+  # whose clients time out and try again: still nowhere near the limit.
+  system.network.conntrack.max: {entity: host, model: constant, value: 32768, per: cpu}
+  system.network.conntrack.count: {entity: host, model: ratio, base: 3400, max: 16000, load: 0.6, noise: 0.06, spread: 0.2, role: saturation}
+
+  # ---- processes: two or three running and hardly any waiting for the disk,
+  # among some 330 that sleep. On a saturated node nearly every CPU has one
+  # to run and several wait for I/O.
+  system.processes.count:
+    model: level
+    base: 1
+    load: 0.05
+    noise: 0.02
+    attrs: {status: [running, blocked, sleeping, idle, stopped, zombies]}
+    weights: {status: {sleeping: 212, idle: 121, stopped: 0, zombies: 0.15}}
+    cases:
+      - {when: {status: running}, model: ratio, base: 2.3, max: 9, load: 0.6, noise: 0.1, role: saturation}
+      - {when: {status: blocked}, model: ratio, base: 0.08, max: 4, load: 0.5, noise: 0.3, role: saturation}
+  system.process.count:
+    model: level
+    base: 1
+    load: 0.05
+    noise: 0.02
+    weights: {process.state: {sleeping: 333, stopped: 0, defunct: 0.15}}
+    cases:
+      - {when: {process.state: running}, model: ratio, base: 2.3, max: 9, load: 0.6, noise: 0.1, role: saturation}
+  system.processes.created: {model: rate, base: 9, load: 0.3, noise: 0.15}
+  system.process.created: {model: rate, base: 9, load: 0.3, noise: 0.15, twin: system.processes.created}
+  system.process.limit: {model: constant, value: 4194304}                 # kernel.pid_max
+
+  # ---- hardware: the NVMe controller's composite temperature and its
+  # warning and critical thresholds.
+  hw.temperature: {model: level, base: 38, load: 0.03, noise: 0.008, spread: 0.03}
+  hw.temperature.limit:
+    model: constant
+    value: 84.85
+    attrs: {hw.limit_type: [high.degraded, high.critical]}
+    cases:
+      - {when: {hw.limit_type: high.critical}, value: 94.85}
+
+  # ---- NFS client: an EFS file system mounted over NFSv4.1 and used
+  # lightly. Every RPC is one TCP segment and one credential refresh; the
+  # operations add up to the RPCs. A request is sent again once in a blue
+  # moon, and several times a minute when the server or the network fails.
+  nfs.client.rpc.count: {model: rate, base: 6.4, load: 0.5, noise: 0.2}
+  nfs.client.rpc.authrefresh.count: {model: rate, base: 6.4, load: 0.5, noise: 0.2, twin: nfs.client.rpc.count}
+  nfs.client.rpc.retransmit.count: {model: rate, base: 0.00003, load: 0, role: errors, surge: 1.5}
+  nfs.client.net.count:
+    model: rate
+    base: 6.4
+    load: 0.5
+    noise: 0.2
+    weights: {network.transport: {tcp: 1, udp: 0}}
+  nfs.client.net.tcp.connection.accepted: {model: rate, base: 0.00002, load: 0}
+  nfs.client.operation.count:
+    model: rate
+    base: 1
+    load: 0.5
+    noise: 0.2
+    attrs:
+      onc_rpc.version: [4]
+      nfs.operation.name: [GETATTR, ACCESS, LOOKUP, OPEN, OPEN_NOATTR, CLOSE, READ, WRITE, COMMIT, READDIR, SETATTR, CREATE, REMOVE, RENAME, STATFS, SEQUENCE]
+    weights:
+      nfs.operation.name: {GETATTR: 2.4, ACCESS: 0.9, LOOKUP: 0.6, OPEN: 0.3, OPEN_NOATTR: 0.1, CLOSE: 0.4, READ: 1.1, WRITE: 0.3, COMMIT: 0.05, READDIR: 0.05, SETATTR: 0.03, CREATE: 0.02, REMOVE: 0.02, RENAME: 0.01, STATFS: 0.02, SEQUENCE: 0.1}
+  nfs.client.procedure.count:              # NFSv3 is not used
+    model: rate
+    base: 0
+    load: 0
+    attrs:
+      onc_rpc.version: [3]
+      onc_rpc.procedure.name: ["NULL", GETATTR, LOOKUP, ACCESS, READ, WRITE, READDIRPLUS, FSSTAT, FSINFO, COMMIT]
+
+  # ---- NFS server: the node exports nothing.
+  nfs.server.*: {model: rate, base: 0, load: 0}
+  nfs.server.thread.count: {model: constant, value: 0}
+  nfs.server.operation.count:
+    model: rate
+    base: 0
+    load: 0
+    attrs:
+      onc_rpc.version: [4]
+      nfs.operation.name: [ACCESS, CLOSE, COMMIT, GETATTR, LOOKUP, OPEN, PUTFH, READ, SEQUENCE, WRITE]
+  nfs.server.procedure.count:
+    model: rate
+    base: 0
+    load: 0
+    rows:
+      - {onc_rpc.version: "3", onc_rpc.procedure.name: "NULL"}
+      - {onc_rpc.version: "3", onc_rpc.procedure.name: GETATTR}
+      - {onc_rpc.version: "3", onc_rpc.procedure.name: LOOKUP}
+      - {onc_rpc.version: "3", onc_rpc.procedure.name: READ}
+      - {onc_rpc.version: "3", onc_rpc.procedure.name: WRITE}
+      - {onc_rpc.version: "4", onc_rpc.procedure.name: "NULL"}
+      - {onc_rpc.version: "4", onc_rpc.procedure.name: COMPOUND}
+
+  # ---- the long-running processes of a node, each under its own process
+  # resource and sized by what it is (`process.executable.name`). The
+  # kubelet, containerd and the collector are Go programs with a couple of
+  # dozen threads and a hundred megabytes or two; systemd, sshd and chronyd
+  # are small and single-threaded, and the last two do next to nothing.
+  #
+  # CPU, in cores: the kubelet's and containerd's work follows the node's,
+  # the collector's is the telemetry it ships and follows the shop's traffic
+  # closely, and the other three do not care. Utilization is that over the
+  # node's eight CPUs, as the receiver reports it, and the time adds it up:
+  # eight seconds of CPU for every second at 1.
+  process.cpu.utilization:
+    model: level
+    base: 0.125
+    spread: 0.2
+    load: 0.4
+    noise: 0.08
+    weights:
+      state: {user: 0.62, system: 0.36, wait: 0.02}
+      process.executable.name: {kubelet: 0.055, containerd: 0.03, otelcol-contrib: 0.05, systemd: 0.004, sshd: 0.00002, chronyd: 0.00004}
+    cases:
+      - {when: {process.executable.name: otelcol-contrib}, load: 0.8}
+      - {when: {process.executable.name: [systemd, sshd, chronyd]}, load: 0}
+  process.cpu.time: {adds_up: process.cpu.utilization, each: 8}
+  # Resident memory, in MiB. The collector's grows with the batches it holds.
+  process.memory.usage:
+    model: level
+    base: 1Mi
+    spread: 0.15
+    load: 0
+    noise: 0.01
+    weights: &process_rss
+      process.executable.name: {kubelet: 105, containerd: 62, otelcol-contrib: 210, systemd: 13, sshd: 7, chronyd: 3.6}
+    cases: &process_rss_cases
+      - {when: {process.executable.name: otelcol-contrib}, load: 0.15, noise: 0.03}
+      - {when: {process.executable.name: [sshd, chronyd]}, spread: 0.03, noise: 0.001}
+  # The receiver reports a percentage here: a MiB is 0.00305% of 32 GiB.
+  process.memory.utilization:
+    model: level
+    base: 0.0030517578125
+    spread: 0.15
+    load: 0
+    noise: 0.01
+    twin: process.memory.usage
+    weights: *process_rss
+    cases: *process_rss_cases
+  # Address space, in MiB: gigabytes for a Go runtime, however little of it
+  # is resident.
+  process.memory.virtual:
+    model: level
+    base: 1Mi
+    spread: 0.03
+    load: 0
+    noise: 0.001
+    weights:
+      process.executable.name: {kubelet: 2350, containerd: 2650, otelcol-contrib: 1720, systemd: 172, sshd: 15.5, chronyd: 84}
+  # Bytes that reached the disk. containerd writes the containers' output to
+  # their log files; the collector reads those from the page cache.
+  process.disk.io:
+    model: rate
+    base: 1
+    spread: 0.3
+    load: 0.5
+    noise: 0.3
+    weights:
+      direction: {write: 1, read: 0.02}
+      process.executable.name: {kubelet: 3500, containerd: 60000, otelcol-contrib: 1200, systemd: 200, sshd: 0, chronyd: 1.1}
+  # Read and write calls, whatever they were made on: the kubelet reads the
+  # cgroup files of every container, containerd writes a log line for every
+  # one it reads from a container.
+  process.disk.operations:
+    model: rate
+    base: 1
+    spread: 0.2
+    load: 0.3
+    noise: 0.15
+    weights:
+      direction: {read: 1, write: 0.12}
+      process.executable.name: {kubelet: 2600, containerd: 950, otelcol-contrib: 620, systemd: 55, sshd: 0.01, chronyd: 0.3}
+    cases:
+      - {when: {process.executable.name: containerd, direction: write}, base: 900}
+  # A Go runtime parks and wakes its threads hundreds of times a second and
+  # is rarely preempted, unless the node is short of CPUs. A daemon that
+  # sleeps between polls never is.
+  process.context_switches:
+    model: rate
+    base: 1
+    spread: 0.2
+    load: 0.3
+    noise: 0.1
+    weights:
+      type: {voluntary: 0.94, involuntary: 0.06}
+      process.executable.name: {kubelet: 950, containerd: 640, otelcol-contrib: 520, systemd: 28, sshd: 0.02, chronyd: 0.15}
+    cases:
+      - {when: {process.executable.name: [systemd, sshd, chronyd]}, load: 0}
+      - {when: {type: involuntary}, role: saturation}
+      - {when: {process.executable.name: [sshd, chronyd], type: involuntary}, base: 0}
+  # Major faults are next to none while the node has memory to spare for the
+  # programs' own pages, and frequent when it has not.
+  process.paging.faults:
+    model: rate
+    base: 1
+    spread: 0.2
+    load: 0.3
+    noise: 0.2
+    weights:
+      type: {minor: 1, major: 0.00004}
+      process.executable.name: {kubelet: 420, containerd: 260, otelcol-contrib: 180, systemd: 30, sshd: 0.01, chronyd: 0.02}
+    cases:
+      - {when: {type: major}, role: saturation, surge: 0.004}
+  # The kubelet talks to the API server and probes the pods; the collector
+  # sends ten times what it receives, and as much as there is traffic;
+  # chronyd exchanges one 90-byte packet with its server every 16 seconds.
+  process.network.io:
+    model: rate
+    base: 1
+    spread: 0.2
+    load: 0.3
+    noise: 0.2
+    weights:
+      network.io.direction: {receive: 1, transmit: 0.6}
+      process.executable.name: {kubelet: 5000, containerd: 60, otelcol-contrib: 1500, systemd: 0, sshd: 0, chronyd: 5.6}
+    cases:
+      - {when: {process.executable.name: otelcol-contrib}, load: 0.9}
+      - {when: {process.executable.name: otelcol-contrib, network.io.direction: transmit}, base: 15000}
+      - {when: {process.executable.name: [containerd, chronyd]}, load: 0}
+      - {when: {process.executable.name: chronyd, network.io.direction: transmit}, base: 5.6}
+  # The same count under the receiver's name and the conventions' name.
+  process.threads:
+    model: level
+    base: 1
+    load: 0
+    noise: 0.02
+    weights: &process_threads
+      process.executable.name: {kubelet: 21, containerd: 24, otelcol-contrib: 16}
+    cases: &single_threaded
+      - {when: {process.executable.name: [systemd, sshd, chronyd]}, model: constant, value: 1}
+  process.thread.count:
+    model: level
+    base: 1
+    load: 0
+    noise: 0.02
+    twin: process.threads
+    weights: *process_threads
+    cases: *single_threaded
+  # systemd holds a descriptor or two for every unit and socket it manages,
+  # containerd the pipes of every container.
+  process.open_file_descriptors:
+    model: level
+    base: 1
+    load: 0.05
+    noise: 0.03
+    weights: &process_fds
+      process.executable.name: {kubelet: 86, containerd: 130, otelcol-contrib: 64, systemd: 210, sshd: 7, chronyd: 9}
+    cases: &fixed_fds
+      - {when: {process.executable.name: [sshd, chronyd]}, load: 0, noise: 0}
+  process.unix.file_descriptor.count:
+    model: level
+    base: 1
+    load: 0.05
+    noise: 0.03
+    twin: process.open_file_descriptors
+    weights: *process_fds
+    cases: *fixed_fds
+  process.signals_pending: {model: constant, value: 0}
+  # Handles are a Windows notion.
+  process.handles: {model: constant, value: 0}
+  process.windows.handle.count: {model: constant, value: 0}
+
+# What the node's syslog holds, written by every node under its own resource,
+# less what the kubelet and containerd say: the Kubernetes units ship those
+# two from the journal, and what is here goes with them (their cron jobs'
+# pods come and go on a node every 48 minutes; their saturated containers
+# are restarted 0.006 times a second per node at full strength, six in ten
+# because the kernel killed them). The containers a line names are
+# identified by id only: a node's line cannot be told which pods the
+# simulated cluster runs.
+logs:
+  # The steady background of a Kubernetes node: every exec probe runs runc,
+  # which leaves a transient mount unit for systemd to clean up. The VPC CNI's
+  # pod is probed that way twice every ten seconds.
+  - rate: 0.2
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: run-containerd-runc-k8s.io-{hex:64}-runc.{hex:6}.mount: Deactivated successfully.'
+    attrs: {log.file.name: messages}
+
+  # Containers coming and going: every one is a scope unit, started when the
+  # container is and accounted for when it ends. A cron job's pod is two: the
+  # sandbox, which uses next to no CPU, and the container.
+  - rate: 0.000694
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: Started cri-containerd-{id=hex:64}.scope - libcontainer container {id}.'
+    attrs: {log.file.name: messages}
+  - rate: 0.000694
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: cri-containerd-{hex:64}.scope: Deactivated successfully.'
+    attrs: {log.file.name: messages}
+  - rate: 0.000694
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: cri-containerd-{hex:64}.scope: Consumed {cpu} CPU time.'
+    attrs: {log.file.name: messages}
+    rows:
+      - {cpu: "{int:19:58}ms"}
+      - {cpu: "{float:1.012:8.749:3}s"}
+  # What a pod leaves behind when it goes: its network namespace and its
+  # service account token's volume.
+  - rate: 0.000347
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: run-netns-cni\x2d{hex:8}\x2d{hex:4}\x2d{hex:4}\x2d{hex:4}\x2d{hex:12}.mount: Deactivated successfully.'
+    attrs: {log.file.name: messages}
+  - rate: 0.000347
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: var-lib-kubelet-pods-{hex:8}\x2d{hex:4}\x2d{hex:4}\x2d{hex:4}\x2d{hex:12}-volumes-kubernetes.io\x7eprojected-kube\x2dapi\x2daccess\x2d{pick:x7k2p|m9wqz|4hhvn|tb6lc|zr8fd|n5jgs}.mount: Deactivated successfully.'
+    attrs: {log.file.name: messages}
+
+  # Housekeeping: the daily log rotation, the SSM agent renewing its
+  # credentials every half hour, and the rare login.
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: Starting logrotate.service - Rotate log files...'
+    attrs: {log.file.name: messages}
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: logrotate.service: Deactivated successfully.'
+    attrs: {log.file.name: messages}
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: Finished logrotate.service - Rotate log files.'
+    attrs: {log.file.name: messages}
+  - rate: 0.00056
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} amazon-ssm-agent[2104]: {time:date} {time:hms} INFO EC2RoleProvider Successfully connected with instance profile role credentials'
+    attrs: {log.file.name: messages}
+  - rate: 0.00056
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} amazon-ssm-agent[2104]: {time:date} {time:hms} INFO [CredentialRefresher] Next credential rotation will be in 29.9999{int:10000000000:99999999999} minutes'
+    attrs: {log.file.name: messages}
+  - rate: 0.00001
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} sshd[{int:20000:4190000}]: Accepted publickey for ec2-user from {ip} port {int:32768:60999} ssh2: ED25519 SHA256:{pick:Wq3nZ0mVbC8eY1uTtK5rJ2xHs9aLdP7oGfI4yN6kEMc|p8RkT2vNq0JwX5sYb7uLzD3mFhA1cGe9oVi6KtU4yBE|3mXcV7bQeR1tY9uJ5kLs0oP2dZaF8gHnW6iTqNyK4vA}'
+    attrs: {log.file.name: secure}
+  - rate: 0.00001
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd-logind[1794]: New session {int:3:900} of user ec2-user.'
+    attrs: {log.file.name: messages}
+
+  # Only on a saturated node. Its containers are restarted, 0.006 a second at
+  # full strength. Six in ten because the kernel killed what outgrew its
+  # memory limit, and their scope fails; the others were stopped by the
+  # kubelet, and their scope ends as any does. Each had used minutes or hours
+  # of CPU, and each has a successor. What the kernel says of a kill goes by
+  # the resources every container of the cluster has (the Kubernetes units'
+  # request of 512 MiB and limit of 1 GiB): just under the limit resident,
+  # and the score the kubelet gives such a request on a 32 GiB node. A row is
+  # a runtime: its process name, its user and the address space it reserves.
+  - rate: 0
+    surge: 0.0036
+    role: saturation
+    severity: error
+    entity: host
+    body: '{time:syslog} {host.name} kernel: Memory cgroup out of memory: Killed process {int:8000:4190000} ({comm}) total-vm:{vm}kB, anon-rss:{int:1012000:1043000}kB, file-rss:{int:0:5200}kB, shmem-rss:0kB, UID:{uid} pgtables:{pt}kB oom_score_adj:985'
+    attrs: {log.file.name: messages}
+    rows:
+      - {comm: java, uid: "1000", vm: "{int:4100000:6400000}", pt: "{int:2300:2900}"}
+      - {comm: java, uid: "1000", vm: "{int:4100000:6400000}", pt: "{int:2300:2900}"}
+      - {comm: python3.12, uid: "1000", vm: "{int:1400000:2600000}", pt: "{int:2150:2500}"}
+      - {comm: python3.12, uid: "1000", vm: "{int:1400000:2600000}", pt: "{int:2150:2500}"}
+      - {comm: server, uid: "1000", vm: "{int:1800000:2600000}", pt: "{int:2100:2400}"}
+      - {comm: node, uid: "1000", vm: "{int:11400000:11900000}", pt: "{int:2600:3400}"}
+      - {comm: dotnet, uid: "1654", vm: "{int:3300000:4800000}", pt: "{int:2400:3100}"}
+      - {comm: otelcol-contrib, uid: "10001", vm: "{int:2100000:2900000}", pt: "{int:2200:2500}"}
+  - rate: 0
+    surge: 0.0036
+    role: saturation
+    severity: warn
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: cri-containerd-{hex:64}.scope: Failed with result ''oom-kill''.'
+    attrs: {log.file.name: messages}
+  - rate: 0
+    surge: 0.0024
+    role: saturation
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: cri-containerd-{hex:64}.scope: Deactivated successfully.'
+    attrs: {log.file.name: messages}
+  - rate: 0
+    surge: 0.006
+    role: saturation
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: cri-containerd-{hex:64}.scope: Consumed {cpu} CPU time.'
+    attrs: {log.file.name: messages}
+    rows:
+      - {cpu: "{int:2:59}min {float:1.001:59.999:3}s"}
+      - {cpu: "{int:2:59}min {float:1.001:59.999:3}s"}
+      - {cpu: "{int:1:9}h {int:1:59}min {float:1.001:59.999:3}s"}
+  - rate: 0
+    surge: 0.006
+    role: saturation
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: Started cri-containerd-{id=hex:64}.scope - libcontainer container {id}.'
+    attrs: {log.file.name: messages}
+  # A listener that cannot accept fast enough is taken for the target of a
+  # SYN flood.
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    severity: warn
+    entity: host
+    body: '{time:syslog} {host.name} kernel: TCP: request_sock_TCP: Possible SYN flooding on port {pick:8080|8080|8443|9090}. Sending cookies.  Check SNMP counters.'
+    attrs: {log.file.name: messages}
+
+  # Only when things fail around the node: the NFS server stops answering
+  # and comes back (the retransmits above), and the SSM agent cannot reach
+  # its service.
+  - rate: 0
+    surge: 0.008
+    role: errors
+    severity: warn
+    entity: host
+    body: '{time:syslog} {host.name} kernel: nfs: server fs-0c41d9e7b2a6f3581.efs.{region}.amazonaws.com not responding, still trying'
+    attrs: {log.file.name: messages}
+  - rate: 0
+    surge: 0.008
+    role: errors
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} kernel: nfs: server fs-0c41d9e7b2a6f3581.efs.{region}.amazonaws.com OK'
+    attrs: {log.file.name: messages}
+  - rate: 0
+    surge: 0.004
+    role: errors
+    severity: error
+    entity: host
+    body: '{time:syslog} {host.name} amazon-ssm-agent[2104]: {time:date} {time:hms} ERROR [HealthCheck] error when calling AWS APIs. error details - RequestError: send request failed caused by: Post "https://ssm.{region}.amazonaws.com/": dial tcp {pick:10.0.10.87|10.0.12.214|10.0.13.41}:443: i/o timeout'
+    attrs: {log.file.name: messages}

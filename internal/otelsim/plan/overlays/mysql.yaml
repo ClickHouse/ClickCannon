@@ -1,0 +1,843 @@
+# MySQL 8.4, as the collector's mysql receiver reports it (SHOW GLOBAL STATUS,
+# InnoDB, performance_schema), plus the server's error log and slow query log.
+#
+# The story behind the numbers: one schema, the one the simulated services
+# write to, on an 8 GiB buffer pool that holds the whole 3 GiB data set, so
+# nothing is read from disk. The services send plain autocommit INSERTs and
+# UPDATEs (text protocol, no server-side prepared statements) and never SELECT
+# or DELETE: every statement of theirs is a row write and a commit. A call is
+# one such statement on the table the services name; for every twenty of them
+# there is one on each of the two side tables. Beside that the server has work
+# of its own, which does not follow the load: the collector's fourteen
+# statements a minute (the only SELECTs) and the event scheduler, which
+# expires stale rows once a minute. The server is the writable half of a
+# source-source pair and replicates its idle peer back on a channel named
+# `peer`.
+#
+# What the services cause is so much per call they make (`per: calls`); what
+# the server does on its own account is a `plus`.
+#
+# In trouble: saturation is a disk that cannot keep up and sessions piling
+# up behind slow commits (pending I/O, connections, running threads, open
+# transactions) and now and then behind a row one of them holds (row lock
+# waits, and the expiry's lock wait timeouts in the error log); errors are
+# statements that fail and clients that drop their connections; latency is
+# in the statement and table wait times, in the slow query log and in what
+# purge has left to do.
+#
+# The receiver reports everything under one resource and tells schemas, tables
+# and indexes apart by data point attributes, hence `point: true`.
+unit: mysql
+
+entities:
+  schema:
+    point: true
+    attrs:
+      schema: {topology: namespaces, default: [payments]}
+  table:
+    in: schema
+    point: true
+    attrs:
+      table:
+        topology: collections
+        default: [payments]
+        also: [idempotency_keys, outbox_events]
+
+scopes:
+  - {prefix: mysql.table., entity: table}
+  - {prefix: mysql.index., entity: table}
+  - {prefix: mysql.statement_event., entity: schema}
+
+dimensions:
+  mysql.column.name: [id]
+
+# Every metric below has a rule, and a rule that wants a metric to react to
+# incidents says so itself: no role is left to be guessed from a name.
+defaults: {role: none}
+
+metrics:
+  # ---- the server
+  mysql.uptime: {model: uptime}
+  mysql.server.healthy: {model: constant, value: 1}
+
+  # ---- statements. Per call 0.55 INSERTs and 0.55 UPDATEs (half a call each
+  # on the services' table, a twentieth on each side table), and the
+  # collector's fourteen a minute besides. The counters further down that
+  # count what these statements do follow this one (`twin`), so that what is
+  # equal on a real server is equal here.
+  mysql.query.client.count: {model: rate, base: 1.1, per: calls, plus: 0.233}       # Questions
+  # Queries also counts statements run inside stored programs: here the one
+  # UPDATE of the event scheduler each minute, too few to tell the two apart.
+  mysql.query.count: {model: rate, base: 1.1, per: calls, plus: 0.233, twin: mysql.query.client.count}
+  # 2.85 ms a statement on average.
+  mysql.query.execution.time: {model: rate, base: 1.1, per: calls, plus: 0.233, each: 0.00285, sigma: 0.6, role: latency, twin: mysql.query.client.count}
+  # long_query_time = 0.1: one call in 250 has a statement that slow. When
+  # everything takes four times as long there are seven times as many (the
+  # role's four, and a surge), still a small part of all the time statements
+  # take. The slow query log below has an entry for each.
+  mysql.query.slow.count: {model: rate, base: 0.004, per: calls, load: 1, role: latency, surge: 0.015}
+  mysql.commands:
+    model: rate
+    base: 0
+    twin: mysql.query.client.count
+    attrs:
+      command: [alter_table, create_index, create_table, delete, delete_multi, insert, optimize, select, update, update_multi]
+    cases:
+      - {when: {command: insert}, base: 0.55, per: calls}
+      - {when: {command: update}, base: 0.55, per: calls, plus: 0.0167}    # and the event scheduler's
+      - {when: {command: select}, plus: 0.167}                             # the collector's ten a minute
+  mysql.prepared_statements: {model: rate, base: 0}
+  # A write is prepared and committed twice (engine and binary log); the
+  # collector's statements commit once each. A table is locked and unlocked
+  # for every statement that opens it, so external_lock is twice the table
+  # cache's hits. The collector's SHOW GLOBAL STATUS fills and reads a
+  # temporary table of 500 rows, and its queries on information_schema look
+  # up the data dictionary by key. A statement that fails is rolled back.
+  mysql.handlers:
+    model: rate
+    base: 0
+    twin: mysql.query.client.count
+    attrs:
+      kind: [commit, delete, discover, external_lock, mrr_init, prepare, read_first, read_key, read_last, read_next, read_prev, read_rnd, read_rnd_next, rollback, savepoint, savepoint_rollback, update, write]
+    cases:
+      - {when: {kind: commit}, base: 2.2, per: calls, plus: 0.22}
+      - {when: {kind: prepare}, base: 2.2, per: calls}
+      - {when: {kind: external_lock}, base: 1.1, per: calls, plus: 0.57, each: 2}
+      - {when: {kind: write}, base: 0.55, per: calls, plus: 8.55}
+      - {when: {kind: update}, base: 0.554, per: calls}
+      - {when: {kind: read_key}, base: 0.55, per: calls, plus: 1.74}
+      - {when: {kind: read_next}, base: 0.004, per: calls, plus: 1.41}
+      - {when: {kind: read_rnd_next}, plus: 16.7}
+      - {when: {kind: read_first}, plus: 0.132}
+      - {when: {kind: read_rnd}, plus: 0.035}
+      - {when: {kind: read_prev}, plus: 0.0044}
+      - {when: {kind: read_last}, plus: 0.0009}
+      - {when: {kind: rollback}, base: 0.0004, per: calls, role: errors, surge: 1}
+  # An UPDATE reads its row and changes it; the event scheduler's few rows
+  # are in both numbers too.
+  mysql.row_operations:
+    model: rate
+    base: 0.554
+    per: calls
+    twin: mysql.query.client.count
+    cases:
+      - {when: {operation: inserted}, base: 0.55}
+      - {when: {operation: deleted}, base: 0}
+  # Scans, sorts and temporary tables are all the collector's: its query on
+  # the statement digests sorts some 150 rows once a minute.
+  mysql.joins:
+    model: rate
+    base: 0
+    cases:
+      - {when: {kind: scan}, plus: 0.11}
+      - {when: {kind: range}, plus: 0.0088}
+      - {when: {kind: full}, plus: 0.0018}
+  mysql.sorts:
+    model: rate
+    base: 0
+    twin: mysql.query.client.count      # one stream for all four, so that rows move with scans
+    cases:
+      - {when: {kind: scan}, plus: 0.0154}
+      - {when: {kind: rows}, plus: 0.0154, each: 149, sigma: 0.3}
+      - {when: {kind: range}, plus: 0.0018}
+  mysql.tmp_resources:
+    model: rate
+    base: 0
+    cases:
+      - {when: {resource: tables}, plus: 0.088}
+      - {when: {resource: disk_tables}, plus: 0.00053}
+      - {when: {resource: files}, plus: 0.00018}
+
+  # ---- connections and threads. The services' pools keep their connections,
+  # so Connections, which counts every thread id handed out, moves with the
+  # clock and not with the load: the event scheduler's worker each minute, a
+  # batch account every ten minutes, a reconnect now and then, 69 an hour.
+  # After a month of that the ids stand near 52,000. When sessions pile up
+  # the pools open more, and clients that gave up come back.
+  mysql.connection.count: {model: rate, base: 0.0192, load: 0, role: saturation}
+  # aborted_clients: a client that went away without closing its connection
+  # (the error log has a line for each). aborted: a failed attempt to
+  # connect, a wrong password a couple of times a day. max_connections (151)
+  # is never reached: the pools' own limits come first.
+  mysql.connection.errors:
+    model: rate
+    base: 0
+    attrs:
+      error: [accept, internal, max_connections, peer_address, select, tcpwrap, aborted, aborted_clients, locked]
+    cases:
+      - {when: {error: aborted_clients}, base: 0.0015, per: calls, load: 1, role: errors}
+      - {when: {error: aborted}, base: 0.00002, load: 0, role: errors}
+  # The most there have been at once: both pools at their limit of 25, and
+  # the eight other sessions.
+  mysql.max_used_connections: {model: constant, value: 58}
+  # connected: the services' eight pooled connections, the collector, the
+  # peer's binlog dump and a few batch and admin sessions; the pools fill
+  # when sessions pile up. running: the dump thread and the collector's own
+  # statement, always, and now and then one of the services'; most of the
+  # pooled sessions when they pile up. cached: the thread cache, nine and full,
+  # until new connections take its threads. created is a counter, and has
+  # stood at the high-water mark since the cache filled.
+  mysql.threads:
+    model: ratio
+    base: 14
+    max: 58
+    load: 0.1
+    noise: 0.04
+    role: saturation
+    cases:
+      - {when: {kind: running}, base: 2.5, min: 2, max: 40, load: 0.3, noise: 0.25}
+      - {when: {kind: cached}, model: level, base: 9, load: -0.2, noise: 0.03, min: 0, max: 9, surge: -44}
+      - {when: {kind: created}, model: constant, value: 58}
+  mysql.thread.slow_launch: {model: rate, base: 0}
+  # A statement takes under 3 ms, so the receiver seldom finds one running:
+  # one look in six. In a pile-up it finds most of the running threads. Each
+  # one it finds is also a db.server.query_sample event, whose rate below is
+  # this level a minute.
+  mysql.session.active.count: {model: level, base: 0.4, per: calls, load: 1, noise: 0.3, min: 0, max: 50, role: saturation, surge: 70}
+  # 175 bytes in and 1.4 kB out for a statement on average: small statements
+  # and OK packets, the collector's result sets, and the binary log that the
+  # dump thread sends the peer.
+  mysql.client.network.io:
+    model: rate
+    base: 1.1
+    per: calls
+    plus: 0.233
+    each: 175
+    sigma: 0.5
+    twin: mysql.query.client.count
+    cases:
+      - {when: {kind: sent}, each: 1410, sigma: 1.2}
+  mysql.mysqlx_connections: {model: rate, base: 0}           # nobody uses the X protocol
+  mysql.mysqlx_worker_threads:
+    model: constant
+    value: 1
+    weights: {kind: {available: 2, active: 0}}
+
+  # ---- InnoDB buffer pool: 8 GiB of 16 KiB pages, 524288 in all
+  mysql.page_size: {model: constant, value: 16384}
+  mysql.buffer_pool.limit: {model: constant, value: 8Gi}
+  mysql.buffer_pool.pages:
+    model: constant
+    value: 1
+    weights: {kind: {total: 524288, data: 190000, misc: 6300, free: 327988}}
+  mysql.buffer_pool.data_pages:
+    model: share
+    by: status
+    total: 190000
+    shares: {dirty: 0.0005}
+    slack: clean
+    load: 0.8
+    noise: 0.3
+  mysql.buffer_pool.usage:
+    model: share
+    by: status
+    total: 3112960000        # 190000 pages
+    shares: {dirty: 0.0005}
+    slack: clean
+    load: 0.8
+    noise: 0.3
+    twin: mysql.buffer_pool.data_pages
+  # Every page asked for is in the pool: no reads from disk, no read-ahead.
+  # The collector's queries on the data dictionary ask for pages too.
+  mysql.buffer_pool.operations:
+    model: rate
+    base: 0
+    cases:
+      - {when: {operation: read_requests}, base: 14, per: calls, plus: 12.3}
+      - {when: {operation: write_requests}, base: 11, per: calls}
+
+  # ---- InnoDB I/O. Every call dirties two or three pages. Each is flushed
+  # through the doublewrite buffer, so pages flushed, pages written and
+  # doublewrite pages are one number, and the bytes written are two pages
+  # for each. A commit is one redo write and one fsync. The data files are
+  # never read.
+  mysql.buffer_pool.page_flushes: {model: rate, base: 2.5, per: calls}
+  mysql.page_operations:
+    model: rate
+    base: 2.5                  # written
+    per: calls
+    twin: mysql.buffer_pool.page_flushes
+    cases:
+      - {when: {operation: created}, base: 0.012}
+      - {when: {operation: read}, base: 0}
+  mysql.double_writes:
+    model: rate
+    base: 2.5                  # pages_written
+    per: calls
+    twin: mysql.buffer_pool.page_flushes
+    cases:
+      - {when: {kind: writes}, base: 1}
+  mysql.innodb.data_file.io:
+    model: rate
+    base: 2.5
+    per: calls
+    each: 32768
+    twin: mysql.buffer_pool.page_flushes
+    cases:
+      - {when: {disk.io.direction: read}, base: 0}
+  mysql.operations:
+    model: rate
+    base: 1
+    per: calls
+    weights: {operation: {writes: 5.4, fsyncs: 2.5, reads: 0}}
+  mysql.log_operations:
+    model: rate
+    base: 1
+    per: calls
+    weights: {operation: {write_requests: 8.8, writes: 1.15, fsyncs: 1.2, waits: 0}}
+  # Nothing waits for the disk, until the disk cannot keep up.
+  mysql.innodb.operation.pending:
+    model: level
+    base: 0.03
+    load: 1
+    noise: 0.5
+    min: 0
+    max: 64
+    role: saturation
+    surge: 3
+    weights: {operation: {fsyncs: 1, writes: 0.6, reads: 0}}
+  # The redo log grows by some 340 bytes a second. While any page is dirty
+  # the checkpoint stays innodb_log_recent_closed_size (2 MiB) behind the
+  # oldest change not yet flushed, which here is a minute or two old: 2.13 MB
+  # behind in all (the growth rates differ so that both move by the same
+  # number of bytes).
+  mysql.innodb.redo_log.lsn.current: {model: constant, value: 41870563412, growth: 0.0007}
+  mysql.innodb.redo_log.lsn.checkpoint: {model: constant, value: 41868432260, growth: 0.0007000356308158552}
+  mysql.innodb.redo_log.checkpoint.age: {model: constant, value: 2131152}
+
+  # ---- transactions and locks. Autocommit statements of a few milliseconds:
+  # hardly ever is one open when the receiver looks. In a pile-up most of the
+  # sessions that are at work have one open, and the oldest is the best part
+  # of a minute old.
+  mysql.innodb.transaction.active.count: {model: level, base: 0.25, per: calls, load: 1, noise: 0.3, min: 0, max: 50, role: saturation, surge: 60}
+  mysql.innodb.transaction.active.duration.max: {model: level, base: 0.15, load: 0.5, noise: 0.6, min: 0, role: saturation, surge: 55}
+  # What purge has not yet removed: a few minutes' worth of the UPDATEs, and
+  # four times that when everything, purge included, takes four times as
+  # long. (It cannot grow faster than transactions commit, which is why it
+  # does not follow saturation as a queue would.)
+  mysql.innodb.history_list.length: {model: level, base: 220, per: calls, load: 0.5, noise: 0.35, min: 0, role: latency}
+  mysql.locks:                 # table locks: InnoDB takes none, the collector's queries do
+    model: rate
+    base: 0
+    cases:
+      - {when: {kind: immediate}, plus: 0.132}
+  # The services never want the same row at the same time, so nothing waits
+  # for a row lock. In a pile-up transactions stay open and keep their rows,
+  # and what wants one of those rows waits for it (the expiry wants every
+  # stale one): seven seconds on average, five waits a minute when the
+  # pile-up is at its worst, whatever the traffic. `time` is in milliseconds
+  # and grows with every wait. The average and the maximum are the server's
+  # since it started, a month and an incident or two ago; the maximum is a
+  # wait that ran into innodb_lock_wait_timeout (50 s).
+  mysql.row_locks:
+    model: rate
+    base: 0
+    load: 0
+    role: saturation
+    surge: 0.09
+    twin: mysql.innodb.row_lock.wait.count      # one stream for both kinds
+    cases:
+      - {when: {kind: time}, each: 7400, sigma: 0.4}
+  # Waits in progress: how many begin a second times how long one lasts, so
+  # one or none.
+  mysql.innodb.row_lock.wait.count: {model: level, base: 0, load: 0, noise: 0, min: 0, max: 2, role: saturation, surge: 0.67}
+  mysql.innodb.row_lock.wait.duration.avg: {model: constant, value: 7.4}
+  mysql.innodb.row_lock.wait.duration.max: {model: constant, value: 50.418}
+
+  # ---- caches and files. Every table has long been open and cached, the
+  # collector's dictionary and performance_schema tables included.
+  mysql.table_open_cache:
+    model: rate
+    base: 0
+    twin: mysql.query.client.count
+    cases:
+      - {when: {status: hit}, base: 1.1, per: calls, plus: 0.57}
+  mysql.opened_resources:
+    model: rate
+    base: 0
+    cases:
+      - {when: {kind: file}, plus: 0.0018}
+  mysql.table.open: {entity: instance, model: constant, value: 212}
+  mysql.file.open: {model: constant, value: 7}
+  # No MyISAM tables: the 8 MB key buffer is untouched.
+  mysql.myisam.key_cache.block.unused: {model: constant, value: 6698}
+  mysql.myisam.key_cache.block.used.max: {model: constant, value: 0}
+  mysql.myisam.key_cache.request: {model: rate, base: 0}
+  mysql.myisam.key_cache.disk.operation: {model: rate, base: 0}
+
+  # ---- replication from the peer, which has nothing of its own to send
+  mysql.replica.thread.running:
+    model: constant
+    value: 1
+    attrs: {mysql.replica.channel.name: [peer]}
+  mysql.replica.time_behind_source: {model: level, base: 0.04, load: 0, noise: 1, min: 0, role: latency}
+  mysql.replica.sql_delay: {model: constant, value: 0}
+  mysql.replica.temp_table.open: {model: constant, value: 0}
+
+  # ---- per table (information_schema.tables). The numbers are those of the
+  # table the services use; the two beside it have cases of their own.
+  mysql.table.rows:
+    model: constant
+    value: 12400000
+    growth: 0.0015             # the 18,600 rows a day the services insert
+    cases:
+      - {when: {table: idempotency_keys}, value: 635000}
+      - {when: {table: outbox_events}, value: 534000}
+  mysql.table.average_row_length:
+    model: constant
+    value: 176
+    cases:
+      - {when: {table: idempotency_keys}, value: 98}
+      - {when: {table: outbox_events}, value: 413}
+  mysql.table.size:            # data is rows times average row length
+    model: constant
+    value: 2183135232
+    growth: 0.0015
+    cases:
+      - {when: {kind: index}, value: 622854144}
+      - {when: {table: idempotency_keys}, value: 62242816}
+      - {when: {table: idempotency_keys, kind: index}, value: 38273024}
+      - {when: {table: outbox_events}, value: 220545024}
+      - {when: {table: outbox_events, kind: index}, value: 16269312}
+  # AUTO_INCREMENT: a little ahead of the row count. `id` is BIGINT UNSIGNED,
+  # except in idempotency_keys, where it is INT UNSIGNED. The three are
+  # floating-point gauges, so they are left without `growth`, which would
+  # give ids a fraction.
+  mysql.table.auto_increment.usage:
+    model: constant
+    value: 13254871
+    cases:
+      - {when: {table: idempotency_keys}, value: 668113}
+      - {when: {table: outbox_events}, value: 571906}
+  mysql.table.auto_increment.limit:
+    model: constant
+    value: 18446744073709551615
+    cases:
+      - {when: {table: idempotency_keys}, value: 4294967295}
+  mysql.table.auto_increment.utilization:      # usage / limit
+    model: constant
+    value: 7.185479967107555e-13
+    cases:
+      - {when: {table: idempotency_keys}, value: 0.00015555717985973628}
+      - {when: {table: outbox_events}, value: 3.1003086382874745e-14}
+
+  # ---- per table (performance_schema): row operations and what they waited.
+  # A table's share of the calls is 1 in 1.1 for the services' table and 0.05
+  # in 1.1 for a side table, so a base of 0.55 is half a call on the services'
+  # table: half the calls are an INSERT, the other half an UPDATE that
+  # fetches its row and changes it. Nothing is ever deleted. A row is
+  # inserted once and updated once, so the three are one number: all of a
+  # table's series here and under its indexes share one stream, and
+  # mysql.table.rows only lends it its name. The time is so much for each
+  # operation counted, and four times that when everything is slow.
+  mysql.table.io.wait.count:
+    model: rate
+    base: 0.55
+    per: calls
+    twin: mysql.table.rows
+    cases:
+      - {when: {operation: delete}, base: 0}
+  mysql.table.io.wait.time:    # ns: 12 us a fetch, 60 us an insert, 70 us an update
+    model: rate
+    base: 0.55
+    per: calls
+    each: 12000
+    sigma: 0.35
+    role: latency
+    twin: mysql.table.rows
+    cases:
+      - {when: {operation: insert}, each: 60000, sigma: 0.3}
+      - {when: {operation: update}, each: 70000, sigma: 0.4}
+      - {when: {operation: delete}, base: 0}
+  # InnoDB tables are only ever locked "externally", once per statement, about
+  # half a microsecond: for writing by every INSERT and UPDATE (two locks for
+  # every row inserted, then), and never for reading, since nothing SELECTs
+  # from them.
+  mysql.table.lock_wait.read.count: {model: rate, base: 0}
+  mysql.table.lock_wait.read.time: {model: rate, base: 0}
+  mysql.table.lock_wait.write.count:
+    model: rate
+    base: 0
+    twin: mysql.table.rows
+    cases:
+      - {when: {kind: external}, base: 0.55, per: calls, each: 2}
+  mysql.table.lock_wait.write.time:
+    model: rate
+    base: 0
+    twin: mysql.table.rows
+    cases:
+      - {when: {kind: external}, base: 0.55, per: calls, each: 1100, sigma: 0.3}
+
+  # ---- per index. performance_schema counts an insert under no index (the
+  # receiver calls it NONE) and a fetch or an update under the index that
+  # found the row, here always the primary key: every number is the table's
+  # own, under one index or the other.
+  mysql.index.io.wait.count:
+    model: rate
+    base: 0.55
+    per: calls
+    twin: mysql.table.rows
+    attrs: {index: [PRIMARY, NONE]}
+    cases:
+      - {when: {operation: delete}, base: 0}
+      - {when: {index: PRIMARY, operation: insert}, base: 0}
+      - {when: {index: NONE, operation: [fetch, update]}, base: 0}
+  mysql.index.io.wait.time:
+    model: rate
+    base: 0.55
+    per: calls
+    each: 12000
+    sigma: 0.35
+    role: latency
+    twin: mysql.table.rows
+    attrs: {index: [PRIMARY, NONE]}
+    cases:
+      - {when: {operation: insert}, each: 60000, sigma: 0.3}
+      - {when: {operation: update}, each: 70000, sigma: 0.4}
+      - {when: {operation: delete}, base: 0}
+      - {when: {index: PRIMARY, operation: insert}, base: 0}
+      - {when: {index: NONE, operation: [fetch, update]}, base: 0}
+
+  # ---- per statement digest (events_statements_summary_by_digest): the two
+  # statements the services run, under the digests the events below give
+  # them, and the UPDATE with which the event scheduler expires stale rows.
+  # The text is DIGEST_TEXT as the server normalises it. Half the calls run
+  # the INSERT and half the UPDATE; the INSERT affects a row and examines
+  # none, the UPDATE examines the row it affects. The expiry runs once a
+  # minute whatever the load and finds a row for one call in 250. When
+  # statements fail, the digests count the errors. The expiry fails when it
+  # has waited too long for a row lock, and then the error log has a line.
+  mysql.statement_event.count:
+    model: rate
+    base: 0
+    twin: mysql.statement_event.wait.time
+    attrs:
+      kind: [errors, warnings, rows_affected, rows_sent, rows_examined, created_tmp_disk_tables, created_tmp_tables, sort_merge_passes, sort_rows, no_index_used]
+    rows:
+      - {digest: "2eefb5a5afa1215de5709377918d1266e98c4804596025332d7dacfcc479729f", digest_text: "INSERT INTO `payments` ( `id` , `order_id` , `amount_cents` , `currency` , `status` ) VALUES (...)"}
+      - {digest: "c12675a0b75d97143d9d91df7ead96d871b404ab09c9a7ce0e8342c0035f64de", digest_text: "UPDATE `payments` SET `status` = ? , `provider_ref` = ? WHERE `id` = ?"}
+      - {digest: "4f029f63fc024ac2e3c2c3b189aa1d3a2f6a288387348f36181f4ac71e7a2f67", digest_text: "UPDATE `payments` SET `status` = ? WHERE `status` = ? AND `created_at` < NOW ( ) - INTERVAL ? MINUTE LIMIT ?"}
+    cases:
+      - {when: {digest: "2eefb5a5*", kind: rows_affected}, base: 0.5, per: calls}
+      - {when: {digest: "c12675a0*", kind: [rows_affected, rows_examined]}, base: 0.5, per: calls}
+      - {when: {digest: "4f029f63*", kind: [rows_affected, rows_examined]}, base: 0.004, per: calls}
+      - {when: {digest: ["2eefb5a5*", "c12675a0*"], kind: errors}, base: 0.0002, per: calls, role: errors, surge: 0.5}
+      - {when: {digest: "4f029f63*", kind: errors}, base: 0.00002, load: 0, role: saturation, surge: 0.004}
+  # ns: 2.6 ms an INSERT and 2.5 ms an UPDATE, for each one run; a quarter of
+  # a millisecond a minute for the expiry, which mostly finds nothing to do.
+  mysql.statement_event.wait.time:
+    model: rate
+    base: 0.5
+    per: calls
+    each: 2.6M
+    sigma: 0.4
+    role: latency
+    rows:
+      - {digest: "2eefb5a5afa1215de5709377918d1266e98c4804596025332d7dacfcc479729f", digest_text: "INSERT INTO `payments` ( `id` , `order_id` , `amount_cents` , `currency` , `status` ) VALUES (...)"}
+      - {digest: "c12675a0b75d97143d9d91df7ead96d871b404ab09c9a7ce0e8342c0035f64de", digest_text: "UPDATE `payments` SET `status` = ? , `provider_ref` = ? WHERE `id` = ?"}
+      - {digest: "4f029f63fc024ac2e3c2c3b189aa1d3a2f6a288387348f36181f4ac71e7a2f67", digest_text: "UPDATE `payments` SET `status` = ? WHERE `status` = ? AND `created_at` < NOW ( ) - INTERVAL ? MINUTE LIMIT ?"}
+    cases:
+      - {when: {digest: "c12675a0*"}, each: 2.5M}
+      - {when: {digest: "4f029f63*"}, per: none, base: 4167, each: 0, load: 0, noise: 0.25}
+
+logs:
+  # The slow query log (long_query_time = 0.1), at the rate of
+  # mysql.query.slow.count: the statements are the ones the services run,
+  # from the pods they run on. `# Time` is when the statement ended and
+  # `SET timestamp` when it began.
+  - rate: 0.004
+    per: calls
+    severity: info
+    role: latency
+    from_topology: {statement: statement, client: client, host: client_address}
+    rows:
+      - {statement: "INSERT INTO payments (id, order_id, amount_cents, currency, status) VALUES (?, ?, ?, ?, 'pending')", client: payment-service, host: 10.244.1.6}
+      - {statement: "UPDATE payments SET status = ?, provider_ref = ? WHERE id = ?", client: payment-service, host: 10.244.2.5}
+    body: "# Time: {time:date}T{time:hms}.{time:us}Z\n# User@Host: {client}[{client}] @  [{host}]  Id: {int:12003:51988}\n# Query_time: {took=float:0.1:0.3:6}  Lock_time: 0.00000{int:1:9} Rows_sent: 0  Rows_examined: 0\nSET timestamp={time:-took:unix};\n{statement};"
+    attrs: {log.file.name: mysql-slow.log}
+  # The entries that are only written when everything is slow: more of them,
+  # and longer.
+  - rate: 0
+    surge: 0.015
+    per: calls
+    severity: info
+    role: latency
+    from_topology: {statement: statement, client: client, host: client_address}
+    rows:
+      - {statement: "INSERT INTO payments (id, order_id, amount_cents, currency, status) VALUES (?, ?, ?, ?, 'pending')", client: payment-service, host: 10.244.1.6}
+      - {statement: "UPDATE payments SET status = ?, provider_ref = ? WHERE id = ?", client: payment-service, host: 10.244.2.5}
+    body: "# Time: {time:date}T{time:hms}.{time:us}Z\n# User@Host: {client}[{client}] @  [{host}]  Id: {int:12003:51988}\n# Query_time: {took=lognorm:0.35:0.4:6}  Lock_time: 0.0000{int:10:99} Rows_sent: 0  Rows_examined: 0\nSET timestamp={time:-took:unix};\n{statement};"
+    attrs: {log.file.name: mysql-slow.log}
+
+  # The error log (log_error_verbosity = 3, so notes are written too). The
+  # number after the timestamp is the id of the thread that wrote the line:
+  # a connection's, or 0 for a background thread. New ids are a little above
+  # 52,000 by now.
+  #
+  # A client that went away without closing its connection, at the rate of
+  # mysql.connection.errors' aborted_clients.
+  - rate: 0.0015
+    per: calls
+    severity: info
+    role: errors
+    from_topology: {client: client, db: namespace, host: client_address}
+    rows:
+      - {client: payment-service, db: payments, host: 10.244.1.6}
+    body: "{time:date}T{time:hms}.{time:us}Z {conn=int:12003:51988} [Note] [MY-010914] [Server] Aborted connection {conn} to db: '{db}' user: '{client}' host: '{host}' ({pick:Got an error reading communication packets|Got an error reading communication packets|Got an error reading communication packets|Got timeout reading communication packets|The client was disconnected by the server because of inactivity.})."
+    attrs: {log.file.name: error.log}
+  # A wrong password, a couple of times a day whatever the load: the
+  # `aborted` of mysql.connection.errors.
+  - rate: 0.00002
+    load: 0
+    severity: info
+    role: errors
+    from_topology: {client: client, host: client_address}
+    rows:
+      - {client: payment-service, host: 10.244.1.6}
+    body: "{time:date}T{time:hms}.{time:us}Z {seq:52046} [Note] [MY-010926] [Server] Access denied for user '{client}'@'{host}' (using password: YES)"
+    attrs: {log.file.name: error.log}
+  # A batch account that still authenticates with sha256_password: the server
+  # says so at every connection, one every ten minutes.
+  - rate: 0.0017
+    load: 0
+    severity: warn
+    body: "{time:date}T{time:hms}.{time:us}Z {seq:52031} [Warning] [MY-013360] [Server] Plugin sha256_password reported: ''sha256_password' is deprecated and will be removed in a future release. Please use caching_sha2_password instead'"
+    attrs: {log.file.name: error.log}
+  # Lock wait timeouts and deadlocks go to the client, not to the error log,
+  # except when the statement belonged to an event of the event scheduler:
+  # here the one that expires stale rows once a minute. It hardly ever
+  # fails; in a pile-up one run in four or five waits too long for a row
+  # that an open transaction holds, or is the victim of a deadlock.
+  - rate: 0.00002
+    surge: 0.004
+    load: 0
+    severity: error
+    role: saturation
+    entity: schema
+    from_topology: {table: collection}
+    rows:
+      - {table: payments}
+    body: "{time:date}T{time:hms}.{time:us}Z {seq:52037} [ERROR] [MY-010045] [Server] Event Scheduler: [root@localhost][{schema}.expire_pending_{table}] {pick:Deadlock found when trying to get lock; try restarting transaction|Lock wait timeout exceeded; try restarting transaction|Lock wait timeout exceeded; try restarting transaction}"
+    attrs: {log.file.name: error.log}
+  # The disk stalled: InnoDB's page cleaner says so when one of its
+  # one-second rounds took more than four seconds. Once a day or so, and
+  # every minute or two while the disk cannot keep up. A round has few
+  # pages to flush: the services dirty about one a second.
+  - rate: 0.00001
+    surge: 0.0125
+    load: 0
+    severity: info
+    role: saturation
+    body: "{time:date}T{time:hms}.{time:us}Z 0 [Note] [MY-011953] [InnoDB] Page cleaner took {int:4003:6500}ms to flush {int:2:12} and evict 0 pages"
+    attrs: {log.file.name: error.log}
+
+events:
+  # What each statement did in the last minute, from
+  # events_statements_summary_by_digest, on the receiver's timer: every
+  # statement the services run, once a minute, with the executions the
+  # traces have of it in that minute, the rows it touched and the time it
+  # took. The executions follow the traffic; the time follows it too, and an
+  # incident that slows the server. The text is what the receiver's
+  # obfuscator leaves of the digest text.
+  db.server.top_query:
+    every: 1m
+    at: 35s
+    per: row
+    from_topology:
+      db.query.text: obfuscated
+      db.namespace: namespace
+      mysql.events_statements_summary_by_digest.digest: digest
+      mysql.query_plan.hash: digest          # the receiver uses the digest as the plan's hash
+    cases:
+      # A change by primary key examines the row it changes and returns none.
+      - values:
+          mysql.events_statements_summary_by_digest.count_star: "{count:{calls_per_minute}:0.2:0}"
+          mysql.events_statements_summary_by_digest.sum_timer_wait: "{spent:{seconds_per_minute*0.87}:0.3:6}"
+          mysql.events_statements_summary_by_digest.examined_rows: "{count:{rows_per_minute}:0.2:0}"
+          mysql.events_statements_summary_by_digest.returned_rows: "0"
+      # An insert examines nothing ...
+      - when: {operation: INSERT}
+        values:
+          mysql.events_statements_summary_by_digest.examined_rows: "0"
+      # ... and a query returns what it examined.
+      - when: {operation: SELECT}
+        values:
+          mysql.events_statements_summary_by_digest.returned_rows: "{count:{rows_per_minute}:0.2:0}"
+    rows:
+      - db.query.text: "INSERT INTO payments ( id, order_id, amount_cents, currency, status ) VALUES ( ? )"
+        db.namespace: payments
+        mysql.events_statements_summary_by_digest.digest: &insert_digest "2eefb5a5afa1215de5709377918d1266e98c4804596025332d7dacfcc479729f"
+        mysql.query_plan.hash: *insert_digest
+        mysql.events_statements_summary_by_digest.count_star: "{count:13:0.2:0}"
+        mysql.events_statements_summary_by_digest.sum_timer_wait: "{spent:0.034:0.3:6}"
+        mysql.events_statements_summary_by_digest.examined_rows: "0"
+        mysql.events_statements_summary_by_digest.returned_rows: "0"
+      - db.query.text: "UPDATE payments SET status = ? provider_ref = ? WHERE id = ?"
+        db.namespace: payments
+        mysql.events_statements_summary_by_digest.digest: &update_digest "c12675a0b75d97143d9d91df7ead96d871b404ab09c9a7ce0e8342c0035f64de"
+        mysql.query_plan.hash: *update_digest
+        mysql.events_statements_summary_by_digest.count_star: "{count:13:0.2:0}"
+        mysql.events_statements_summary_by_digest.sum_timer_wait: "{spent:0.034:0.3:6}"
+        mysql.events_statements_summary_by_digest.examined_rows: "{count:13:0.2:0}"
+        mysql.events_statements_summary_by_digest.returned_rows: "0"
+    attrs:
+      db.system.name: [mysql]
+      mysql.query_plan: []                   # sent as db.server.query_plan instead
+
+  # What a session was doing when the receiver looked and found it at work
+  # (mysql.session.active.count says how often that is, at rest and in a
+  # pile-up): mostly waiting for the commit to reach the binary log and the
+  # redo log.
+  db.server.query_sample:
+    rate: 0.0067
+    per: calls
+    load: 1
+    role: saturation
+    surge: 1.36
+    from_topology: &session
+      db.query.text: obfuscated
+      db.namespace: namespace
+      user.name: client
+      client.address: client_address
+      network.peer.address: client_address
+      mysql.events_statements_current.digest: digest
+      mysql.query_plan.hash: digest
+    rows:
+      - {db.query.text: "INSERT INTO payments ( id, order_id, amount_cents, currency, status ) VALUES ( ? )", db.namespace: payments, user.name: payment-service, client.address: 10.244.1.6, network.peer.address: 10.244.1.6, mysql.events_statements_current.digest: "2eefb5a5afa1215de5709377918d1266e98c4804596025332d7dacfcc479729f", mysql.query_plan.hash: "2eefb5a5afa1215de5709377918d1266e98c4804596025332d7dacfcc479729f"}
+      - &update_session {db.query.text: "UPDATE payments SET status = ? provider_ref = ? WHERE id = ?", db.namespace: payments, user.name: payment-service, client.address: 10.244.2.5, network.peer.address: 10.244.2.5, mysql.events_statements_current.digest: "c12675a0b75d97143d9d91df7ead96d871b404ab09c9a7ce0e8342c0035f64de", mysql.query_plan.hash: "c12675a0b75d97143d9d91df7ead96d871b404ab09c9a7ce0e8342c0035f64de"}
+    sets:
+      # The session: its connection id and, 49 background threads later, its
+      # thread id in performance_schema.
+      session: &sessions
+        - {mysql.session.id: "{hi=int:120:519}02", mysql.threads.thread_id: "{hi}51"}
+        - {mysql.session.id: "{hi=int:120:519}07", mysql.threads.thread_id: "{hi}56"}
+        - {mysql.session.id: "{hi=int:120:519}13", mysql.threads.thread_id: "{hi}62"}
+        - {mysql.session.id: "{hi=int:120:519}18", mysql.threads.thread_id: "{hi}67"}
+        - {mysql.session.id: "{hi=int:120:519}24", mysql.threads.thread_id: "{hi}73"}
+        - {mysql.session.id: "{hi=int:120:519}29", mysql.threads.thread_id: "{hi}78"}
+        - {mysql.session.id: "{hi=int:120:519}35", mysql.threads.thread_id: "{hi}84"}
+        - {mysql.session.id: "{hi=int:120:519}41", mysql.threads.thread_id: "{hi}90"}
+        - {mysql.session.id: "{hi=int:120:519}46", mysql.threads.thread_id: "{hi}95"}
+        - {mysql.session.id: "{hi=int:120:519}50", mysql.threads.thread_id: "{hi}99"}
+      # What a session does and what it waits for go together. Seven in
+      # fifteen wait for the binary log, three for the redo log, and five are
+      # between waits (the receiver calls that CPU). The statement's time is
+      # always more than the wait's.
+      activity:
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/sql/binlog, mysql.wait_event.type: io, mysql.wait_event.name: file/sql/binlog, mysql.events_statements_current.timer_wait: "{float:0.0019:0.0034:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0016:6}"}
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/sql/binlog, mysql.wait_event.type: io, mysql.wait_event.name: file/sql/binlog, mysql.events_statements_current.timer_wait: "{float:0.0019:0.0034:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0016:6}"}
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/sql/binlog, mysql.wait_event.type: io, mysql.wait_event.name: file/sql/binlog, mysql.events_statements_current.timer_wait: "{float:0.0019:0.0034:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0016:6}"}
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/sql/binlog, mysql.wait_event.type: io, mysql.wait_event.name: file/sql/binlog, mysql.events_statements_current.timer_wait: "{float:0.0019:0.0034:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0016:6}"}
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/sql/binlog, mysql.wait_event.type: io, mysql.wait_event.name: file/sql/binlog, mysql.events_statements_current.timer_wait: "{float:0.0019:0.0034:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0016:6}"}
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/sql/binlog, mysql.wait_event.type: io, mysql.wait_event.name: file/sql/binlog, mysql.events_statements_current.timer_wait: "{float:0.0019:0.0034:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0016:6}"}
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/sql/binlog, mysql.wait_event.type: io, mysql.wait_event.name: file/sql/binlog, mysql.events_statements_current.timer_wait: "{float:0.0019:0.0034:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0016:6}"}
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/innodb/innodb_log_file, mysql.wait_event.type: io, mysql.wait_event.name: file/innodb/innodb_log_file, mysql.events_statements_current.timer_wait: "{float:0.0016:0.003:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0012:6}"}
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/innodb/innodb_log_file, mysql.wait_event.type: io, mysql.wait_event.name: file/innodb/innodb_log_file, mysql.events_statements_current.timer_wait: "{float:0.0016:0.003:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0012:6}"}
+        - {mysql.session.status: waiting, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: wait/io/file/innodb/innodb_log_file, mysql.wait_event.type: io, mysql.wait_event.name: file/innodb/innodb_log_file, mysql.events_statements_current.timer_wait: "{float:0.0016:0.003:6}", mysql.events_waits_current.timer_wait: "{float:0.0002:0.0012:6}"}
+        - {mysql.session.status: running, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: CPU, mysql.wait_event.type: CPU, mysql.wait_event.name: CPU, mysql.events_statements_current.timer_wait: "{float:0.0017:0.0031:6}", mysql.events_waits_current.timer_wait: "{float:0.0003:0.0014:6}"}
+        - {mysql.session.status: running, mysql.threads.processlist_state: "waiting for handler commit", mysql.wait_type: CPU, mysql.wait_event.type: CPU, mysql.wait_event.name: CPU, mysql.events_statements_current.timer_wait: "{float:0.0017:0.0031:6}", mysql.events_waits_current.timer_wait: "{float:0.0003:0.0014:6}"}
+        - {mysql.session.status: running, mysql.threads.processlist_state: "query end", mysql.wait_type: CPU, mysql.wait_event.type: CPU, mysql.wait_event.name: CPU, mysql.events_statements_current.timer_wait: "{float:0.0022:0.0036:6}", mysql.events_waits_current.timer_wait: "{float:0.0004:0.0015:6}"}
+        - {mysql.session.status: running, mysql.threads.processlist_state: "closing tables", mysql.wait_type: CPU, mysql.wait_event.type: CPU, mysql.wait_event.name: CPU, mysql.events_statements_current.timer_wait: "{float:0.0022:0.0036:6}", mysql.events_waits_current.timer_wait: "{float:0.0004:0.0015:6}"}
+        - {mysql.session.status: running, mysql.threads.processlist_state: "freeing items", mysql.wait_type: CPU, mysql.wait_event.type: CPU, mysql.wait_event.name: CPU, mysql.events_statements_current.timer_wait: "{float:0.0022:0.0036:6}", mysql.events_waits_current.timer_wait: "{float:0.0004:0.0015:6}"}
+    attrs:
+      db.system.name: [mysql]
+      mysql.threads.processlist_command: &query [Query]
+      mysql.query_plan: []                   # sent as db.server.query_plan instead
+      mysql.event_id: &event_id ["{int:20000:2400000}"]
+      mysql.client.name: &driver [Node-MySQL-2]      # the _client_name the mysql2 driver sends
+      client.port: ["{port=int:32768:60999}"]
+      network.peer.port: ["{port}"]
+      # This is what the receiver sends for a session that is not blocked.
+      mysql.blocking.blocker.count: ["0"]
+      mysql.blocking.blocker.details: [""]
+      mysql.blocking.start_time: [""]
+      mysql.blocking.lock.mode: [""]
+      mysql.blocking.lock.type: [""]
+      mysql.blocking.object.schema: [""]
+      mysql.blocking.object.name: [""]
+
+  # A session that waits for a row another transaction has locked: the
+  # receiver says how many hold it, who they are (data_lock_waits), since
+  # when the statement has been running, and which lock on which table it
+  # wants. Nothing waits like that while commits are quick. In a pile-up a
+  # commit holds its row for as long as the disk takes, and a statement
+  # that changes the same row waits behind it: one look in two finds such a
+  # session, as mysql.innodb.row_lock.wait.count does. The one it waits for
+  # is another of the services' sessions, in its commit. A wait is a second
+  # or so, and as many times longer as the server is slower; the statement
+  # began a little before its wait did. Only a statement that changes
+  # existing rows waits: an insert of a new key has no row to wait for.
+  db.server.query_sample#blocked:
+    rate: 0
+    surge: 0.067              # one look in two at saturation 0.8
+    load: 0
+    role: saturation
+    from_topology:
+      <<: *session
+      mysql.blocking.object.schema: namespace
+      mysql.blocking.object.name: collection
+    where: {statement: ["UPDATE*", "DELETE*", "*FOR UPDATE*"]}
+    rows:
+      - <<: *update_session
+        mysql.blocking.object.schema: payments
+        mysql.blocking.object.name: payments
+    keep:
+      w: "{took:1.2:0.8:3}"     # seconds in the wait so far
+    sets:
+      session: *sessions
+    attrs:
+      db.system.name: [mysql]
+      mysql.threads.processlist_command: *query
+      mysql.threads.processlist_state: [updating]
+      mysql.session.status: [waiting]
+      # A row lock wait is a wait inside the table's handler.
+      mysql.wait_type: [wait/io/table/sql/handler]
+      mysql.wait_event.type: [io]
+      mysql.wait_event.name: [table/sql/handler]
+      mysql.events_statements_current.timer_wait: ["{w}{int:5:9}"]
+      mysql.events_waits_current.timer_wait: ["{w}{int:1:4}"]
+      mysql.query_plan: []
+      mysql.event_id: *event_id
+      mysql.client.name: *driver
+      client.port: ["{port=int:32768:60999}"]
+      network.peer.port: ["{port}"]
+      mysql.blocking.blocker.count: ["1"]
+      mysql.blocking.blocker.details: ['[{"thread_id": {b=int:120:519}56, "session_id": {b}07}]', '[{"thread_id": {b=int:120:519}73, "session_id": {b}24}]', '[{"thread_id": {b=int:120:519}90, "session_id": {b}41}]']
+      mysql.blocking.start_time: ["{time:-w:iso}"]
+      mysql.blocking.lock.mode: ["X,REC_NOT_GAP"]      # the row itself, by its primary key
+      mysql.blocking.lock.type: [RECORD]
+
+  # A plan goes with every top query and with the statements sampled in a
+  # scrape. It is EXPLAIN FORMAT=JSON as the receiver's obfuscator leaves
+  # it, and it suits its statement: a change or a lookup by primary key, or
+  # an insert.
+  db.server.query_plan:
+    every: 1m
+    at: 35s
+    per: row
+    from_topology:
+      db.namespace: namespace
+      mysql.query_plan.hash: digest
+    cases:
+      - values:
+          mysql.query_plan: '{"query_block":{"select_id":1,"cost_info":{"query_cost":"1.00"},"table":{"table_name":"{collection}","access_type":"const","possible_keys":["PRIMARY"],"key":"PRIMARY","used_key_parts":["id"],"key_length":"8","ref":["const"],"rows_examined_per_scan":1,"rows_produced_per_join":1,"filtered":"100.00","cost_info":{"read_cost":"0.00","eval_cost":"0.10","prefix_cost":"0.00","data_read_per_join":"?"}}}}'
+      - when: {operation: INSERT}
+        values:
+          mysql.query_plan: '{"query_block":{"select_id":1,"table":{"insert":true,"table_name":"{collection}","access_type":"ALL"}}}'
+      - when: {operation: UPDATE}
+        values:
+          mysql.query_plan: '{"query_block":{"select_id":1,"table":{"update":true,"table_name":"{collection}","access_type":"range","possible_keys":["PRIMARY"],"key":"PRIMARY","used_key_parts":["id"],"key_length":"8","ref":["const"],"rows_examined_per_scan":1,"filtered":"100.00","attached_condition":"( {namespace} . {collection} . id = ? )"}}}'
+      - when: {operation: DELETE}
+        values:
+          mysql.query_plan: '{"query_block":{"select_id":1,"table":{"delete":true,"table_name":"{collection}","access_type":"range","possible_keys":["PRIMARY"],"key":"PRIMARY","used_key_parts":["id"],"key_length":"8","ref":["const"],"rows_examined_per_scan":1,"filtered":"100.00","attached_condition":"( {namespace} . {collection} . id = ? )"}}}'
+    rows:
+      - db.namespace: payments
+        mysql.query_plan.hash: *insert_digest
+        mysql.query_plan: '{"query_block":{"select_id":1,"table":{"insert":true,"table_name":"payments","access_type":"ALL"}}}'
+      - db.namespace: payments
+        mysql.query_plan.hash: *update_digest
+        mysql.query_plan: '{"query_block":{"select_id":1,"table":{"update":true,"table_name":"payments","access_type":"range","possible_keys":["PRIMARY"],"key":"PRIMARY","used_key_parts":["id"],"key_length":"8","ref":["const"],"rows_examined_per_scan":1,"filtered":"100.00","attached_condition":"( payments . payments . id = ? )"}}}'
+    attrs:
+      db.system.name: [mysql]
+      # Eleven in twelve go with a top query, one with a sampled statement.
+      mysql.query_plan.source: [db.server.top_query, db.server.top_query, db.server.top_query, db.server.top_query, db.server.top_query, db.server.top_query, db.server.top_query, db.server.top_query, db.server.top_query, db.server.top_query, db.server.top_query, db.server.query_sample]

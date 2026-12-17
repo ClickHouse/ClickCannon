@@ -1,0 +1,261 @@
+# Apache Kafka, as the collector's kafkametrics receiver reports it, plus the
+# server.log and GC log of one broker.
+#
+# The receiver asks the cluster as a whole and reports every broker, topic,
+# partition and consumer group once, under one resource: nothing in its
+# output belongs to a single broker. So ONE instance here is the whole
+# three-broker cluster as that receiver sees it (kafka.brokers is 3, the
+# `broker` attribute is 0, 1 and 2, every partition has three replicas).
+# More instances would not be more brokers: each would report the whole
+# cluster again, with its part of the traffic. The log is that of one broker
+# of the cluster, broker 0 (the instance's index), which leads partitions 0
+# and 3 of every topic and is the groups' coordinator.
+#
+# Topics and consumer groups are the ones the simulated services publish to
+# and consume from, so the offsets here advance with the publish spans in the
+# traces (`per: calls`). Internal topics (__consumer_offsets) are left out, as
+# the receiver's default topic_match (^[^_].*$) leaves them out.
+#
+# In an incident it is broker 0 that is in trouble. With errors, it loses
+# touch with brokers 1 and 2: the partitions it follows are down to two
+# in-sync replicas, the two it leads flicker below min.insync.replicas, and
+# the produce requests that reach those fail. With saturation, the consumers
+# fall behind and are thrown out of their groups.
+unit: kafka
+
+instances: 1
+
+entities:
+  broker:
+    point: true
+    attrs:
+      broker: ["0", "1", "2"]
+  topic:
+    point: true
+    attrs:
+      topic: {topology: destinations, default: [orders, payments, inventory-events]}
+  # A consumer group reading a topic. A topic the topology gives no consumer
+  # is read by the default group.
+  consumer:
+    in: topic
+    point: true
+    attrs:
+      group: {topology: groups, default: [analytics-etl]}
+  # The partitions sit under the group that reads them so that the group's
+  # offset can be the twin of the partition's: a metric without the `group`
+  # attribute is still reported once per partition.
+  partition:
+    in: consumer
+    point: true
+    attrs:
+      partition: {range: [0, 5]}
+  # For the group coordinator's log: each group once, whatever number of
+  # topics it reads.
+  group:
+    point: true
+    attrs:
+      group: {topology: groups, default: [analytics-etl]}
+  # For the broker's log: the replicas it hosts (with replication factor 3 on
+  # three brokers, every partition), and the two partitions of each topic it
+  # leads.
+  replica:
+    in: topic
+    point: true
+    attrs:
+      partition: {range: [0, 5]}
+  led:
+    in: topic
+    point: true
+    rows:
+      - {partition: "0"}
+      - {partition: "3"}
+
+scopes:
+  - {prefix: kafka.topic., entity: topic}
+  - {prefix: kafka.partition., entity: partition}
+  - {prefix: kafka.broker., entity: broker}
+
+metrics:
+  # ---- the cluster and its brokers
+  kafka.brokers: {entity: instance, model: constant, value: 3}
+  kafka.broker.log_retention_period: {model: constant, value: 604800}   # log.retention.hours=168
+
+  # ---- topics: six partitions, replication factor 3, min.insync.replicas 2
+  kafka.topic.partitions: {model: constant, value: 6}
+  kafka.topic.replication_factor: {model: constant, value: 3}
+  kafka.topic.min_insync_replicas: {model: constant, value: 2}
+  kafka.topic.log_retention_period: {model: constant, value: 604800}
+  kafka.topic.log_retention_size: {model: constant, value: -1}          # retention.bytes unset
+
+  # ---- partitions. The log end offset goes up by one per message published;
+  # a topic's messages are spread evenly over its partitions.
+  kafka.partition.current_offset: {model: rate, base: 1, per: calls, load: 1, noise: 0}
+  kafka.partition.oldest_offset: {model: constant, value: 0}
+  kafka.partition.replicas: {model: constant, value: 3}
+  # All three replicas are in sync until errors take broker 0 away from the
+  # others (an added error ratio of 0.2 takes 1.6 off). A partition it only
+  # follows keeps the other two. One it leads is left with broker 0 alone
+  # for most of the time, which is one short of min.insync.replicas: a third
+  # of the partitions refusing writes for six tenths of the time is the fifth
+  # of the publishes that fail.
+  kafka.partition.replicas_in_sync:
+    model: level
+    base: 3
+    load: 0
+    noise: 0
+    role: errors
+    surge: -8
+    min: 2
+    cases:
+      - when: {partition: [0, 3]}       # led by broker 0
+        min: 1
+
+  # ---- consumer groups. A healthy group has read everything: its committed
+  # offset is the partition's log end offset, and the lag is the couple of
+  # seconds of traffic that arrived since the last commit. Saturated, the
+  # consumers fall up to ten minutes of traffic behind, and one of the two
+  # is out of the group most of the time.
+  # (A group that reads several topics still has one members series: the
+  # metric has no `topic` attribute, and a series is only reported once.)
+  kafka.consumer_group.members: {entity: consumer, model: level, base: 2, load: 0, noise: 0, role: saturation, surge: -1, min: 1}
+  kafka.consumer_group.offset:
+    entity: partition
+    twin: kafka.partition.current_offset
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+  kafka.consumer_group.lag: {entity: partition, model: level, base: 2.5, per: calls, load: 1, noise: 0.5, role: saturation, surge: 600}
+  kafka.consumer_group.offset_sum: {entity: consumer, model: rate, base: 1, per: calls, load: 1, noise: 0}
+  kafka.consumer_group.lag_sum: {entity: consumer, model: level, base: 2.5, per: calls, load: 1, noise: 0.5, role: saturation, surge: 600}
+
+logs:
+  # ---- kafkaServer-gc.log: one line per young collection (G1, 2 GB heap)
+  - rate: 0.014
+    load: 0.3
+    severity: info
+    body: "[{time:date}T{time:hms}.{time:ms}+0000][gc          ] GC({seq:15840}) Pause Young (Normal) (G1 Evacuation Pause) {int:1334:1478}M->{int:206:262}M(2048M) {float:2.9:11.6:3}ms"
+    attrs: {log.file.name: kafkaServer-gc.log}
+
+  # ---- server.log, routine
+  # The group coordinator looks for expired offsets every ten minutes.
+  - rate: 0.00167
+    load: 0
+    severity: info
+    body: "[{time:date} {time:hms},{time:ms}] INFO [GroupMetadataManager brokerId={i}] Removed 0 expired offsets in {pick:0|0|0|1} milliseconds. (kafka.coordinator.group.GroupMetadataManager)"
+    attrs: {log.file.name: server.log}
+  # Consumers come and go a few times a day (deployments, pod restarts), and
+  # the group rebalances. A saturated consumer does not get back to poll() in
+  # time, leaves or is thrown out (below), and joins again: a member lost
+  # every few minutes, and a new generation each time one goes or comes.
+  - rate: 0.00004
+    load: 0
+    role: saturation
+    surge: 0.004
+    severity: info
+    entity: group
+    body: "[{time:date} {time:hms},{time:ms}] INFO [GroupCoordinator {i}]: Member MemberMetadata(memberId={group}-{uuid}, groupInstanceId=None, clientId={group}, clientHost=/10.244.{int:0:3}.{int:2:9}, sessionTimeoutMs=45000, rebalanceTimeoutMs=300000, supportedProtocols=List(range, roundrobin)) has left group {group} through explicit `LeaveGroup`; client reason: not provided (kafka.coordinator.group.GroupCoordinator)"
+    attrs: {log.file.name: server.log}
+  - rate: 0.00004
+    load: 0
+    role: saturation
+    surge: 0.006
+    severity: info
+    entity: group
+    body: "[{time:date} {time:hms},{time:ms}] INFO [GroupCoordinator {i}]: Dynamic member with unknown member id joins group {group} in {pick:Stable|Stable|Stable|PreparingRebalance} state. Created a new member id {group}-{uuid} and request the member to rejoin with this id. (kafka.coordinator.group.GroupCoordinator)"
+    attrs: {log.file.name: server.log}
+  - rate: 0.00005
+    load: 0
+    role: saturation
+    surge: 0.012
+    severity: info
+    entity: group
+    body: "[{time:date} {time:hms},{time:ms}] INFO [GroupCoordinator {i}]: Stabilized group {group} generation {seq:212} (__consumer_offsets-26) with {int:1:2} members (kafka.coordinator.group.GroupCoordinator)"
+    attrs: {log.file.name: server.log}
+  # log.roll.hours=24: every replica starts a new segment once a day.
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: replica
+    body: "[{time:date} {time:hms},{time:ms}] INFO [LocalLog partition={topic}-{partition}, dir=/var/lib/kafka/data] Rolled new log segment at offset {seq}{int:100:999} in {int:1:6} ms. (kafka.log.LocalLog)"
+    attrs: {log.file.name: server.log}
+
+  # ---- server.log, only when something is wrong
+  # A consumer stops heartbeating and is thrown out of its group.
+  - rate: 0
+    surge: 0.002
+    role: saturation
+    severity: info
+    entity: group
+    body: "[{time:date} {time:hms},{time:ms}] INFO [GroupCoordinator {i}]: Member {group}-{uuid} in group {group} has failed, removing it from the group (kafka.coordinator.group.GroupCoordinator)"
+    attrs: {log.file.name: server.log}
+  # Brokers 1 and 2 stop fetching from this one, and it drops them from the
+  # ISR of a partition it leads: the one that was left, or both at once.
+  - rate: 0
+    surge: 0.03
+    role: errors
+    severity: info
+    entity: led
+    body: "[{time:date} {time:hms},{time:ms}] INFO [Partition {topic}-{partition} broker={i}] Shrinking ISR from {from} to {to}. Leader: (highWatermark: {p=int:8:400}{a=int:0:4}, endOffset: {p}{int:5:9}). Out of sync replicas: {out}. (kafka.cluster.Partition)"
+    rows:
+      - {from: "0,2", to: "0", out: "(brokerId: 2, endOffset: {p}{a}, lastCaughtUpTimeMs: {time:-45:unixms})"}
+      - {from: "0,2", to: "0", out: "(brokerId: 2, endOffset: {p}{a}, lastCaughtUpTimeMs: {time:-45:unixms})"}
+      - {from: "0,1", to: "0", out: "(brokerId: 1, endOffset: {p}{a}, lastCaughtUpTimeMs: {time:-45:unixms})"}
+      - {from: "0,1", to: "0", out: "(brokerId: 1, endOffset: {p}{a}, lastCaughtUpTimeMs: {time:-45:unixms})"}
+      - {from: "0,1,2", to: "0", out: "(brokerId: 1, endOffset: {p}{a}, lastCaughtUpTimeMs: {t=time:-45:unix}{int:100:499}) (brokerId: 2, endOffset: {p}{a}, lastCaughtUpTimeMs: {t}{int:500:999})"}
+      - {from: "0,1,2", to: "0,2", out: "(brokerId: 1, endOffset: {p}{a}, lastCaughtUpTimeMs: {time:-45:unixms})"}
+      - {from: "0,2,1", to: "0,2", out: "(brokerId: 1, endOffset: {p}{a}, lastCaughtUpTimeMs: {time:-45:unixms})"}
+      - {from: "0,1,2", to: "0,1", out: "(brokerId: 2, endOffset: {p}{a}, lastCaughtUpTimeMs: {time:-45:unixms})"}
+    attrs: {log.file.name: server.log}
+  # The controller's answer to each change of the ISR, the shrinking and the
+  # followers' return alike. (The two spaces are Kafka's: that is where the
+  # note goes.)
+  - rate: 0
+    surge: 0.06
+    role: errors
+    severity: info
+    entity: led
+    body: "[{time:date} {time:hms},{time:ms}] INFO [Partition {topic}-{partition} broker={i}] ISR updated to {isr} {note} and version updated to {seq:14} (kafka.cluster.Partition)"
+    rows:
+      - {isr: "0", note: "(under-min-isr)"}
+      - {isr: "0", note: "(under-min-isr)"}
+      - {isr: "0", note: "(under-min-isr)"}
+      - {isr: "0", note: "(under-min-isr)"}
+      - {isr: "0", note: "(under-min-isr)"}
+      - {isr: "0,2", note: ""}
+      - {isr: "0,2", note: ""}
+      - {isr: "0,2", note: ""}
+      - {isr: "0,1", note: ""}
+      - {isr: "0,1", note: ""}
+      - {isr: "0,1", note: ""}
+      - {isr: "0,1,2", note: ""}
+      - {isr: "0,2,1", note: ""}
+    attrs: {log.file.name: server.log}
+  # This broker's own fetches from the partitions brokers 1 and 2 lead.
+  - rate: 0
+    surge: 0.25
+    role: errors
+    severity: warn
+    body: "[{time:date} {time:hms},{time:ms}] WARN [ReplicaFetcher replicaId={i}, leaderId={peer=pick:1|2}, fetcherId=0] Error in response for fetch request (type=FetchRequest, replicaId={i}, maxWait=500, minBytes=1, maxBytes=10485760, fetchData={}, isolationLevel=READ_UNCOMMITTED, removed=, replaced=, metadata=(sessionId={int:100000000:2147483647}, epoch={int:1200:980000}), rackId=) (kafka.server.ReplicaFetcherThread)\njava.io.IOException: Connection to {peer} was disconnected before the response was read\n\tat org.apache.kafka.clients.NetworkClientUtils.sendAndReceive(NetworkClientUtils.java:99)\n\tat kafka.server.BrokerBlockingSender.sendRequest(BrokerBlockingSender.scala:113)\n\tat kafka.server.RemoteLeaderEndPoint.fetch(RemoteLeaderEndPoint.scala:79)\n\tat kafka.server.AbstractFetcherThread.processFetchRequest(AbstractFetcherThread.scala:316)\n\tat kafka.server.AbstractFetcherThread.$anonfun$maybeFetch$3(AbstractFetcherThread.scala:130)\n\tat kafka.server.AbstractFetcherThread.$anonfun$maybeFetch$3$adapted(AbstractFetcherThread.scala:129)\n\tat scala.Option.foreach(Option.scala:437)\n\tat kafka.server.AbstractFetcherThread.maybeFetch(AbstractFetcherThread.scala:129)\n\tat kafka.server.AbstractFetcherThread.doWork(AbstractFetcherThread.scala:112)\n\tat kafka.server.ReplicaFetcherThread.doWork(ReplicaFetcherThread.scala:98)\n\tat org.apache.kafka.server.util.ShutdownableThread.run(ShutdownableThread.java:130)"
+    attrs: {log.file.name: server.log}
+  - rate: 0
+    surge: 0.25
+    role: errors
+    severity: warn
+    body: "[{time:date} {time:hms},{time:ms}] WARN [ReplicaFetcher replicaId={i}, leaderId={peer}, fetcherId=0] Connection to node {peer} (kafka-{peer}.{env}.internal/{ip}:{port}) could not be established. Node may not be available. (org.apache.kafka.clients.NetworkClient)"
+    rows:
+      - {peer: "1", ip: 10.0.11.47}
+      - {peer: "2", ip: 10.0.12.19}
+    attrs: {log.file.name: server.log}
+  # A partition this broker leads is below min.insync.replicas, and every
+  # acks=all produce request to it fails: over a day, one line for each
+  # publish that fails in the traces.
+  - rate: 0
+    surge: 1
+    per: calls
+    role: errors
+    severity: error
+    entity: led
+    body: "[{time:date} {time:hms},{time:ms}] ERROR [ReplicaManager broker={i}] Error processing append operation on partition {topic}-{partition} (kafka.server.ReplicaManager)\norg.apache.kafka.common.errors.NotEnoughReplicasException: The size of the current ISR Set({i}) is insufficient to satisfy the min.isr requirement of 2 for partition {topic}-{partition}"
+    attrs: {log.file.name: server.log}

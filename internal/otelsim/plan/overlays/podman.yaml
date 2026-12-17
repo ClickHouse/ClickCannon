@@ -1,0 +1,217 @@
+# A Podman host scraped by the collector's podman_stats receiver through the
+# API socket (`podman system service`): the handful of numbers `podman stats`
+# shows for each container, and what Podman writes to the journal.
+#
+# Kubernetes nodes do not run Podman, so this is a machine of its own
+# (`podman-0.production.internal`, RHEL 8, eight CPUs, cgroup v1, which is
+# what the per-CPU metric needs) with four containers, run rootful as systemd
+# services: three replicas of the shop's tax engine (`--cpus 2 --memory 2g`)
+# and the HAProxy in front of them (`--memory 256m`). Nothing in the topology
+# calls this host, so it gets the generator's stand-in rate (ten calls a
+# second at the default load), a quarter of it for every container. For a
+# replica a call is one tax calculation. The proxy passes the calculations of
+# all three: it is sized against a replica (`weights` by container name)
+# where it does the same thing on another scale, and has `cases` where it
+# does something else.
+#
+# Unlike docker_stats, this receiver reports CPU time in whole seconds, calls
+# the container's kernel-mode time `usage.system`, counts page cache in
+# `usage.total`, and adds up all interfaces and all disks.
+#
+# What has to agree does: memory.percent = usage.total / usage.limit * 100;
+# usage.total is the sum of percpu, and usage.system its kernel-mode part (as
+# closely as counters of whole seconds allow); cpu.percent is the long-run
+# mean rate of usage.total in percent of one core (see below); an answer
+# leaves for every request that comes in, and disk bytes come in whole blocks.
+unit: podman
+instances: 1
+
+resource:
+  host.name: "{address}"
+
+entities:
+  # Podman reports fully qualified image names and the full 64-character id.
+  container:
+    rows:
+      - {container.name: tax-engine-1, container.id: "7a81a64{i}cbce64f9d0560ed3d4c5fe7c0647eb21b28a3d7f340b0c86302a559b", container.image.name: "registry.example.com/shop/tax-engine:5.3.0", container.runtime: podman}
+      - {container.name: tax-engine-2, container.id: "5e40733{i}a91fb0f8bb462f08dd0a6ff5977212ad441f050a128fb0f149a17edf", container.image.name: "registry.example.com/shop/tax-engine:5.3.0", container.runtime: podman}
+      - {container.name: tax-engine-3, container.id: "caab71b{i}a55c41d6989e928edbba16e8be76893fb18c8f98628c8f832d1fd9d0", container.image.name: "registry.example.com/shop/tax-engine:5.3.0", container.runtime: podman}
+      - {container.name: tax-proxy, container.id: "16e1367{i}b42aed3c884430ba561f061a816fd669a5957849d15c84a29c5f38b6", container.image.name: "docker.io/library/haproxy:2.8.10", container.runtime: podman}
+
+defaults:
+  entity: container
+  # Nothing reacts to an incident unless its rule says how.
+  role: none
+
+dimensions:
+  core: [cpu0, cpu1, cpu2, cpu3, cpu4, cpu5, cpu6, cpu7]
+
+metrics:
+  # CPU, in whole seconds. A calculation costs a replica about 100 ms, 15% of
+  # it in the kernel: a quarter of a core at the default load. The proxy
+  # spends a fifth of a millisecond on each, most of it in the kernel. A
+  # saturated replica wants more than its two CPUs (`surge`) and gets the
+  # two (`max`); the proxy goes on as before. The counters share one stream
+  # and the same proportions, so the parts add up at the quota too.
+  container.cpu.usage.total:
+    model: rate
+    base: 0.1
+    per: calls
+    load: 1
+    noise: 0.05
+    role: saturation
+    surge: 1.3
+    max: 2
+    weights: {container.name: {tax-proxy: 0.006}}
+    cases: &proxy_as_before
+      - {when: {container.name: tax-proxy}, role: none, surge: 0}
+  container.cpu.usage.system:
+    model: rate
+    base: 0.015
+    per: calls
+    load: 1
+    noise: 0.05
+    role: saturation
+    surge: 0.195
+    max: 0.3
+    twin: container.cpu.usage.total
+    weights: {container.name: {tax-proxy: 0.024}}
+    cases: *proxy_as_before
+  # Per CPU: the same stream in fixed parts (the weights add up to 8), each
+  # with its part of the quota.
+  container.cpu.usage.percpu:
+    model: rate
+    base: 0.0125
+    per: calls
+    load: 1
+    noise: 0.05
+    role: saturation
+    surge: 0.1625
+    twin: container.cpu.usage.total
+    weights:
+      core: {cpu0: 1.16, cpu1: 1.1, cpu2: 1.05, cpu3: 1.01, cpu4: 0.98, cpu5: 0.95, cpu6: 0.9, cpu7: 0.85}
+      container.name: {tax-proxy: 0.006}
+    cases:
+      - {when: {core: cpu0}, max: 0.29}
+      - {when: {core: cpu1}, max: 0.275}
+      - {when: {core: cpu2}, max: 0.2625}
+      - {when: {core: cpu3}, max: 0.2525}
+      - {when: {core: cpu4}, max: 0.245}
+      - {when: {core: cpu5}, max: 0.2375}
+      - {when: {core: cpu6}, max: 0.225}
+      - {when: {core: cpu7}, max: 0.2125}
+      - {when: {container.name: tax-proxy}, role: none, surge: 0}
+  # Percent of one core, but not of the last minute: the receiver asks for a
+  # single sample (stream=false), and Podman, with no earlier sample to
+  # compare with, then averages over the container's whole life. So the value
+  # is the mean rate of usage.total over days and weekends (0.93 of the
+  # weekday mean), it barely follows the hour, and no incident shows in it.
+  container.cpu.percent: {model: level, base: 9.3, per: calls, load: 0.02, noise: 0, spread: 0.02, weights: {container.name: {tax-proxy: 0.006}}}
+
+  # Memory. A replica is a JVM with a fixed heap, so its usage barely follows
+  # load and differs a little from one replica to the next; a saturated one
+  # fills up to nine tenths of its limit. Usage and percent share one random
+  # stream and the same fraction of their `max`. The proxy holds 38 MiB of
+  # its 256.
+  container.memory.usage.limit: {model: constant, value: 2Gi, weights: {container.name: {tax-proxy: 0.125}}}
+  container.memory.usage.total:
+    model: ratio
+    base: 768Mi
+    max: 1945.6Mi
+    spread: 0.04
+    load: 0.05
+    noise: 0.015
+    role: saturation
+    cases:
+      - {when: {container.name: tax-proxy}, base: 38Mi, role: none}
+  container.memory.percent:
+    model: ratio
+    base: 37.5
+    max: 95
+    spread: 0.04
+    load: 0.05
+    noise: 0.015
+    role: saturation
+    twin: container.memory.usage.total
+    cases:
+      - {when: {container.name: tax-proxy}, base: 14.84375, role: none}
+
+  # Network: a small JSON request in and a larger answer out, one for the
+  # other. The proxy receives and sends both, for all three replicas.
+  container.network.io.usage.rx_bytes:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.06
+    each: 1400
+    sigma: 0.3
+    weights: {container.name: {tax-proxy: 3}}
+    cases:
+      - {when: {container.name: tax-proxy}, each: 4300, sigma: 0.4}
+  container.network.io.usage.tx_bytes:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.06
+    each: 2900
+    sigma: 0.5
+    twin: container.network.io.usage.rx_bytes
+    weights: {container.name: {tax-proxy: 3}}
+    cases:
+      - {when: {container.name: tax-proxy}, each: 4340, sigma: 0.45}
+
+  # Disk: the audit record every calculation appends and syncs, one block
+  # each; next to nothing is read once the JVM has loaded its classes. The
+  # proxy logs to the journal and touches no disk.
+  container.blockio.io_service_bytes_recursive.write: {model: rate, base: 1, per: calls, load: 1, noise: 0.06, each: 4096, weights: {container.name: {tax-proxy: 0}}}
+  container.blockio.io_service_bytes_recursive.read: {model: rate, base: 0.004, per: calls, load: 1, noise: 0.3, each: 16384, weights: {container.name: {tax-proxy: 0}}}
+
+logs:
+  # The API service logs every request in Apache's combined format (its unit
+  # runs it with --log-level=info): the receiver asks for each container's
+  # statistics once per scrape.
+  - rate: 0.0167
+    load: 0
+    severity: info
+    entity: container
+    body: '@ - - [{time:clf}] "GET /v3.3.1/libpod/containers/stats?containers={container.id}&stream=false HTTP/1.1" 200 {int:668:724} "" "Go-http-client/1.1"'
+
+  # Events go to the journal as Podman prints them. Each container's health
+  # check runs every 30 seconds.
+  - rate: 0.0333
+    load: 0
+    severity: info
+    entity: container
+    body: '{time:year}-{time:month}-{time:day} {time:hms}.{time:ns} +0000 UTC m=+0.{int:100000000:190000000} container health_status {container.id} (image={container.image.name}, name={container.name}, health_status=healthy, PODMAN_SYSTEMD_UNIT={container.name}.service)'
+
+  # A saturated replica misses its checks. (The rows are the three replicas,
+  # their ids written around the host's {i}.)
+  - rate: 0
+    surge: 0.03
+    load: 0
+    role: saturation
+    severity: info
+    body: '{time:year}-{time:month}-{time:day} {time:hms}.{time:ns} +0000 UTC m=+0.{int:100000000:190000000} container health_status {a}{i}{b} (image=registry.example.com/shop/tax-engine:5.3.0, name={name}, health_status=unhealthy, PODMAN_SYSTEMD_UNIT={name}.service)'
+    rows:
+      - {name: tax-engine-1, a: "7a81a64", b: "cbce64f9d0560ed3d4c5fe7c0647eb21b28a3d7f340b0c86302a559b"}
+      - {name: tax-engine-2, a: "5e40733", b: "a91fb0f8bb462f08dd0a6ff5977212ad441f050a128fb0f149a17edf"}
+      - {name: tax-engine-3, a: "caab71b", b: "a55c41d6989e928edbba16e8be76893fb18c8f98628c8f832d1fd9d0"}
+
+  # A failing container is restarted by systemd: it ignores SIGTERM, is
+  # killed, and its exit is an event. Neither happens on a good day.
+  - rate: 0
+    surge: 0.0005
+    load: 0
+    role: errors
+    severity: warn
+    entity: container
+    body: 'time="{time:iso}" level=warning msg="StopSignal SIGTERM failed to stop container {container.name} in 10 seconds, resorting to SIGKILL"'
+  - rate: 0
+    surge: 0.0005
+    load: 0
+    role: errors
+    severity: info
+    entity: container
+    body: '{time:year}-{time:month}-{time:day} {time:hms}.{time:ns} +0000 UTC m=+0.{int:100000000:190000000} container died {container.id} (image={container.image.name}, name={container.name}, PODMAN_SYSTEMD_UNIT={container.name}.service)'

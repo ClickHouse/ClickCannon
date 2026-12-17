@@ -1,0 +1,1272 @@
+# Kubernetes, as three sources report it about one cluster: the collector's
+# kubeletstats receiver (CPU, memory, filesystem and network of every node,
+# pod, container and volume, read from each kubelet), its k8s_cluster receiver
+# (the state of the API server's objects: deployments, jobs, quotas, ...) and
+# the semantic conventions' k8s.* metrics, which say the same things under
+# newer names. The logs are the cluster's events, as the collector's
+# k8sobjects receiver ships them, and the kubelets' own log.
+#
+# Nodes, namespaces, deployments, replica sets, daemon sets, pods and
+# containers are the simulated cluster's own, so every metric about them is
+# reported about a real one. The objects the simulation does not have (HPAs,
+# cron jobs, jobs, stateful sets, volumes and claims, services, a quota) are
+# listed below with names that fit the shop; they belong to the cluster, not
+# to a node, and carry k8s.cluster.name and no host.
+#
+# Every container has the same resources, the ones of the shop's Helm chart:
+#
+#     requests: {cpu: 250m, memory: 512Mi, ephemeral-storage: 1Gi}
+#     limits:   {cpu: "1",  memory: 1Gi,   ephemeral-storage: 2Gi}
+#
+# and every pod has one container, so a pod's requests and limits are its
+# container's. The nodes are m6i.2xlarge (8 CPUs, 32 GiB, a 200 GiB root
+# volume). Usage is written against those numbers: a container uses about 0.12
+# CPU (12% of its limit, 48% of its request, under the 70% the HPAs aim for)
+# and 400 MiB (39% of its limit), and the utilisation metrics are the usage
+# divided by the limit or the request. CPU follows the day's cycle but is not
+# written per request: the limits do not move when the spec's load is raised,
+# and usage has to stay under them. Network traffic is per request.
+#
+# What an incident does, by kind:
+#
+#   saturation  CPU and memory fill towards the limits (a node's towards its
+#               capacity). Containers are killed for running out of memory or
+#               for a liveness probe that times out, so the restart counters
+#               leave zero and the kubelet backs off; a cluster that is
+#               saturated as a whole has no room for the cron jobs' pods.
+#   errors      readiness probes get a 503: containers drop out of Ready and
+#               their deployments and replica sets are short of available
+#               replicas. Nothing restarts.
+#   latency     readiness probes time out now and then; no more than that.
+#
+# The set of pods is fixed, so nothing scales: the HPAs and the desired counts
+# stay where they are.
+unit: kubernetes
+emitter: world
+
+entities:
+  # ---- what the simulated cluster has
+  cluster: {world: cluster}
+  namespace: {world: namespace}
+  node: {world: node}
+  deployment: {world: deployment}
+  replicaset: {world: replicaset}
+  daemonset: {world: daemonset}
+  pod: {world: pod}
+  container: {world: container}
+
+  # The kubelet's own cgroups on each node. (It also reports one for all the
+  # pods together, which is some fifty times the size of these two.)
+  system_container:
+    in: node
+    attrs:
+      k8s.node.system_container.name: [kubelet, runtime]
+
+  # The volumes every pod of the shop's chart mounts, as the kubelet lists
+  # them. Both live on the node's root filesystem.
+  volume:
+    in: pod
+    rows:
+      - {k8s.volume.name: config, k8s.volume.type: configMap}
+      - {k8s.volume.name: tmp, k8s.volume.type: emptyDir}
+
+  # ---- what it does not have: objects of the API server
+  # An HPA for each of the busy two-replica deployments on the request path.
+  # Four scale on CPU utilisation; search-service's is set in CPUs.
+  hpa:
+    in: cluster
+    rows:
+      - {k8s.hpa.name: frontend, k8s.hpa.uid: fa94df95-423b-4d10-9e63-64ecd4d98880, k8s.namespace.name: shop}
+      - {k8s.hpa.name: catalog-service, k8s.hpa.uid: cf37b5c1-761c-4b31-b95b-cab5338d6aae, k8s.namespace.name: shop}
+      - {k8s.hpa.name: cart-service, k8s.hpa.uid: c0418376-12b0-4fea-8f80-02f4f0b5a4ec, k8s.namespace.name: shop}
+      - {k8s.hpa.name: checkout-service, k8s.hpa.uid: 856c0054-2780-40cc-a9da-8d4704e6bcdd, k8s.namespace.name: shop}
+      - {k8s.hpa.name: search-service, k8s.hpa.uid: 16e40409-368c-4920-ab57-d6bc1e5e32f0, k8s.namespace.name: shop}
+  hpa_on_utilization:
+    in: cluster
+    rows:
+      - {k8s.hpa.name: frontend, k8s.hpa.uid: fa94df95-423b-4d10-9e63-64ecd4d98880, k8s.namespace.name: shop}
+      - {k8s.hpa.name: catalog-service, k8s.hpa.uid: cf37b5c1-761c-4b31-b95b-cab5338d6aae, k8s.namespace.name: shop}
+      - {k8s.hpa.name: cart-service, k8s.hpa.uid: c0418376-12b0-4fea-8f80-02f4f0b5a4ec, k8s.namespace.name: shop}
+      - {k8s.hpa.name: checkout-service, k8s.hpa.uid: 856c0054-2780-40cc-a9da-8d4704e6bcdd, k8s.namespace.name: shop}
+  hpa_on_value:
+    in: cluster
+    rows:
+      - {k8s.hpa.name: search-service, k8s.hpa.uid: 16e40409-368c-4920-ab57-d6bc1e5e32f0, k8s.namespace.name: shop}
+
+  # Housekeeping: a sweep every quarter of an hour, an export every hour and a
+  # report at night. A cron job keeps its last three jobs, each named after
+  # the minute it was due; the migration is what the last deploy of
+  # order-service left behind.
+  cronjob:
+    in: cluster
+    rows:
+      - {k8s.cronjob.name: cart-expiry-sweep, k8s.cronjob.uid: 8f64325c-0b05-4128-8721-35f66559079c, k8s.namespace.name: shop}
+      - {k8s.cronjob.name: catalog-feed-export, k8s.cronjob.uid: 63de24e5-00c9-42bf-9ae0-85d4fea0efc6, k8s.namespace.name: shop}
+      - {k8s.cronjob.name: nightly-sales-report, k8s.cronjob.uid: ed0410c2-487b-4c77-af12-4871129c38a5, k8s.namespace.name: shop}
+  job:
+    in: cluster
+    rows:
+      - {k8s.job.name: cart-expiry-sweep-29957130, k8s.job.uid: 6b80b34a-2f25-4687-a5d6-2299cbfc6491, k8s.namespace.name: shop}
+      - {k8s.job.name: cart-expiry-sweep-29957145, k8s.job.uid: 0aad909a-1bad-43dd-82c9-3653780b172e, k8s.namespace.name: shop}
+      - {k8s.job.name: cart-expiry-sweep-29957160, k8s.job.uid: caf99d2b-2610-4aa7-b222-40a130da5fe6, k8s.namespace.name: shop}
+      - {k8s.job.name: catalog-feed-export-29957040, k8s.job.uid: 919a7b48-2e98-4788-9d5e-d7b48c5bb1b3, k8s.namespace.name: shop}
+      - {k8s.job.name: catalog-feed-export-29957100, k8s.job.uid: c9c7da38-709d-4ff4-96a1-26aef998920b, k8s.namespace.name: shop}
+      - {k8s.job.name: catalog-feed-export-29957160, k8s.job.uid: 015b06b5-0690-4e6b-a882-397515d9866a, k8s.namespace.name: shop}
+      - {k8s.job.name: nightly-sales-report-29953560, k8s.job.uid: fbde3462-9121-4afc-af67-cde64f85fa71, k8s.namespace.name: shop}
+      - {k8s.job.name: nightly-sales-report-29955000, k8s.job.uid: a9791c31-3b39-43df-a67f-93ce1b1d1e34, k8s.namespace.name: shop}
+      - {k8s.job.name: nightly-sales-report-29956440, k8s.job.uid: cff13607-8f3b-4b7c-8633-fb04cbb49b65, k8s.namespace.name: shop}
+      - {k8s.job.name: orders-schema-migrate-0042, k8s.job.uid: 6cf662ce-3c91-4849-96ed-9da19cad5544, k8s.namespace.name: shop}
+
+  # The data stores the shop runs in the cluster itself, three replicas each,
+  # every replica with a 100 GiB gp3 volume of its own. (Their pods are not
+  # among the simulated ones.)
+  statefulset:
+    in: cluster
+    rows:
+      - {k8s.statefulset.name: elasticsearch, k8s.statefulset.uid: b669bab7-f5a2-4cb0-ac2d-2e007ea35d25, k8s.namespace.name: shop}
+      - {k8s.statefulset.name: kafka, k8s.statefulset.uid: 74ee0d58-3d7c-491d-b4d3-c329423fd377, k8s.namespace.name: shop}
+      - {k8s.statefulset.name: mongodb, k8s.statefulset.uid: 6c490c6a-2296-49fd-b895-a47e0869e49b, k8s.namespace.name: shop}
+      - {k8s.statefulset.name: redis, k8s.statefulset.uid: 2b5b290e-a10a-4dfe-a58e-acc042e9400c, k8s.namespace.name: shop}
+  pvc:
+    in: cluster
+    rows:
+      - {k8s.persistentvolumeclaim.name: data-elasticsearch-0, k8s.persistentvolumeclaim.uid: 51e73801-ebd7-42cf-bbee-eabe1c48951f, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-elasticsearch-1, k8s.persistentvolumeclaim.uid: 897f08f1-f7a3-4a94-adc2-ad4b03b79132, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-elasticsearch-2, k8s.persistentvolumeclaim.uid: 4c61f8fe-44c6-49e2-a131-78bccbf3ed8c, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-kafka-0, k8s.persistentvolumeclaim.uid: 01582718-dd54-451c-b705-999f1ae736d7, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-kafka-1, k8s.persistentvolumeclaim.uid: bb230587-ae49-401b-9a7b-ffda88e71084, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-kafka-2, k8s.persistentvolumeclaim.uid: 9300af04-e03c-42ca-9278-b5cf39cabb49, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-mongodb-0, k8s.persistentvolumeclaim.uid: 5ceda68b-babd-4ce8-912d-f9e66c5610ae, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-mongodb-1, k8s.persistentvolumeclaim.uid: 4f93881d-4782-41c8-82d6-54115d9f89e2, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-mongodb-2, k8s.persistentvolumeclaim.uid: 3d5dbfb4-2403-4b6d-b415-8608b65856d2, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-redis-0, k8s.persistentvolumeclaim.uid: 991ef680-a886-44f4-8631-a2d342d6e41d, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-redis-1, k8s.persistentvolumeclaim.uid: 8ef1c85f-58d0-4e63-8e77-885db8c51e5f, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolumeclaim.name: data-redis-2, k8s.persistentvolumeclaim.uid: 3f1efe53-27b5-40eb-a524-7fb51e3abaed, k8s.namespace.name: shop, k8s.storageclass.name: gp3}
+  pv:
+    in: cluster
+    rows:
+      - {k8s.persistentvolume.name: pvc-51e73801-ebd7-42cf-bbee-eabe1c48951f, k8s.persistentvolume.uid: 19b2be90-a31d-4639-a708-2844daa50604, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-897f08f1-f7a3-4a94-adc2-ad4b03b79132, k8s.persistentvolume.uid: 6281fc6d-1301-4d31-aa0c-9381d9cc80c7, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-4c61f8fe-44c6-49e2-a131-78bccbf3ed8c, k8s.persistentvolume.uid: 8f89c872-0dc7-43e0-b7ce-70fa93745541, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-01582718-dd54-451c-b705-999f1ae736d7, k8s.persistentvolume.uid: a66b2784-047b-4045-ac9f-5c7435071cc7, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-bb230587-ae49-401b-9a7b-ffda88e71084, k8s.persistentvolume.uid: d8dd3e51-ba5d-4daa-8193-a8510fa45bde, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-9300af04-e03c-42ca-9278-b5cf39cabb49, k8s.persistentvolume.uid: d4c7e1ae-501a-459a-9d45-f1c8ecd1f4a4, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-5ceda68b-babd-4ce8-912d-f9e66c5610ae, k8s.persistentvolume.uid: 8fa2b9ed-e05f-49af-80f0-2a4a46adae61, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-4f93881d-4782-41c8-82d6-54115d9f89e2, k8s.persistentvolume.uid: 570ab7b7-98e7-4008-a9b5-28d828e2e54a, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-3d5dbfb4-2403-4b6d-b415-8608b65856d2, k8s.persistentvolume.uid: 4f51d18d-69ca-458e-9fb6-c41d5056c5d6, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-991ef680-a886-44f4-8631-a2d342d6e41d, k8s.persistentvolume.uid: 007d7ba8-1425-4a1e-94f3-793034756de0, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-8ef1c85f-58d0-4e63-8e77-885db8c51e5f, k8s.persistentvolume.uid: 422d9238-f0ad-4422-bd6d-306a761dc8bf, k8s.storageclass.name: gp3}
+      - {k8s.persistentvolume.name: pvc-3f1efe53-27b5-40eb-a524-7fb51e3abaed, k8s.persistentvolume.uid: d568f981-f48c-406b-a9f5-0af31be62003, k8s.storageclass.name: gp3}
+
+  # Services whose two endpoints sit in the region's first two zones. frontend
+  # is the one behind a load balancer.
+  service:
+    in: cluster
+    rows:
+      - {k8s.service.name: frontend, k8s.service.uid: c04c8e83-eef9-43af-8d46-1d6b0400dd9a, k8s.namespace.name: shop, k8s.service.type: LoadBalancer}
+      - {k8s.service.name: checkout-service, k8s.service.uid: 6bbc5f0b-2ec6-44ad-bde0-c99ceef2348a, k8s.namespace.name: shop, k8s.service.type: ClusterIP}
+      - {k8s.service.name: user-service, k8s.service.uid: f6f1981b-9978-47f0-94aa-55f78a5b2060, k8s.namespace.name: shop, k8s.service.type: ClusterIP}
+      - {k8s.service.name: recommendation-service, k8s.service.uid: d17452f0-9ac9-4459-8015-63a1c39ce183, k8s.namespace.name: shop, k8s.service.type: ClusterIP}
+  lb_service:
+    in: cluster
+    rows:
+      - {k8s.service.name: frontend, k8s.service.uid: c04c8e83-eef9-43af-8d46-1d6b0400dd9a, k8s.namespace.name: shop, k8s.service.type: LoadBalancer}
+
+  # The one quota: what the observability namespace may take. Its usage is
+  # that of the four collector pods.
+  quota:
+    in: cluster
+    rows:
+      - {k8s.resourcequota.name: observability-quota, k8s.resourcequota.uid: dcfce334-fcb0-4d54-9cd5-a940e9d5239e, k8s.namespace.name: observability}
+
+  # An EKS cluster has neither of these. They are here because the metrics
+  # exist: a replication controller nobody deleted, scaled to zero, and an
+  # OpenShift cluster quota that selects the observability namespace.
+  replication_controller:
+    in: cluster
+    rows:
+      - {k8s.replicationcontroller.name: legacy-image-resizer, k8s.replicationcontroller.uid: 82d6251f-e225-496f-9cdd-bd2116930a7a, k8s.namespace.name: shop}
+  cluster_quota:
+    in: cluster
+    rows:
+      - {openshift.clusterquota.name: observability, openshift.clusterquota.uid: b6b52c6c-3a73-4958-ab50-7148ffb215f3}
+
+  # The events of the shop namespace, as the k8sobjects receiver groups them.
+  shop_events:
+    in: cluster
+    rows:
+      - {k8s.namespace.name: shop}
+
+scopes:
+  - {prefix: container., entity: container}
+  - {prefix: k8s.container., entity: container}
+  - {prefix: k8s.pod., entity: pod}
+  - {prefix: k8s.volume., entity: volume}
+  - {prefix: k8s.node.system_container., entity: system_container}
+  - {prefix: k8s.node., entity: node}
+  - {prefix: k8s.namespace., entity: namespace}
+  - {prefix: k8s.deployment., entity: deployment}
+  - {prefix: k8s.replicaset., entity: replicaset}
+  - {prefix: k8s.daemonset., entity: daemonset}
+  - {prefix: k8s.hpa., entity: hpa}
+  - {prefix: k8s.cronjob., entity: cronjob}
+  - {prefix: k8s.job., entity: job}
+  - {prefix: k8s.statefulset., entity: statefulset}
+  - {prefix: k8s.persistentvolumeclaim., entity: pvc}
+  - {prefix: k8s.persistentvolume., entity: pv}
+  - {prefix: k8s.service., entity: service}
+  - {prefix: k8s.resource_quota., entity: quota}
+  - {prefix: k8s.resourcequota., entity: quota}
+  - {prefix: k8s.replication_controller., entity: replication_controller}
+  - {prefix: k8s.replicationcontroller., entity: replication_controller}
+  - {prefix: openshift., entity: cluster_quota}
+
+dimensions:
+  # The kubelet reports the default interface only, unless asked for all.
+  interface: [eth0]
+  # An HPA on the pod's CPU, not on one container's (so its metrics name no
+  # container).
+  k8s.hpa.metric.type: [Resource]
+  k8s.hugepage.size: [2Mi]
+
+metrics:
+  # ======================================================== containers
+  # ---- what the pod spec asks for (k8s_cluster receiver, then the same in
+  # the semantic conventions' names; `current` is what the running container
+  # was given, which is what it asked for)
+  k8s.container.cpu_request: {model: constant, value: 0.25}
+  k8s.container.cpu_limit: {model: constant, value: 1}
+  k8s.container.memory_request: {model: constant, value: 512Mi}
+  k8s.container.memory_limit: {model: constant, value: 1Gi}
+  k8s.container.ephemeralstorage_request: {model: constant, value: 1Gi}
+  k8s.container.ephemeralstorage_limit: {model: constant, value: 2Gi}
+  k8s.container.cpu.request.desired: {model: constant, value: 0.25}
+  k8s.container.cpu.request.current: {model: constant, value: 0.25}
+  k8s.container.cpu.limit.desired: {model: constant, value: 1}
+  k8s.container.cpu.limit.current: {model: constant, value: 1}
+  k8s.container.memory.request.desired: {model: constant, value: 512Mi}
+  k8s.container.memory.request.current: {model: constant, value: 512Mi}
+  k8s.container.memory.limit.desired: {model: constant, value: 1Gi}
+  k8s.container.memory.limit.current: {model: constant, value: 1Gi}
+  k8s.container.ephemeral_storage.request: {model: constant, value: 1Gi}
+  k8s.container.ephemeral_storage.limit: {model: constant, value: 2Gi}
+  # Kubernetes has no `storage` resource for a container to ask for.
+  k8s.container.storage_request: {model: constant, value: 0}
+  k8s.container.storage_limit: {model: constant, value: 0}
+  k8s.container.storage.request: {model: constant, value: 0}
+  k8s.container.storage.limit: {model: constant, value: 0}
+
+  # ---- state
+  # Ready, unless the service is failing: its readiness probe then gets a 503
+  # as often as its callers get an error, and with a fifth of the requests
+  # failing a container is out of Ready a tenth of the time.
+  k8s.container.ready: {model: level, base: 1, load: 0, noise: 0, min: 0, surge: -0.5, role: errors}
+  # Running, with no reason to give. (A state holds for the whole run, so a
+  # container that is restarted in an incident is not seen waiting here.)
+  k8s.container.status.state: {model: state, by: k8s.container.status.state, current: running}
+  k8s.container.status.reason:
+    model: constant
+    value: 0
+    attrs:
+      k8s.container.status.reason: [ContainerCreating, CrashLoopBackOff, CreateContainerConfigError, ErrImagePull, ImagePullBackOff, OOMKilled, Completed, Error, ContainerCannotRun]
+  # No restarts on a healthy day. A saturated container is killed now and
+  # then, for the memory it has run out of or the liveness probe it no longer
+  # answers in time: about once in twenty-five minutes at a saturation of 0.8.
+  # The log lines about restarts go by this number.
+  k8s.container.restarts: {model: rate, base: 0, surge: 0.0008, role: saturation}
+  k8s.container.restart.count: {model: rate, twin: k8s.container.restarts, base: 0, surge: 0.0008, role: saturation}
+  container.uptime: {model: uptime}
+
+  # ---- CPU (kubeletstats). Usage is a ratio of the limit of 1 CPU: that is
+  # what holds it, and where the containers of a saturated service end up.
+  # The utilisation metrics share the usage's random stream, so they are the
+  # usage over the limit (1) and over the request (0.25, so at most 4).
+  # The kubelet's summary has one number for a container's CPU, so neither
+  # metric has a cpu.mode.
+  container.cpu.usage: {model: ratio, base: 0.12, max: 1, load: 0.85, noise: 0.05, role: saturation}
+  # The same CPU as a running total of seconds: it adds up what the gauge
+  # above reads, so the two agree at rest and at the limit.
+  container.cpu.time: {adds_up: container.cpu.usage}
+  k8s.container.cpu_limit_utilization: {model: ratio, twin: container.cpu.usage, base: 0.12, max: 1, load: 0.85, noise: 0.05, role: saturation}
+  k8s.container.cpu_request_utilization: {model: ratio, twin: container.cpu.usage, base: 0.48, max: 4, load: 0.85, noise: 0.05, role: saturation}
+  k8s.container.cpu.limit.utilization: {model: ratio, twin: container.cpu.usage, base: 0.12, max: 1, load: 0.85, noise: 0.05, role: saturation}
+  k8s.container.cpu.request.utilization: {model: ratio, twin: container.cpu.usage, base: 0.48, max: 4, load: 0.85, noise: 0.05, role: saturation}
+
+  # ---- memory. The working set is a ratio of the limit of 1 GiB, as the CPU
+  # is of its limit: it rests at 400 MiB and a saturated container fills up
+  # towards the limit (about 870 MiB at a saturation of 0.8, near enough for
+  # the kernel to kill one now and then). Working set plus available is the
+  # limit, so what is available falls by as many bytes as the working set
+  # rises: 0.97 x 1024 - 400 = 593 MiB at full strength. The resident set
+  # and the usage (which counts the page cache as well) go up with the
+  # working set.
+  container.memory.working_set: {model: ratio, base: 400Mi, max: 1Gi, load: 0.05, noise: 0.01, role: saturation}
+  container.memory.available: {model: level, base: 624Mi, load: -0.032, noise: 0.006, min: 0, surge: -593Mi, role: saturation}
+  container.memory.rss: {model: ratio, twin: container.memory.working_set, base: 360Mi, max: 920Mi, load: 0.05, noise: 0.01, role: saturation}
+  container.memory.usage: {model: ratio, twin: container.memory.working_set, base: 470Mi, max: 1Gi, load: 0.05, noise: 0.01, role: saturation}
+  # The kubelet's fault counts are running totals. A major fault is a page
+  # read back from disk: a dozen an hour, and several times that for a
+  # container that fills its limit, whose page cache is taken from it.
+  container.memory.page_faults: {model: rate, base: 150, load: 0.6, noise: 0.1}
+  container.memory.major_page_faults: {model: rate, base: 0.004, load: 0.5, role: saturation}
+  # The working set over the limit (400 MiB of 1 GiB) and over the request
+  # (of 512 MiB, so at most 2).
+  k8s.container.memory_limit_utilization: {model: ratio, twin: container.memory.working_set, base: 0.3906, max: 1, load: 0.05, noise: 0.01, role: saturation}
+  k8s.container.memory_request_utilization: {model: ratio, twin: container.memory.working_set, base: 0.7812, max: 2, load: 0.05, noise: 0.01, role: saturation}
+  k8s.container.memory.limit.utilization: {model: ratio, twin: container.memory.working_set, base: 0.3906, max: 1, load: 0.05, noise: 0.01, role: saturation}
+  k8s.container.memory.request.utilization: {model: ratio, twin: container.memory.working_set, base: 0.7812, max: 2, load: 0.05, noise: 0.01, role: saturation}
+
+  # ---- filesystem. A container's writable layer and logs are on the node's
+  # root filesystem, so capacity and available are the node's.
+  container.filesystem.capacity: {model: constant, value: 0.9994, per: disk}
+  container.filesystem.available: {model: constant, value: 0.689586, per: disk, growth: -0.000449275362319}
+  container.filesystem.usage: {model: level, base: 8Mi, load: 0, noise: 0.01}
+  k8s.container.ephemeral_storage.usage:
+    model: level
+    base: 8Mi
+    load: 0
+    noise: 0.01
+    weights: {fs.type: {rootfs: 1, logs: 0.65}}
+
+  # ======================================================== pods
+  # One container each, so the pod's spec is its container's.
+  k8s.pod.cpu.request.desired: {model: constant, value: 0.25}
+  k8s.pod.cpu.request.current: {model: constant, value: 0.25}
+  k8s.pod.cpu.limit.desired: {model: constant, value: 1}
+  k8s.pod.cpu.limit.current: {model: constant, value: 1}
+  k8s.pod.memory.request.desired: {model: constant, value: 512Mi}
+  k8s.pod.memory.request.current: {model: constant, value: 512Mi}
+  k8s.pod.memory.limit.desired: {model: constant, value: 1Gi}
+  k8s.pod.memory.limit.current: {model: constant, value: 1Gi}
+
+  # ---- state: Running, and no reason for it (6 is the receiver's "none")
+  k8s.pod.phase: {model: constant, value: 2}
+  k8s.pod.status_reason: {model: constant, value: 6}
+  k8s.pod.status.phase: {model: state, by: k8s.pod.status.phase, current: Running}
+  k8s.pod.status.reason: {model: constant, value: 0}
+  k8s.pod.uptime: {model: uptime}
+
+  # ---- CPU and memory: the container's, and a little for the pod itself.
+  # They are written as the container's are, and move as the container's do
+  # when the service is saturated (0.97 x 1024 - 403 = 590 MiB).
+  k8s.pod.cpu.usage: {model: ratio, base: 0.122, max: 1, load: 0.85, noise: 0.05, role: saturation}
+  k8s.pod.cpu.time: {adds_up: k8s.pod.cpu.usage}
+  k8s.pod.cpu_limit_utilization: {model: ratio, twin: k8s.pod.cpu.usage, base: 0.122, max: 1, load: 0.85, noise: 0.05, role: saturation}
+  k8s.pod.cpu_request_utilization: {model: ratio, twin: k8s.pod.cpu.usage, base: 0.488, max: 4, load: 0.85, noise: 0.05, role: saturation}
+  k8s.pod.cpu.limit.utilization: {model: ratio, twin: k8s.pod.cpu.usage, base: 0.122, max: 1, load: 0.85, noise: 0.05, role: saturation}
+  k8s.pod.cpu.request.utilization: {model: ratio, twin: k8s.pod.cpu.usage, base: 0.488, max: 4, load: 0.85, noise: 0.05, role: saturation}
+  k8s.pod.memory.working_set: {model: ratio, base: 403Mi, max: 1Gi, load: 0.05, noise: 0.01, role: saturation}
+  k8s.pod.memory.available: {model: level, base: 621Mi, load: -0.032, noise: 0.006, min: 0, surge: -590Mi, role: saturation}
+  k8s.pod.memory.rss: {model: ratio, twin: k8s.pod.memory.working_set, base: 361Mi, max: 920Mi, load: 0.05, noise: 0.01, role: saturation}
+  k8s.pod.memory.usage: {model: ratio, twin: k8s.pod.memory.working_set, base: 474Mi, max: 1Gi, load: 0.05, noise: 0.01, role: saturation}
+  k8s.pod.memory.page_faults: {model: rate, base: 152, load: 0.6, noise: 0.1}
+  k8s.pod.memory.major_page_faults: {model: rate, base: 0.004, load: 0.5, role: saturation}
+  k8s.pod.paging.faults:
+    model: rate
+    base: 152
+    load: 0.6
+    noise: 0.1
+    weights: {system.paging.fault.type: {minor: 1, major: 0.00003}}
+    cases:
+      - {when: {system.paging.fault.type: major}, role: saturation}
+  k8s.pod.memory_limit_utilization: {model: ratio, twin: k8s.pod.memory.working_set, base: 0.3936, max: 1, load: 0.05, noise: 0.01, role: saturation}
+  k8s.pod.memory_request_utilization: {model: ratio, twin: k8s.pod.memory.working_set, base: 0.7871, max: 2, load: 0.05, noise: 0.01, role: saturation}
+  k8s.pod.memory.limit.utilization: {model: ratio, twin: k8s.pod.memory.working_set, base: 0.3936, max: 1, load: 0.05, noise: 0.01, role: saturation}
+  k8s.pod.memory.request.utilization: {model: ratio, twin: k8s.pod.memory.working_set, base: 0.7871, max: 2, load: 0.05, noise: 0.01, role: saturation}
+
+  # ---- ephemeral storage: the container's writable layer, its logs and the
+  # two volumes, all on the node's root filesystem
+  k8s.pod.filesystem.capacity: {model: constant, value: 0.9994, per: disk}
+  k8s.pod.filesystem.available: {model: constant, value: 0.689586, per: disk, growth: -0.000449275362319}
+  k8s.pod.filesystem.usage: {model: level, base: 13.2Mi, load: 0, noise: 0.01}
+  k8s.pod.filesystem.inode.used: {model: constant, value: 58}
+
+  # ---- network: about 2 kB in and a little more out for every request the
+  # shop's users make. A request fans out into a dozen calls between the
+  # thirty pods, each a few kilobytes with its reply, and a pod also sends
+  # its telemetry to the collector.
+  k8s.pod.network.io:
+    model: rate
+    base: 2200
+    per: calls
+    load: 1
+    noise: 0.08
+    weights: {direction: {receive: 0.9, transmit: 1.1}}
+  # Errors of the interface, which a service that fails its requests does
+  # not add to.
+  k8s.pod.network.errors: {model: rate, base: 0.000005, load: 0, role: none}
+
+  # ---- volumes: one resource per volume for the kubelet, one data point per
+  # volume for the semantic conventions. Capacity, available and inodes are
+  # the root filesystem's.
+  k8s.volume.capacity: {model: constant, value: 0.9994, per: disk}
+  k8s.volume.available: {model: constant, value: 0.689586, per: disk, growth: -0.000449275362319}
+  k8s.volume.inodes: {model: constant, value: 0.00048828125, per: disk}
+  k8s.volume.inodes.free: {model: constant, value: 0.000486279297620058, per: disk}
+  k8s.volume.inodes.used: {model: constant, value: 6}
+  k8s.pod.volume.usage: {entity: volume, model: constant, value: 12288}
+  k8s.pod.volume.capacity:
+    model: constant
+    value: 0.9994
+    per: disk
+    rows:
+      - {k8s.pod.volume.name: config, k8s.pod.volume.type: configMap}
+      - {k8s.pod.volume.name: tmp, k8s.pod.volume.type: emptyDir}
+  k8s.pod.volume.available:
+    model: constant
+    value: 0.689586
+    per: disk
+    growth: -0.000449275362319
+    rows:
+      - {k8s.pod.volume.name: config, k8s.pod.volume.type: configMap}
+      - {k8s.pod.volume.name: tmp, k8s.pod.volume.type: emptyDir}
+  k8s.pod.volume.inode.count:
+    model: constant
+    value: 0.00048828125
+    per: disk
+    rows:
+      - {k8s.pod.volume.name: config, k8s.pod.volume.type: configMap}
+      - {k8s.pod.volume.name: tmp, k8s.pod.volume.type: emptyDir}
+  k8s.pod.volume.inode.free:
+    model: constant
+    value: 0.000486279297620058
+    per: disk
+    rows:
+      - {k8s.pod.volume.name: config, k8s.pod.volume.type: configMap}
+      - {k8s.pod.volume.name: tmp, k8s.pod.volume.type: emptyDir}
+  k8s.pod.volume.inode.used:
+    model: constant
+    value: 6
+    rows:
+      - {k8s.pod.volume.name: config, k8s.pod.volume.type: configMap}
+      - {k8s.pod.volume.name: tmp, k8s.pod.volume.type: emptyDir}
+
+  # ======================================================== nodes
+  # ---- what a pod can be given: EKS keeps back 90m of CPU, about 1.5 GiB of
+  # memory and a tenth of the disk
+  k8s.node.cpu.allocatable: {model: constant, value: 0.98875, per: cpu}
+  k8s.node.memory.allocatable: {model: constant, value: 0.952, per: memory}
+  k8s.node.ephemeral_storage.allocatable: {model: constant, value: 0.8945, per: disk}
+  k8s.node.pod.allocatable: {model: constant, value: 110}
+
+  # ---- conditions: Ready is true, the pressures are false
+  k8s.node.condition:
+    model: state
+    by: condition
+    current: Ready
+    attrs: {condition: [Ready, MemoryPressure, DiskPressure, PIDPressure]}
+  k8s.node.condition.status:
+    model: state
+    by: k8s.node.condition.type
+    current: Ready
+    attrs: {k8s.node.condition.status: ["true"]}
+  k8s.node.uptime: {model: uptime}
+
+  # ---- CPU and memory are the host unit's picture of the same node, in the
+  # kubelet's terms. A node carries more than its six to nine simulated pods:
+  # the data stores the cluster also runs (the stateful sets below), the
+  # system's daemons and the kernel.
+  #
+  # CPU: 29% of the 8 CPUs busy (2.32), which is the host unit's user,
+  # system, nice and interrupt time (not its iowait or steal). Usage is a
+  # ratio of the 8, as the host unit's split is of 1, so that a saturated
+  # node is as busy in both. A ratio's `max` is not taken per CPU, so the
+  # numbers are written out for the 8 CPUs every node has. The counter of
+  # CPU-seconds adds up what the gauge reads: it speeds up with the gauge
+  # and stops where the gauge does.
+  k8s.node.cpu.usage: {model: ratio, base: 2.32, max: 8, load: 0.6, noise: 0.05, role: saturation}
+  k8s.node.cpu.time: {adds_up: k8s.node.cpu.usage}
+
+  # Memory: the host unit has 48% used, 40% in the page cache and 7% free.
+  # For the kubelet usage is all but the free 7%, the working set is usage
+  # less the cache nobody has read lately (26%), and available is what the
+  # working set leaves of the 32 GiB: the two add up to all of it.
+  #
+  # A saturated node fills up as its pods do: the working set (21.44 GiB at
+  # rest) is a ratio of the 32 GiB and rises towards 97% of them, resident
+  # memory by as much, and usage by the little that was still free; what is
+  # available falls by what the working set gains (0.97 - 0.67 = 0.3 of the
+  # memory at full strength, which leaves 1 GiB: above the 100 MiB at which
+  # the kubelet would start to evict, so the conditions above still hold).
+  k8s.node.memory.usage: {model: ratio, twin: k8s.node.memory.working_set, base: 29.76Gi, max: 32Gi, load: 0, noise: 0.002, role: saturation}
+  k8s.node.memory.working_set: {model: ratio, base: 21.44Gi, max: 32Gi, load: 0.02, noise: 0.004, role: saturation}
+  k8s.node.memory.available: {model: level, base: 0.33, per: memory, load: -0.0406, noise: 0.008, min: 0, surge: -0.3, role: saturation}
+  k8s.node.memory.rss: {model: ratio, twin: k8s.node.memory.working_set, base: 14.4Gi, max: 24.74Gi, load: 0.02, noise: 0.004, role: saturation}
+  # Page faults are the whole node's, as the host unit counts them: mostly
+  # the system's daemons and the short-lived processes they start, the pods'
+  # being a tenth. A major fault is a page read back from disk: one every
+  # few seconds while the page cache holds everything, dozens a second once
+  # a saturated node has given the cache up (the host unit's numbers).
+  k8s.node.memory.page_faults: {model: rate, base: 11000, load: 0.5, noise: 0.15}
+  k8s.node.memory.major_page_faults: {model: rate, base: 0.33, load: 0.5, noise: 0.15, role: saturation, surge: 60}
+  k8s.node.paging.faults:
+    model: rate
+    base: 11000
+    load: 0.5
+    noise: 0.15
+    weights: {system.paging.fault.type: {minor: 1, major: 0.00003}}
+    cases:
+      - {when: {system.paging.fault.type: major}, role: saturation, surge: 60}
+  k8s.node.pid.limit: {model: constant, value: 4194304}
+  k8s.node.pid.usage: {model: level, base: 1800, spread: 0.08, load: 0.05, noise: 0.015}
+
+  # ---- root filesystem: images, logs and the pods' scratch space fill 31% of
+  # it and grow slowly; usage plus available is the capacity, and stays so
+  # (what one gains in a day the other loses)
+  k8s.node.filesystem.capacity: {model: constant, value: 0.9994, per: disk}
+  k8s.node.filesystem.usage: {model: constant, value: 0.309814, per: disk, growth: 0.001}
+  k8s.node.filesystem.available: {model: constant, value: 0.689586, per: disk, growth: -0.000449275362319}
+  k8s.node.filesystem.inode.count: {model: constant, value: 0.00048828125, per: disk}
+  k8s.node.filesystem.inode.free: {model: constant, value: 0.000486279297620058, per: disk}
+
+  # ---- network: 19 kB each way through the node's interface for every
+  # request the shop's users make (what its seven or eight pods exchange with
+  # the other nodes, and the node's own traffic)
+  k8s.node.network.io:
+    model: rate
+    base: 19000
+    per: calls
+    load: 1
+    noise: 0.06
+  k8s.node.network.errors: {model: rate, base: 0.00001, load: 0, role: none}
+
+  # ---- the kubelet and the container runtime themselves. No two are quite
+  # the same size; the time adds up the usage, and the two memory figures
+  # share their draw.
+  k8s.node.system_container.cpu.usage: {model: level, base: 0.05, spread: 0.3, load: 0.4, noise: 0.08}
+  k8s.node.system_container.cpu.time: {adds_up: k8s.node.system_container.cpu.usage}
+  k8s.node.system_container.memory.working_set: {model: level, base: 118Mi, spread: 0.2, load: 0.05, noise: 0.01}
+  k8s.node.system_container.memory.usage: {model: level, base: 146Mi, spread: 0.2, load: 0.05, noise: 0.01}
+
+  # ======================================================== workloads
+  k8s.namespace.phase: {model: constant, value: 1}
+
+  # Replicas, as the simulated shop has them: three of api-gateway, one of
+  # the three services that run single, two of everything else. (A replica
+  # set carries its deployment's name.)
+  k8s.deployment.desired: &replicas
+    model: constant
+    value: 2
+    cases:
+      - {when: {k8s.deployment.name: api-gateway}, value: 3}
+      - {when: {k8s.deployment.name: [fraud-service, notification-service, assistant-service]}, value: 1}
+  k8s.deployment.pod.desired: *replicas
+  k8s.replicaset.desired: *replicas
+  k8s.replicaset.pod.desired: *replicas
+  # All of them available, until the service fails: its containers then drop
+  # out of Ready (k8s.container.ready, above) and the deployment and its
+  # replica set are short of as large a part of their replicas.
+  k8s.deployment.available: &replicas_available
+    model: level
+    base: 2
+    load: 0
+    noise: 0
+    min: 0
+    surge: -1
+    role: errors
+    cases: &available_by_deployment
+      - {when: {k8s.deployment.name: api-gateway}, base: 3, surge: -1.5}
+      - {when: {k8s.deployment.name: [fraud-service, notification-service, assistant-service]}, base: 1, surge: -0.5}
+  k8s.deployment.pod.available: {model: level, twin: k8s.deployment.available, base: 2, load: 0, noise: 0, min: 0, surge: -1, role: errors, cases: *available_by_deployment}
+  k8s.replicaset.available: *replicas_available
+  k8s.replicaset.pod.available: {model: level, twin: k8s.replicaset.available, base: 2, load: 0, noise: 0, min: 0, surge: -1, role: errors, cases: *available_by_deployment}
+
+  # The collector runs on each of the four nodes, and is ready on all of them
+  # unless the whole cluster is failing.
+  k8s.daemonset.desired_scheduled_nodes: {model: constant, value: 4}
+  k8s.daemonset.current_scheduled_nodes: {model: constant, value: 4}
+  k8s.daemonset.ready_nodes: {model: level, base: 4, load: 0, noise: 0, min: 0, surge: -2, role: errors}
+  k8s.daemonset.misscheduled_nodes: {model: constant, value: 0}
+  k8s.daemonset.node.desired_scheduled: {model: constant, value: 4}
+  k8s.daemonset.node.current_scheduled: {model: constant, value: 4}
+  k8s.daemonset.node.ready: {model: level, twin: k8s.daemonset.ready_nodes, base: 4, load: 0, noise: 0, min: 0, surge: -2, role: errors}
+  k8s.daemonset.node.misscheduled: {model: constant, value: 0}
+
+  k8s.statefulset.desired_pods: {model: constant, value: 3}
+  k8s.statefulset.current_pods: {model: constant, value: 3}
+  k8s.statefulset.ready_pods: {model: constant, value: 3}
+  k8s.statefulset.updated_pods: {model: constant, value: 3}
+  k8s.statefulset.pod.desired: {model: constant, value: 3}
+  k8s.statefulset.pod.current: {model: constant, value: 3}
+  k8s.statefulset.pod.ready: {model: constant, value: 3}
+  k8s.statefulset.pod.updated: {model: constant, value: 3}
+  k8s.statefulset.pod.available: {model: constant, value: 3}
+
+  # Scaled to zero.
+  k8s.replication_controller.desired: {model: constant, value: 0}
+  k8s.replication_controller.available: {model: constant, value: 0}
+  k8s.replicationcontroller.pod.desired: {model: constant, value: 0}
+  k8s.replicationcontroller.pod.available: {model: constant, value: 0}
+
+  # ---- HPAs: between 2 and 6 replicas, and at 48% of the request against a
+  # target of 70% they stay at 2
+  k8s.hpa.min_replicas: {model: constant, value: 2}
+  k8s.hpa.max_replicas: {model: constant, value: 6}
+  k8s.hpa.current_replicas: {model: constant, value: 2}
+  k8s.hpa.desired_replicas: {model: constant, value: 2}
+  k8s.hpa.pod.min: {model: constant, value: 2}
+  k8s.hpa.pod.max: {model: constant, value: 6}
+  k8s.hpa.pod.current: {model: constant, value: 2}
+  k8s.hpa.pod.desired: {model: constant, value: 2}
+  k8s.hpa.metric.target.cpu.average_utilization: {entity: hpa_on_utilization, model: constant, value: 0.7}
+  # search-service's target is half a CPU per pod, one CPU for its two pods.
+  k8s.hpa.metric.target.cpu.average_value: {entity: hpa_on_value, model: constant, value: 0.5}
+  k8s.hpa.metric.target.cpu.value: {entity: hpa_on_value, model: constant, value: 1}
+
+  # ---- cron jobs and jobs: nothing running at the moment; every job listed
+  # ran one pod to completion
+  k8s.cronjob.active_jobs: {model: constant, value: 0}
+  k8s.cronjob.job.active: {model: constant, value: 0}
+  k8s.job.active_pods: {model: constant, value: 0}
+  k8s.job.desired_successful_pods: {model: constant, value: 1}
+  k8s.job.max_parallel_pods: {model: constant, value: 1}
+  k8s.job.successful_pods: {model: constant, value: 1}
+  k8s.job.failed_pods: {model: constant, value: 0}
+  k8s.job.pod.active: {model: constant, value: 0}
+  k8s.job.pod.desired_successful: {model: constant, value: 1}
+  k8s.job.pod.max_parallel: {model: constant, value: 1}
+  k8s.job.pod.successful: {model: constant, value: 1}
+  k8s.job.pod.failed: {model: constant, value: 0}
+
+  # ======================================================== storage, services
+  k8s.persistentvolumeclaim.status.phase: {model: state, by: k8s.persistentvolumeclaim.status.phase, current: Bound}
+  k8s.persistentvolumeclaim.storage.request: {model: constant, value: 100Gi}
+  k8s.persistentvolumeclaim.storage.capacity: {model: constant, value: 100Gi}
+  k8s.persistentvolume.status.phase: {model: state, by: k8s.persistentvolume.status.phase, current: Bound}
+  k8s.persistentvolume.storage.capacity: {model: constant, value: 100Gi}
+
+  # One endpoint in each of two zones, both ready, none going away.
+  k8s.service.endpoint.count:
+    model: constant
+    value: 1
+    attrs:
+      k8s.service.endpoint.address_type: [IPv4]
+      k8s.service.endpoint.zone: ["{region}a", "{region}b"]
+    weights: {k8s.service.endpoint.condition: {ready: 1, serving: 1, terminating: 0}}
+  k8s.service.load_balancer.ingress.count: {entity: lb_service, model: constant, value: 1}
+
+  # ======================================================== quotas
+  # observability-quota, and what the four collector pods take of it. The
+  # k8s_cluster receiver reports each entry of the quota by its name, CPU in
+  # millicores; the semantic conventions have a metric for each kind.
+  k8s.resource_quota.hard_limit:
+    model: constant
+    value: 1
+    attrs:
+      resource: &quota_resources [requests.cpu, limits.cpu, requests.memory, limits.memory, requests.ephemeral-storage, limits.ephemeral-storage, requests.storage, persistentvolumeclaims, hugepages-2Mi, pods, services, configmaps, secrets, count/daemonsets.apps]
+    weights:
+      resource:
+        requests.cpu: 4000
+        limits.cpu: 8000
+        requests.memory: 8589934592
+        limits.memory: 17179869184
+        requests.ephemeral-storage: 21474836480
+        limits.ephemeral-storage: 42949672960
+        requests.storage: 107374182400
+        persistentvolumeclaims: 4
+        hugepages-2Mi: 0
+        pods: 20
+        services: 5
+        configmaps: 20
+        secrets: 20
+        count/daemonsets.apps: 5
+  k8s.resource_quota.used:
+    model: constant
+    value: 1
+    attrs:
+      resource: *quota_resources
+    weights:
+      resource:
+        requests.cpu: 1000
+        limits.cpu: 4000
+        requests.memory: 2147483648
+        limits.memory: 4294967296
+        requests.ephemeral-storage: 4294967296
+        limits.ephemeral-storage: 8589934592
+        requests.storage: 0
+        persistentvolumeclaims: 0
+        hugepages-2Mi: 0
+        pods: 4
+        services: 1
+        configmaps: 2
+        secrets: 1
+        count/daemonsets.apps: 1
+  k8s.resourcequota.cpu.request.hard: {model: constant, value: 4}
+  k8s.resourcequota.cpu.request.used: {model: constant, value: 1}
+  k8s.resourcequota.cpu.limit.hard: {model: constant, value: 8}
+  k8s.resourcequota.cpu.limit.used: {model: constant, value: 4}
+  k8s.resourcequota.memory.request.hard: {model: constant, value: 8Gi}
+  k8s.resourcequota.memory.request.used: {model: constant, value: 2Gi}
+  k8s.resourcequota.memory.limit.hard: {model: constant, value: 16Gi}
+  k8s.resourcequota.memory.limit.used: {model: constant, value: 4Gi}
+  k8s.resourcequota.ephemeral_storage.request.hard: {model: constant, value: 20Gi}
+  k8s.resourcequota.ephemeral_storage.request.used: {model: constant, value: 4Gi}
+  k8s.resourcequota.ephemeral_storage.limit.hard: {model: constant, value: 40Gi}
+  k8s.resourcequota.ephemeral_storage.limit.used: {model: constant, value: 8Gi}
+  k8s.resourcequota.storage.request.hard: {model: constant, value: 100Gi}
+  k8s.resourcequota.storage.request.used: {model: constant, value: 0}
+  k8s.resourcequota.persistentvolumeclaim_count.hard: {model: constant, value: 4}
+  k8s.resourcequota.persistentvolumeclaim_count.used: {model: constant, value: 0}
+  # The quota allows no huge pages.
+  k8s.resourcequota.hugepage_count.request.hard: {model: constant, value: 0}
+  k8s.resourcequota.hugepage_count.request.used: {model: constant, value: 0}
+  k8s.resourcequota.object_count.hard:
+    model: constant
+    value: 1
+    attrs:
+      k8s.resourcequota.resource_name: &quota_objects [pods, services, configmaps, secrets, count/daemonsets.apps]
+    weights:
+      k8s.resourcequota.resource_name: {pods: 20, services: 5, configmaps: 20, secrets: 20, count/daemonsets.apps: 5}
+  k8s.resourcequota.object_count.used:
+    model: constant
+    value: 1
+    attrs:
+      k8s.resourcequota.resource_name: *quota_objects
+    weights:
+      k8s.resourcequota.resource_name: {pods: 4, services: 1, configmaps: 2, secrets: 1, count/daemonsets.apps: 1}
+
+  # ---- the OpenShift cluster quota: looser limits over the same namespace,
+  # so the same usage
+  openshift.clusterquota.limit:
+    model: constant
+    value: 1
+    attrs:
+      resource: &cluster_quota_resources [requests.cpu, limits.cpu, requests.memory, limits.memory, requests.ephemeral-storage, limits.ephemeral-storage, requests.storage, persistentvolumeclaims, hugepages-2Mi, pods, services]
+    weights:
+      resource: &cluster_quota_hard
+        requests.cpu: 10000
+        limits.cpu: 20000
+        requests.memory: 21474836480
+        limits.memory: 42949672960
+        requests.ephemeral-storage: 53687091200
+        limits.ephemeral-storage: 107374182400
+        requests.storage: 536870912000
+        persistentvolumeclaims: 10
+        hugepages-2Mi: 0
+        pods: 50
+        services: 10
+  openshift.clusterquota.used:
+    model: constant
+    value: 1
+    attrs:
+      resource: *cluster_quota_resources
+    weights:
+      resource: &cluster_quota_used
+        requests.cpu: 1000
+        limits.cpu: 4000
+        requests.memory: 2147483648
+        limits.memory: 4294967296
+        requests.ephemeral-storage: 4294967296
+        limits.ephemeral-storage: 8589934592
+        requests.storage: 0
+        persistentvolumeclaims: 0
+        hugepages-2Mi: 0
+        pods: 4
+        services: 1
+  openshift.appliedclusterquota.limit:
+    model: constant
+    value: 1
+    attrs:
+      k8s.namespace.name: [observability]
+      resource: *cluster_quota_resources
+    weights:
+      resource: *cluster_quota_hard
+  openshift.appliedclusterquota.used:
+    model: constant
+    value: 1
+    attrs:
+      k8s.namespace.name: [observability]
+      resource: *cluster_quota_resources
+    weights:
+      resource: *cluster_quota_used
+  openshift.clusterquota.cpu.request.hard: {model: constant, value: 10}
+  openshift.clusterquota.cpu.request.used: {model: constant, value: 1}
+  openshift.clusterquota.cpu.limit.hard: {model: constant, value: 20}
+  openshift.clusterquota.cpu.limit.used: {model: constant, value: 4}
+  openshift.clusterquota.memory.request.hard: {model: constant, value: 20Gi}
+  openshift.clusterquota.memory.request.used: {model: constant, value: 2Gi}
+  openshift.clusterquota.memory.limit.hard: {model: constant, value: 40Gi}
+  openshift.clusterquota.memory.limit.used: {model: constant, value: 4Gi}
+  openshift.clusterquota.ephemeral_storage.request.hard: {model: constant, value: 50Gi}
+  openshift.clusterquota.ephemeral_storage.request.used: {model: constant, value: 4Gi}
+  openshift.clusterquota.ephemeral_storage.limit.hard: {model: constant, value: 100Gi}
+  openshift.clusterquota.ephemeral_storage.limit.used: {model: constant, value: 8Gi}
+  openshift.clusterquota.storage.request.hard: {model: constant, value: 500Gi}
+  openshift.clusterquota.storage.request.used: {model: constant, value: 0}
+  openshift.clusterquota.persistentvolumeclaim_count.hard: {model: constant, value: 10}
+  openshift.clusterquota.persistentvolumeclaim_count.used: {model: constant, value: 0}
+  openshift.clusterquota.hugepage_count.request.hard: {model: constant, value: 0}
+  openshift.clusterquota.hugepage_count.request.used: {model: constant, value: 0}
+  openshift.clusterquota.object_count.hard:
+    model: constant
+    value: 1
+    attrs: {k8s.resourcequota.resource_name: [pods, services]}
+    weights: {k8s.resourcequota.resource_name: {pods: 50, services: 10}}
+  openshift.clusterquota.object_count.used:
+    model: constant
+    value: 1
+    attrs: {k8s.resourcequota.resource_name: [pods, services]}
+    weights: {k8s.resourcequota.resource_name: {pods: 4, services: 1}}
+
+# Two kinds of log.
+#
+# The cluster's events, as the collector Helm chart's kubernetesEvents preset
+# (the k8sobjects receiver, watching events.k8s.io/v1) sends them: the watch
+# event as JSON, with the receiver's three attributes. Events of the kubelet
+# and the controllers are written through the old events API and have the
+# deprecated* fields; the scheduler's are not and have action and eventTime.
+#
+# The kubelets' own log, in klog's format, as the journald receiver reads it
+# from the kubelet's unit on each node. (The host unit's syslog lines are
+# systemd's, the kernel's and sshd's; it leaves the kubelet's to this unit.)
+#
+# Rates are per reporting entity: a line of a `node` is written by each of the
+# four nodes, a line of a `container` by each of the thirty. A line with
+# `rate: 0` and a `surge` is written only during an incident of its `role`.
+logs:
+  # The cron jobs: cart-expiry-sweep every quarter of an hour and
+  # catalog-feed-export every hour, so four runs of the one to one of the other
+  # (the rows), five an hour in all. What the cron job controller says of a
+  # run...
+  - rate: 0.0013888889
+    entity: shop_events
+    severity: info
+    load: 0
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"cronjob-controller"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:source":{"f:component":{}},"f:type":{}},"manager":"kube-controller-manager","operation":"Update","time":"{ts}"}],"name":"{cron}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Created job {cron}-{job=int:29956000:29957999}","reason":"SuccessfulCreate","regarding":{"apiVersion":"batch/v1","kind":"CronJob","name":"{cron}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{cronuid}"},"reportingController":"cronjob-controller","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}.18f{id}'}
+    rows: &cron_jobs
+      - {cron: cart-expiry-sweep, cronuid: 8f64325c-0b05-4128-8721-35f66559079c}
+      - {cron: cart-expiry-sweep, cronuid: 8f64325c-0b05-4128-8721-35f66559079c}
+      - {cron: cart-expiry-sweep, cronuid: 8f64325c-0b05-4128-8721-35f66559079c}
+      - {cron: cart-expiry-sweep, cronuid: 8f64325c-0b05-4128-8721-35f66559079c}
+      - {cron: catalog-feed-export, cronuid: 63de24e5-00c9-42bf-9ae0-85d4fea0efc6}
+  - rate: 0.0013888889
+    entity: shop_events
+    severity: info
+    load: 0
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"cronjob-controller"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:source":{"f:component":{}},"f:type":{}},"manager":"kube-controller-manager","operation":"Update","time":"{ts}"}],"name":"{cron}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Saw completed job: {cron}-{job=int:29956000:29957999}, condition: Complete","reason":"SawCompletedJob","regarding":{"apiVersion":"batch/v1","kind":"CronJob","name":"{cron}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{cronuid}"},"reportingController":"cronjob-controller","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}.18f{id}'}
+    rows: *cron_jobs
+  - rate: 0.0013888889
+    entity: shop_events
+    severity: info
+    load: 0
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"cronjob-controller"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:source":{"f:component":{}},"f:type":{}},"manager":"kube-controller-manager","operation":"Update","time":"{ts}"}],"name":"{cron}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Deleted job {cron}-{job=int:29956000:29957999}","reason":"SuccessfulDelete","regarding":{"apiVersion":"batch/v1","kind":"CronJob","name":"{cron}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{cronuid}"},"reportingController":"cronjob-controller","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}.18f{id}'}
+    rows: *cron_jobs
+
+  # ...and the job controller
+  - rate: 0.0013888889
+    entity: shop_events
+    severity: info
+    load: 0
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"job-controller"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:source":{"f:component":{}},"f:type":{}},"manager":"kube-controller-manager","operation":"Update","time":"{ts}"}],"name":"{cron}-{job=int:29956000:29957999}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Created pod: {cron}-{job}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}","reason":"SuccessfulCreate","regarding":{"apiVersion":"batch/v1","kind":"Job","name":"{cron}-{job}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uid=uuid}"},"reportingController":"job-controller","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}-{job}.18f{id}'}
+    rows: &cron_runs
+      - {cron: cart-expiry-sweep}
+      - {cron: cart-expiry-sweep}
+      - {cron: cart-expiry-sweep}
+      - {cron: cart-expiry-sweep}
+      - {cron: catalog-feed-export}
+  - rate: 0.0013888889
+    entity: shop_events
+    severity: info
+    load: 0
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"job-controller"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:source":{"f:component":{}},"f:type":{}},"manager":"kube-controller-manager","operation":"Update","time":"{ts}"}],"name":"{cron}-{job=int:29956000:29957999}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Job completed","reason":"Completed","regarding":{"apiVersion":"batch/v1","kind":"Job","name":"{cron}-{job}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uid=uuid}"},"reportingController":"job-controller","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}-{job}.18f{id}'}
+    rows: *cron_runs
+
+  # ...and the scheduler and the kubelet of the pod, on the node it lands on (a
+  # quarter of the runs each)
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: '{"object":{"action":"Binding","apiVersion":"events.k8s.io/v1","deprecatedFirstTimestamp":null,"deprecatedLastTimestamp":null,"deprecatedSource":{},"eventTime":"{time:date}T{time:hms}.{time:us}Z","kind":"Event","metadata":{"creationTimestamp":"{ts=time:iso}","managedFields":[{"apiVersion":"events.k8s.io/v1","fieldsType":"FieldsV1","fieldsV1":{"f:action":{},"f:eventTime":{},"f:note":{},"f:reason":{},"f:regarding":{},"f:reportingController":{},"f:reportingInstance":{},"f:type":{}},"manager":"kube-scheduler","operation":"Update","time":"{ts}"}],"name":"{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Successfully assigned shop/{cron}-{job}-{sfx} to {k8s.node.name}","reason":"Scheduled","regarding":{"apiVersion":"v1","kind":"Pod","name":"{cron}-{job}-{sfx}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uid=uuid}"},"reportingController":"default-scheduler","reportingInstance":"default-scheduler-ip-172-16-61-23.{region}.compute.internal","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}-{job}-{sfx}.18f{id}'}
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Container image \"registry.example.com/shop/{cron}:{tag}\" already present on machine","reason":"Pulled","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{cron}}","kind":"Pod","name":"{cron}-{job}-{sfx}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uid=uuid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}-{job}-{sfx}.18f{id}'}
+    rows: &cron_images
+      - {cron: cart-expiry-sweep, tag: 1.8.3}
+      - {cron: cart-expiry-sweep, tag: 1.8.3}
+      - {cron: cart-expiry-sweep, tag: 1.8.3}
+      - {cron: cart-expiry-sweep, tag: 1.8.3}
+      - {cron: catalog-feed-export, tag: 2.4.1}
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Created container: {cron}","reason":"Created","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{cron}}","kind":"Pod","name":"{cron}-{job}-{sfx}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uid=uuid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}-{job}-{sfx}.18f{id}'}
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Started container {cron}","reason":"Started","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{cron}}","kind":"Pod","name":"{cron}-{job}-{sfx}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uid=uuid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}-{job}-{sfx}.18f{id}'}
+    rows: *cron_runs
+
+  # A cluster that is saturated as a whole has no room left for a run's pod (the
+  # four nodes are the simulated cluster's). Never at rest, and not when a
+  # single service is saturated: its pods are already placed.
+  - rate: 0
+    surge: 0.004
+    role: saturation
+    entity: shop_events
+    severity: warn
+    body: '{"object":{"action":"Scheduling","apiVersion":"events.k8s.io/v1","deprecatedFirstTimestamp":null,"deprecatedLastTimestamp":null,"deprecatedSource":{},"eventTime":"{time:date}T{time:hms}.{time:us}Z","kind":"Event","metadata":{"creationTimestamp":"{ts=time:iso}","managedFields":[{"apiVersion":"events.k8s.io/v1","fieldsType":"FieldsV1","fieldsV1":{"f:action":{},"f:eventTime":{},"f:note":{},"f:reason":{},"f:regarding":{},"f:reportingController":{},"f:reportingInstance":{},"f:type":{}},"manager":"kube-scheduler","operation":"Update","time":"{ts}"}],"name":"{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}.18f{id=hex:13}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"0/4 nodes are available: 4 Insufficient cpu. preemption: 0/4 nodes are available: 4 No preemption victims found for incoming pod.","reason":"FailedScheduling","regarding":{"apiVersion":"v1","kind":"Pod","name":"{cron}-{job}-{sfx}","namespace":"shop","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"reportingController":"default-scheduler","reportingInstance":"default-scheduler-ip-172-16-61-23.{region}.compute.internal","type":"Warning"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{cron}-{job}-{sfx}.18f{id}'}
+    rows: *cron_runs
+
+  # Readiness probes of the shop's containers. One times out now and then on a
+  # healthy day, and more often when the service is slow...
+  - rate: 0.00004
+    surge: 0.002
+    role: latency
+    entity: container
+    severity: warn
+    load: 1.5
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{k8s.pod.name}.18f{id=hex:13}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Readiness probe failed: Get \"http://{k8s.pod.ip}:8080/healthz\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)","reason":"Unhealthy","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{k8s.container.name}}","kind":"Pod","name":"{k8s.pod.name}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{k8s.pod.uid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Warning"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{k8s.pod.name}.18f{id}'}
+
+  # ...and a service that is failing answers its probe with a 503 as it answers
+  # its callers (the containers then drop out of Ready: k8s.container.ready).
+  # The kubelet's own line for each failed probe is further down; the events are
+  # fewer, because repeats of one are folded together.
+  - rate: 0
+    surge: 0.02
+    role: errors
+    entity: container
+    severity: warn
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{k8s.pod.name}.18f{id=hex:13}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Readiness probe failed: HTTP probe failed with statuscode: 503","reason":"Unhealthy","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{k8s.container.name}}","kind":"Pod","name":"{k8s.pod.name}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{k8s.pod.uid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Warning"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{k8s.pod.name}.18f{id}'}
+
+  # A saturated container is restarted: as often as k8s.container.restarts
+  # counts one (0.0008 a second at full strength). Four times in ten because it
+  # no longer answers its liveness probe in time: three failures, then the
+  # kill...
+  - rate: 0
+    surge: 0.00096
+    role: saturation
+    entity: container
+    severity: warn
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{k8s.pod.name}.18f{id=hex:13}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Liveness probe failed: Get \"http://{k8s.pod.ip}:8080/healthz\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)","reason":"Unhealthy","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{k8s.container.name}}","kind":"Pod","name":"{k8s.pod.name}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{k8s.pod.uid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Warning"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{k8s.pod.name}.18f{id}'}
+  - rate: 0
+    surge: 0.00032
+    role: saturation
+    entity: container
+    severity: info
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{k8s.pod.name}.18f{id=hex:13}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Container {k8s.container.name} failed liveness probe, will be restarted","reason":"Killing","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{k8s.container.name}}","kind":"Pod","name":"{k8s.pod.name}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{k8s.pod.uid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{k8s.pod.name}.18f{id}'}
+
+  # ...and otherwise because the kernel killed it for the memory it ran out of,
+  # of which the cluster's events say nothing. Either way the kubelet starts it
+  # again...
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{k8s.pod.name}.18f{id=hex:13}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Container image \"{container.image.name}:{container.image.tag}\" already present on machine","reason":"Pulled","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{k8s.container.name}}","kind":"Pod","name":"{k8s.pod.name}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{k8s.pod.uid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{k8s.pod.name}.18f{id}'}
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{k8s.pod.name}.18f{id=hex:13}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Created container: {k8s.container.name}","reason":"Created","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{k8s.container.name}}","kind":"Pod","name":"{k8s.pod.name}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{k8s.pod.uid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{k8s.pod.name}.18f{id}'}
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{k8s.pod.name}.18f{id=hex:13}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Started container {k8s.container.name}","reason":"Started","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{k8s.container.name}}","kind":"Pod","name":"{k8s.pod.name}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{k8s.pod.uid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Normal"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{k8s.pod.name}.18f{id}'}
+
+  # ...and backs off when it has done so before
+  - rate: 0
+    surge: 0.0004
+    role: saturation
+    entity: container
+    severity: warn
+    body: '{"object":{"apiVersion":"events.k8s.io/v1","deprecatedCount":1,"deprecatedFirstTimestamp":"{ts=time:iso}","deprecatedLastTimestamp":"{ts}","deprecatedSource":{"component":"kubelet","host":"{k8s.node.name}"},"eventTime":null,"kind":"Event","metadata":{"creationTimestamp":"{ts}","managedFields":[{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:reportingComponent":{},"f:reportingInstance":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}},"manager":"kubelet","operation":"Update","time":"{ts}"}],"name":"{k8s.pod.name}.18f{id=hex:13}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{uuid}"},"note":"Back-off restarting failed container {k8s.container.name} in pod {k8s.pod.name}_{k8s.namespace.name}({k8s.pod.uid})","reason":"BackOff","regarding":{"apiVersion":"v1","fieldPath":"spec.containers{{k8s.container.name}}","kind":"Pod","name":"{k8s.pod.name}","namespace":"{k8s.namespace.name}","resourceVersion":"{int:48000000:49999999}","uid":"{k8s.pod.uid}"},"reportingController":"kubelet","reportingInstance":"{k8s.node.name}","type":"Warning"},"type":"ADDED"}'
+    attrs: {k8s.resource.name: events, event.domain: k8s, event.name: '{k8s.pod.name}.18f{id}'}
+
+  # The kubelets' log, in klog's format, as journald has it. A cron job's pod
+  # from its arrival to its removal:
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2537] "SyncLoop ADD" source="api" pods=["shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}"]'
+    attrs: &kubelet {_SYSTEMD_UNIT: kubelet.service, SYSLOG_IDENTIFIER: kubelet}
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 reconciler_common.go:251] "operationExecutor.VerifyControllerAttachedVolume started for volume \"kube-api-access-{vol=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}\" (UniqueName: \"kubernetes.io/projected/{uid=uuid}-kube-api-access-{vol}\") pod \"{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}\" (UID: \"{uid}\") " pod="shop/{cron}-{job}-{sfx}"'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 reconciler_common.go:218] "operationExecutor.MountVolume started for volume \"kube-api-access-{vol=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}\" (UniqueName: \"kubernetes.io/projected/{uid=uuid}-kube-api-access-{vol}\") pod \"{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}\" (UID: \"{uid}\") " pod="shop/{cron}-{job}-{sfx}"'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 operation_generator.go:615] "MountVolume.SetUp succeeded for volume \"kube-api-access-{vol=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}\" (UniqueName: \"kubernetes.io/projected/{uid=uuid}-kube-api-access-{vol}\") pod \"{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}\" (UID: \"{uid}\") " pod="shop/{cron}-{job}-{sfx}"'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 util.go:30] "No sandbox for pod can be found. Need to start a new one" pod="shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}"'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2544] "SyncLoop UPDATE" source="api" pods=["shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}"]'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0006944444
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2569] "SyncLoop (PLEG): event for pod" pod="shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}" event={"ID":"{uuid}","Type":"ContainerStarted","Data":"{hex:64}"}'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 pod_startup_latency_tracker.go:104] "Observed pod startup duration" pod="shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}" podStartSLOduration={d=int:1:3}.{time:ns} podStartE2EDuration="{d}.{time:ns}s" podCreationTimestamp="{time:-d:date} {time:-d:hms} +0000 UTC" firstStartedPulling="0001-01-01 00:00:00 +0000 UTC" lastFinishedPulling="0001-01-01 00:00:00 +0000 UTC" observedRunningTime="{time:date} {time:hms}.{time:ns} +0000 UTC m=+{m=float:90000:259000:9}" watchObservedRunningTime="{time:date} {time:hms}.{time:ns} +0000 UTC m=+{m}"'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 generic.go:358] "Generic (PLEG): container finished" podID="{uuid}" containerID="{hex:64}" exitCode=0'
+    attrs: *kubelet
+  - rate: 0.0006944444
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2569] "SyncLoop (PLEG): event for pod" pod="shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}" event={"ID":"{uuid}","Type":"ContainerDied","Data":"{hex:64}"}'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 util.go:48] "No ready sandbox for pod can be found. Need to start a new one" pod="shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}"'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 reconciler_common.go:162] "operationExecutor.UnmountVolume started for volume \"kube-api-access-{vol=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}\" (UniqueName: \"kubernetes.io/projected/{uid=uuid}-kube-api-access-{vol}\") pod \"{uid}\" (UID: \"{uid}\") "'
+    attrs: *kubelet
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 operation_generator.go:781] "UnmountVolume.TearDown succeeded for volume \"kubernetes.io/projected/{uid=uuid}-kube-api-access-{vol=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}\" (OuterVolumeSpecName: \"kube-api-access-{vol}\") pod \"{uid}\" (UID: \"{uid}\"). InnerVolumeSpecName \"kube-api-access-{vol}\". PluginName \"kubernetes.io/projected\", VolumeGIDValue \"\""'
+    attrs: *kubelet
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 reconciler_common.go:299] "Volume detached for volume \"kube-api-access-{vol=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}\" (UniqueName: \"kubernetes.io/projected/{uid=uuid}-kube-api-access-{vol}\") on node \"{k8s.node.name}\" DevicePath \"\""'
+    attrs: *kubelet
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2553] "SyncLoop DELETE" source="api" pods=["shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}"]'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 scope.go:117] "RemoveContainer" containerID="{hex:64}"'
+    attrs: *kubelet
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2547] "SyncLoop REMOVE" source="api" pods=["shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}"]'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet_volumes.go:163] "Cleaned up orphaned pod volumes dir" podUID="{uid=uuid}" path="/var/lib/kubelet/pods/{uid}/volumes"'
+    attrs: *kubelet
+
+  # What a healthy kubelet says when containers have just gone: asking after
+  # them is an error, to it
+  - rate: 0.0002083333
+    entity: node
+    severity: error
+    load: 0
+    body: 'E{time:month}{time:day} {time:hms}.{time:us}    2817 log.go:32] "ContainerStatus from runtime service failed" err="rpc error: code = NotFound desc = an error occurred when try to find container \"{cid=hex:64}\": not found" containerID="{cid}"'
+    attrs: *kubelet
+  - rate: 0.0002083333
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 pod_container_deletor.go:53] "DeleteContainer returned error" containerID={"Type":"containerd","ID":"{cid=hex:64}"} err="failed to get container status \"{cid}\": rpc error: code = NotFound desc = an error occurred when try to find container \"{cid}\": not found"'
+    attrs: *kubelet
+  - rate: 0.0001388889
+    entity: node
+    severity: info
+    load: 0
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 status_manager.go:895] "Failed to get status for pod" podUID="{uuid}" pod="shop/{cron}-{job=int:29956000:29957999}-{sfx=pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs}" err="pods \"{cron}-{job}-{sfx}\" not found"'
+    attrs: *kubelet
+    rows: *cron_runs
+  - rate: 0.0001736111
+    entity: node
+    severity: warn
+    load: 0
+    body: 'W{time:month}{time:day} {time:hms}.{time:us}    2817 watcher.go:93] Error while processing event ("/sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod{a=hex:8}_{b=hex:4}_{c=hex:4}_{e=hex:4}_{f=hex:12}.slice/cri-containerd-{g=hex:64}.scope": 0x40000100 == IN_CREATE|IN_ISDIR): inotify_add_watch /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod{a}_{b}_{c}_{e}_{f}.slice/cri-containerd-{g}.scope: no such file or directory'
+    attrs: *kubelet
+
+  # A node with too much to do: rare at rest, every few minutes when the node is
+  # saturated
+  - rate: 0.00003
+    surge: 0.002
+    role: saturation
+    entity: node
+    severity: error
+    load: 0.5
+    body: 'E{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2642] "Housekeeping took longer than expected" err="housekeeping took too long" expected="1s" actual="{float:1.02:4.8:3}s"'
+    attrs: *kubelet
+
+  # The kubelet about the containers of the simulated services. The same probes
+  # as in the events above, a line for every one that fails: the odd timeout,
+  # and more of them when the service is slow...
+  - rate: 0.00004
+    surge: 0.005
+    role: latency
+    entity: container
+    severity: info
+    load: 1.5
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 prober.go:107] "Probe failed" probeType="Readiness" pod="{k8s.namespace.name}/{k8s.pod.name}" podUID="{k8s.pod.uid}" containerName="{k8s.container.name}" probeResult="failure" output="Get \"http://{k8s.pod.ip}:8080/healthz\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"'
+    attrs: *kubelet
+
+  # ...a 503 every ten seconds from a container that is failing outright (a
+  # fifth as often when a fifth of its requests fail), and the container going
+  # out of Ready and coming back
+  - rate: 0
+    surge: 0.1
+    role: errors
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 prober.go:107] "Probe failed" probeType="Readiness" pod="{k8s.namespace.name}/{k8s.pod.name}" podUID="{k8s.pod.uid}" containerName="{k8s.container.name}" probeResult="failure" output="HTTP probe failed with statuscode: 503"'
+    attrs: *kubelet
+  - rate: 0
+    surge: 0.015
+    role: errors
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2658] "SyncLoop (probe)" probe="readiness" status="not ready" pod="{k8s.namespace.name}/{k8s.pod.name}"'
+    attrs: *kubelet
+  - rate: 0
+    surge: 0.015
+    role: errors
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2658] "SyncLoop (probe)" probe="readiness" status="ready" pod="{k8s.namespace.name}/{k8s.pod.name}"'
+    attrs: *kubelet
+
+  # ...and the restart of a saturated container: the liveness probe that times
+  # out and the kill that follows (four restarts in ten)...
+  - rate: 0
+    surge: 0.00096
+    role: saturation
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 prober.go:107] "Probe failed" probeType="Liveness" pod="{k8s.namespace.name}/{k8s.pod.name}" podUID="{k8s.pod.uid}" containerName="{k8s.container.name}" probeResult="failure" output="Get \"http://{k8s.pod.ip}:8080/healthz\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"'
+    attrs: *kubelet
+  - rate: 0
+    surge: 0.00032
+    role: saturation
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2658] "SyncLoop (probe)" probe="liveness" status="unhealthy" pod="{k8s.namespace.name}/{k8s.pod.name}"'
+    attrs: *kubelet
+  - rate: 0
+    surge: 0.00032
+    role: saturation
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kuberuntime_manager.go:1027] "Message for Container of pod" containerName="{k8s.container.name}" containerStatusID={"Type":"containerd","ID":"{container.id}"} pod="{k8s.namespace.name}/{k8s.pod.name}" containerMessage="Container {k8s.container.name} failed liveness probe, will be restarted"'
+    attrs: *kubelet
+  - rate: 0
+    surge: 0.00032
+    role: saturation
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kuberuntime_container.go:808] "Killing container with a grace period" pod="{k8s.namespace.name}/{k8s.pod.name}" podUID="{k8s.pod.uid}" containerName="{k8s.container.name}" containerID="containerd://{container.id}" gracePeriod=30'
+    attrs: *kubelet
+
+  # ...the container gone (137 is the kernel's kill for running out of memory,
+  # or the kubelet's after the grace period; 143 a container that went when told
+  # to), its successor started and the one before removed...
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 generic.go:358] "Generic (PLEG): container finished" podID="{k8s.pod.uid}" containerID="{container.id}" exitCode={pick:137|137|137|137|143}'
+    attrs: *kubelet
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2569] "SyncLoop (PLEG): event for pod" pod="{k8s.namespace.name}/{k8s.pod.name}" event={"ID":"{k8s.pod.uid}","Type":"ContainerDied","Data":"{container.id}"}'
+    attrs: *kubelet
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 kubelet.go:2569] "SyncLoop (PLEG): event for pod" pod="{k8s.namespace.name}/{k8s.pod.name}" event={"ID":"{k8s.pod.uid}","Type":"ContainerStarted","Data":"{hex:64}"}'
+    attrs: *kubelet
+  - rate: 0
+    surge: 0.0004
+    role: saturation
+    entity: container
+    severity: info
+    body: 'I{time:month}{time:day} {time:hms}.{time:us}    2817 scope.go:117] "RemoveContainer" containerID="{hex:64}"'
+    attrs: *kubelet
+
+  # ...and the back-off, which the kubelet repeats for as long as it lasts
+  - rate: 0
+    surge: 0.0012
+    role: saturation
+    entity: container
+    severity: error
+    body: 'E{time:month}{time:day} {time:hms}.{time:us}    2817 pod_workers.go:1301] "Error syncing pod, skipping" err="failed to \"StartContainer\" for \"{k8s.container.name}\" with CrashLoopBackOff: \"back-off {pick:10s|20s|40s|1m20s|2m40s|5m0s} restarting failed container={k8s.container.name} pod={k8s.pod.name}_{k8s.namespace.name}({k8s.pod.uid})\"" pod="{k8s.namespace.name}/{k8s.pod.name}" podUID="{k8s.pod.uid}"'
+    attrs: *kubelet

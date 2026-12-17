@@ -1,0 +1,314 @@
+# IIS 10 publishing the shop: the site shop.example.com (https, port 443)
+# hands every request to the frontend pods through Application Request
+# Routing. What the collector's iis receiver reads from the Windows
+# performance counters, and the logs a filelog receiver would ship from the
+# same server: the site's W3C extended log and http.sys's HTTPERR log.
+#
+# Every user request passes through once (`per: calls`), and the W3C log is
+# written about the requests users really make (`from_topology`): a line for
+# each request the frontend answers well (`per: successes`) and one for each
+# that fails (`per: failures`), route by route, with the status the service's
+# own span has in the trace and about the time the request takes there. The
+# log can then be read beside the traces: while an incident makes a route
+# slow or makes it fail, that route is slow and has 5xx lines here, as many
+# as it has failed requests, and as many fewer 2xx lines.
+#
+# The receiver reports the "Web Service" counters per site, the "HTTP Service
+# Request Queues" and "APP_POOL_WAS" counters per application pool, and the
+# machine's thread count on its own.
+unit: iis
+
+entities:
+  site:
+    attrs:
+      iis.site: [shop.example.com]
+  pool:
+    attrs:
+      # IIS Manager names a new site's pool after the site. (The Default Web
+      # Site and DefaultAppPool were removed when the server was set up.)
+      iis.application_pool: [shop.example.com]
+
+metrics:
+  # ---- The site: Web Service(shop.example.com) -----------------------------
+  # Counters that count requests follow the traffic exactly (load: 1), as the
+  # log does, so that the two stay in step through the day.
+  #
+  # Total Anonymous Users counts requests served without Windows
+  # authentication: all of them, the shop signs its users in with a cookie.
+  # It is the one count of requests the site has, and the counters below that
+  # come with requests follow it: every line of the log. Beside the users'
+  # requests (and the old addresses and preflights that come with them) there
+  # is an uptime monitor's, once a minute whatever the hour.
+  iis.connection.anonymous: {entity: site, base: 1.054, per: calls, plus: 0.0167, load: 1, role: none}
+  # Total Get Requests, Total Post Requests, ...: the methods the shop's
+  # pages use (and the GETs of the old addresses) and the browsers' CORS
+  # preflights, in the proportions of the log, and the monitor's HEADs.
+  iis.request.count:
+    entity: site
+    base: 1
+    per: calls
+    load: 1
+    role: none
+    twin: iis.connection.anonymous
+    weights: {request: {get: 0.8625, post: 0.1875, options: 0.004, put: 0, delete: 0, trace: 0}}
+    cases:
+      - when: {request: head}
+        per: none
+        base: 0.0167
+        load: 0
+  # Total Bytes Sent and Received: for every request 7 kB of response, one
+  # very unlike the next, and 0.8 kB of request (headers, the odd form post).
+  iis.network.io:
+    entity: site
+    base: 1.054
+    per: calls
+    plus: 0.0167
+    load: 1
+    role: none
+    twin: iis.connection.anonymous
+    each: 7000
+    sigma: 0.9
+    cases:
+      - when: {direction: received}
+        each: 810
+        sigma: 0.4
+  # Total Connection Attempts: keep-alive, about eight requests a connection.
+  iis.connection.attempt.count: {entity: site, base: 0.125, per: calls, load: 1, role: none}
+  # Current Connections: an idle connection is kept for two minutes
+  # (connectionTimeout), so about a hundred seconds' worth are open.
+  # The browsers speak HTTP/2, one connection each however many requests
+  # they have waiting, so trouble on the server does not multiply them.
+  iis.connection.active: {entity: site, model: level, base: 13, per: calls, load: 0.9, noise: 0.06, min: 1, role: none}
+  # Total Blocked Async I/O Requests: bandwidth throttling is not configured.
+  iis.network.blocked: {entity: site, value: 0}
+  # Total Files Sent and Received: a proxy serves hardly any files of its own
+  # (the favicon, robots.txt), and nobody uploads to it.
+  iis.network.file.count:
+    entity: site
+    base: 1
+    per: calls
+    load: 1
+    role: none
+    weights: {direction: {sent: 0.02, received: 0}}
+  # Service Uptime.
+  iis.uptime: {entity: site, model: uptime}
+
+  # ---- The application pool ------------------------------------------------
+  # CurrentQueueSize and MaxQueueItemAge (ms): the worker process takes
+  # requests as fast as http.sys queues them, so both are exactly zero while
+  # all is well. When the server saturates, requests wait: up to five
+  # seconds' worth of them, the oldest for as long.
+  iis.request.queue.count: {entity: pool, model: level, base: 0, load: 0, noise: 0, surge: 5.1, per: calls, role: saturation}
+  iis.request.queue.age.max: {entity: pool, model: level, base: 0, load: 0, noise: 0, surge: 5200, role: saturation}
+  # RejectedRequests: http.sys answers 503 itself when the queue is full
+  # (1000 requests). It never is: clients give up long before.
+  iis.request.rejected: {entity: pool, value: 0}
+  # Current Application Pool State: 3 is Running.
+  iis.application_pool.state: {entity: pool, value: 3}
+  # Current Application Pool Uptime. Regular recycling is switched off, as it
+  # usually is for a production site: the pool has run since the service
+  # started.
+  iis.application_pool.uptime: {entity: pool, model: uptime}
+
+  # ---- The machine ---------------------------------------------------------
+  # Process(_Total)\Thread Count: the threads of every process on the server.
+  iis.thread.active: {entity: instance, model: level, base: 1890, load: 0.04, noise: 0.006, role: none}
+
+logs:
+  # ---- The site's W3C extended log, with IIS 10's default fields -----------
+  # date time s-ip cs-method cs-uri-stem cs-uri-query s-port cs-username c-ip
+  # cs(User-Agent) cs(Referer) sc-status sc-substatus sc-win32-status time-taken
+  # A new file every day: u_exYYMMDD.log. What a field of the line says, the
+  # attribute parsed from it says too.
+  # A request the frontend answered: the status is the one its span has, and
+  # the time about the span's.
+  - rate: 0.996
+    per: successes
+    severity: info
+    from_topology: {method: method, path: path, status: status}
+    # time-taken, in milliseconds: about what the request takes the service.
+    cases:
+      - values: {ms: "{seconds*1000}"}
+    rows:
+      - {method: GET, path: /, status: "200", ms: "40"}
+      - {method: GET, path: "/products/{path.1=int:1000:99999}", status: "200", ms: "60"}
+      - {method: POST, path: /cart/items, status: "201", ms: "80"}
+    body: '{time:date} {time:hms} {node_ip} {method} {path} - 443 - {peer} {agent} {pick:-|https://shop.example.com/|https://shop.example.com/search|https://www.google.com/} {status} 0 0 {took:{ms}:0.5:0}'
+    attrs:
+      log.file.name: &w3c "u_ex{time:yy}{time:month}{time:day}.log"
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "{status}"
+      client.address: "{peer=ip}"
+      user_agent.original: &browsers "{agent=pick:Mozilla/5.0+(Windows+NT+10.0;+Win64;+x64)+AppleWebKit/537.36+(KHTML,+like+Gecko)+Chrome/131.0.0.0+Safari/537.36|Mozilla/5.0+(Macintosh;+Intel+Mac+OS+X+10_15_7)+AppleWebKit/605.1.15+(KHTML,+like+Gecko)+Version/18.1+Safari/605.1.15|Mozilla/5.0+(iPhone;+CPU+iPhone+OS+18_1+like+Mac+OS+X)+AppleWebKit/605.1.15+(KHTML,+like+Gecko)+Version/18.1+Mobile/15E148+Safari/604.1|Mozilla/5.0+(X11;+Linux+x86_64;+rv:133.0)+Gecko/20100101+Firefox/133.0|Mozilla/5.0+(Linux;+Android+14;+Pixel+8)+AppleWebKit/537.36+(KHTML,+like+Gecko)+Chrome/131.0.0.0+Mobile+Safari/537.36}"
+      server.address: "{node_ip}"
+      server.port: "443"
+
+  # Win32 status 64 ("the specified network name is no longer available"):
+  # the client had gone before the response was complete. More of them when
+  # the answers are slow.
+  - rate: 0.004
+    per: calls
+    role: latency
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /search}
+    body: '{time:date} {time:hms} {node_ip} {method} {path} - 443 - {peer} {agent} {pick:-|https://shop.example.com/|https://shop.example.com/search} 200 0 64 {lognorm:180:0.9:0}'
+    attrs:
+      log.file.name: *w3c
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "200"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      server.address: "{node_ip}"
+      server.port: "443"
+
+  # Addresses of the site this one replaced, which a URL Rewrite rule sends
+  # on to the new ones: 301 from IIS itself, and no service sees them.
+  - rate: 0.05
+    per: calls
+    severity: info
+    body: '{time:date} {time:hms} {node_ip} GET {path} {query} 443 - {peer} {agent} {pick:-|-|https://www.google.com/|https://www.bing.com/} 301 0 0 {int:0:3}'
+    rows:
+      - {path: /default.aspx, query: "-"}
+      - {path: /default.aspx, query: "-"}
+      - {path: /Products.aspx, query: "id={int:1000:99999}"}
+      - {path: /Products.aspx, query: "id={int:1000:99999}"}
+      - {path: /Search.aspx, query: "-"}
+      - {path: /Cart.aspx, query: "-"}
+      - {path: /Login.aspx, query: "ReturnUrl=%2fAccount.aspx"}
+    attrs:
+      log.file.name: *w3c
+      http.request.method: GET
+      url.path: "{path}"
+      http.response.status_code: "301"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      server.address: "{node_ip}"
+      server.port: "443"
+
+  # An uptime monitor asking for the home page's headers, once a minute
+  # whatever the hour...
+  - rate: 0.0167
+    load: 0
+    severity: info
+    body: '{time:date} {time:hms} {node_ip} HEAD / - 443 - {peer} {agent} - 200 0 0 {lognorm:41:0.5:0}'
+    attrs:
+      log.file.name: *w3c
+      http.request.method: HEAD
+      url.path: /
+      http.response.status_code: "200"
+      client.address: "{peer=ip}"
+      user_agent.original: "{agent=pick:Mozilla/5.0+(compatible;+UptimeRobot/2.0;+http://www.uptimerobot.com/)}"
+      server.address: "{node_ip}"
+      server.port: "443"
+  # ...and a browser's CORS preflight before the shop's other site posts to
+  # this one.
+  - rate: 0.004
+    per: calls
+    severity: info
+    body: '{time:date} {time:hms} {node_ip} OPTIONS {path} - 443 - {peer} {agent} https://www.shop.example.com/ 204 0 0 {int:1:6}'
+    attrs:
+      log.file.name: *w3c
+      http.request.method: OPTIONS
+      url.path: "{path=pick:/cart/items|/cart/items|/checkout|/assistant/chat}"
+      http.response.status_code: "204"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      server.address: "{node_ip}"
+      server.port: "443"
+
+  # What a failing request looks like from here: a 5xx for every request
+  # that fails in the traces, on the route that failed. Rare while all is
+  # well; when an incident makes the services fail, exactly as many more.
+  # Four times in five the frontend answered, with the 500 its span has.
+  - rate: 0.8
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path, status: error_status}
+    cases:
+      - values: {ms: "{seconds*1000}"}
+    rows:
+      - {method: GET, path: /, status: "500", ms: "40"}
+    body: '{time:date} {time:hms} {node_ip} {method} {path} - 443 - {peer} {agent} - {status} 0 0 {took:{ms}:0.6:0}'
+    attrs:
+      log.file.name: *w3c
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "{status}"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      server.address: "{node_ip}"
+      server.port: "443"
+  # The rest are ARR's own 502.3, "bad gateway"; the Win32 status says why:
+  # 12030 the connection was terminated, 12029 it could not be made...
+  - rate: 0.15
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{time:date} {time:hms} {node_ip} {method} {path} - 443 - {peer} {agent} - 502 3 {pick:12030|12030|12029} {lognorm:24:0.8:0}'
+    attrs:
+      log.file.name: *w3c
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "502"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      server.address: "{node_ip}"
+      server.port: "443"
+  # ...and 12002, the frontend did not answer within the proxy's 30 seconds.
+  - rate: 0.05
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{time:date} {time:hms} {node_ip} {method} {path} - 443 - {peer} {agent} - 502 3 12002 {int:30001:30094}'
+    attrs:
+      log.file.name: *w3c
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "502"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      server.address: "{node_ip}"
+      server.port: "443"
+
+  # ---- http.sys's error log ------------------------------------------------
+  # date time c-ip c-port s-ip s-port cs-version cs-method cs-uri streamid
+  # sc-status s-siteid s-reason s-queuename
+  # Its everyday line: a connection closed after two idle minutes.
+  - rate: 0.1
+    per: calls
+    severity: info
+    body: '{time:date} {time:hms} {peer} {cport} {node_ip} 443 - - - - - - Timer_ConnectionIdle -'
+    attrs:
+      log.file.name: httperr1.log
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:65535}"
+      server.address: "{node_ip}"
+      server.port: "443"
+  # Only when the server saturates and requests wait in the pool's queue: a
+  # client that closed its stream before a worker took the request. (Site 2:
+  # the Default Web Site was number 1.)
+  - rate: 0
+    surge: 0.02
+    per: calls
+    role: saturation
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{time:date} {time:hms} {peer} {cport} {node_ip} 443 HTTP/2.0 {method} {path} {pick:1|1|1|3|3|5|7|9|11|15|21} - 2 Client_Reset shop.example.com'
+    attrs:
+      log.file.name: httperr1.log
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:65535}"
+      server.address: "{node_ip}"
+      server.port: "443"
+      http.request.method: "{method}"
+      url.path: "{path}"

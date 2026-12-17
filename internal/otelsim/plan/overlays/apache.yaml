@@ -1,0 +1,378 @@
+# Apache httpd 2.4 (event MPM) terminating TLS for shop.example.com and
+# proxying to the frontend pods: what the collector's apache receiver reads
+# from mod_status (/server-status?auto), and the access_log and error_log a
+# filelog receiver would ship from the same machine.
+#
+# Every user request passes through once (`per: calls`), and the access log
+# is written about the requests users really make (`from_topology`): a line
+# for each request the frontend answers well (`per: successes`) and one for
+# each that fails (`per: failures`), route by route, with the status the
+# frontend's own span has in the trace. The log can then be read beside the
+# traces: while an incident makes a route fail, that route has 5xx lines
+# here, as many as it has failed requests, and as many fewer 2xx lines.
+#
+# The receiver has two generations of metric names for the same mod_status
+# fields (apache.requests and apache.request.count, apache.workers and
+# apache.worker.active/idle, apache.scoreboard and apache.worker.status, ...).
+# Both are described here, from the same numbers.
+unit: apache
+
+# The receiver takes both from the endpoint it is given,
+# https://shop.example.com/server-status?auto (the collector runs on the same
+# machine, where the name is the machine itself).
+resource:
+  apache.server.name: shop.example.com
+  apache.server.port: "443"
+
+metrics:
+  # ---- Traffic -------------------------------------------------------------
+  # Total Accesses: one for every line of the access log. The users' requests
+  # and one more in twenty that Apache redirects itself (load: 1, as the log
+  # has them, keeps the two in step through the day), and whatever the hour
+  # the collector's scrape once a minute and a scanner every few minutes.
+  apache.requests: {base: 1.05, per: calls, load: 1, plus: 0.0207}
+  apache.request.count: {base: 1.05, per: calls, load: 1, plus: 0.0207, twin: apache.requests}
+  # Total kBytes: the response bodies, the %b column of the access log, 7.5 kB
+  # for every request and one very unlike the next.
+  apache.traffic: {base: 1.05, per: calls, load: 1, plus: 0.0207, twin: apache.requests, each: 7500, sigma: 0.9}
+  # Total Duration: 55 ms for every request, nearly all of it waiting for the
+  # frontend, and as many times more as the frontend is slower.
+  apache.request.time: {base: 1.05, per: calls, load: 1, plus: 0.0207, twin: apache.requests, each: 55, sigma: 0.8, role: latency}
+  # ReqPerSec, BytesPerSec and CPULoad are averages since the server started,
+  # days ago: they sit at the long-run mean and hardly move, together.
+  apache.request.rate: {model: level, base: 1.05, per: calls, load: 0.02, noise: 0.001}
+  apache.traffic.rate: {model: level, base: 7875, per: calls, load: 0.02, noise: 0.001, twin: apache.request.rate}
+  apache.cpu.load: {model: level, base: 0.065, per: calls, load: 0.02, noise: 0.001, twin: apache.request.rate}
+
+  # ---- CPU -----------------------------------------------------------------
+  # CPUUser and CPUSystem of the httpd processes, in seconds: 0.4 ms of user
+  # and 0.25 ms of system time a request (TLS and copying). The Children
+  # figures are the CPU of reaped child processes such as CGI scripts; a
+  # proxy has none.
+  apache.cpu.time:
+    base: 0.00065
+    per: calls
+    load: 1
+    weights:
+      level: {self: 1, children: 0}
+      mode: {user: 0.62, system: 0.38}
+  # Load1, Load5, Load15: the machine's load averages (not percentages,
+  # whatever the unit says). They are what climbs when the machine itself is
+  # short of something.
+  apache.load.1: {model: level, base: 0.34, load: 0.5, noise: 0.3, min: 0.01, role: saturation}
+  apache.load.5: {model: level, base: 0.31, load: 0.5, noise: 0.14, min: 0.01, role: saturation, twin: apache.load.1}
+  apache.load.15: {model: level, base: 0.29, load: 0.4, noise: 0.06, min: 0.01, role: saturation, twin: apache.load.1}
+
+  apache.uptime: {model: uptime}
+
+  # ---- Workers -------------------------------------------------------------
+  # The event MPM, tuned the usual way for a machine with memory to spare:
+  # ThreadsPerChild 25 and MaxRequestWorkers 400 as httpd is built, with
+  # StartServers 16 and MaxSpareThreads 400, so that all sixteen child
+  # processes run from the start and none is ever reaped. The scoreboard has
+  # 400 slots, and a thread in every one.
+  apache.worker.limit: {value: 400}
+  # BusyWorkers. With 5 requests a second of 58 ms each, 0.3 are in flight:
+  # the scrape finds one busy worker, the one answering it. When the server
+  # saturates the workers fill up, all but a few of the 400.
+  apache.worker.active: {model: ratio, base: 1, max: 400, load: 0, noise: 0, role: saturation}
+  # IdleWorkers: the threads the busy ones leave, 399 and 387 fewer when the
+  # server is saturated. (No noise in either, so that the two always add up
+  # to 400. A ratio rests no higher than 99.5% of its max, hence one of 402.)
+  apache.worker.idle: {model: ratio, base: 399, max: 402, load: 0, noise: 0, surge: -387, role: saturation}
+  apache.workers:
+    model: ratio
+    base: 1
+    max: 400
+    load: 0
+    noise: 0
+    role: saturation
+    cases:
+      - when: {state: idle}
+        base: 399
+        max: 402
+        surge: -387
+  # The scoreboard: the busy worker of a proxy is sending a reply (W) and the
+  # other threads wait for a connection (_). With the event MPM keep-alive and
+  # lingering close belong to the listener, so K and C stay empty, and with
+  # every child process running no slot is open (.). The receiver reports
+  # "unknown" only for a character it does not know.
+  apache.scoreboard:
+    value: 0
+    attrs:
+      state: [open, waiting, starting, reading, sending, keepalive, dnslookup, closing, logging, finishing, idle_cleanup]
+    cases:
+      - when: {state: sending}
+        model: ratio
+        base: 1
+        max: 400
+        load: 0
+        noise: 0
+        role: saturation
+      - when: {state: waiting}
+        model: ratio
+        base: 399
+        max: 402
+        load: 0
+        noise: 0
+        surge: -387
+        role: saturation
+  apache.worker.status:
+    value: 0
+    attrs:
+      apache.worker.state: [open, waiting, starting, reading, sending, keepalive, dnslookup, closing, logging, finishing, idle_cleanup]
+    cases:
+      - when: {apache.worker.state: sending}
+        model: ratio
+        base: 1
+        max: 400
+        load: 0
+        noise: 0
+        role: saturation
+      - when: {apache.worker.state: waiting}
+        model: ratio
+        base: 399
+        max: 402
+        load: 0
+        noise: 0
+        surge: -387
+        role: saturation
+
+  # ---- Connections ---------------------------------------------------------
+  # ConnsTotal. A connection carries about eight requests and spends some
+  # 15 s between them and after the last (KeepAliveTimeout 5) waiting in the
+  # listener thread: 0.125 x 15 = 1.9 keep-alive connections per request a
+  # second, now and then one closing, and the few a worker thread holds (the
+  # scrape's own among them). A saturated server has one more for every busy
+  # worker: the connections top out at one a worker and the idle dozen
+  # beside, far short of the (AsyncRequestWorkerFactor + 1) x
+  # MaxRequestWorkers = 1200 the listener would accept.
+  apache.current_connections: {model: ratio, base: 2.6, per: calls, max: 412, load: 0.9, noise: 0, min: 1, role: saturation}
+  apache.connection.active: {model: ratio, base: 2.6, per: calls, max: 412, load: 0.9, noise: 0, min: 1, role: saturation, twin: apache.current_connections}
+  # ConnsAsyncWriting, ConnsAsyncKeepAlive, ConnsAsyncClosing. The replies are
+  # small enough to be written in one go, so none waits to be written. (No
+  # noise, and room between the states and the total: each is rounded on its
+  # own, and the states must never add up to more than ConnsTotal.)
+  apache.connections.async:
+    model: level
+    base: 1
+    per: calls
+    load: 0.9
+    noise: 0
+    weights: {connection_state: {writing: 0, keepalive: 1.88, closing: 0.03}}
+  apache.connection.status:
+    model: level
+    base: 1
+    per: calls
+    load: 0.9
+    noise: 0
+    weights: {apache.connection.state: {writing: 0, keepalive: 1.88, closing: 0.03}}
+
+logs:
+  # ---- access_log, in the "combined" format --------------------------------
+  # What a field of the line says, the attribute parsed from it says too.
+  # The requests users make, answered by the frontend: the status is the one
+  # its span has.
+  - rate: 1
+    per: successes
+    severity: info
+    from_topology: {method: method, path: path, status: status}
+    rows:
+      - {method: GET, path: /, status: "200"}
+      - {method: GET, path: "/products/{path.1=int:1000:99999}", status: "200"}
+      - {method: POST, path: /cart/items, status: "201"}
+    body: '{peer} - - [{time:clf}] "{method} {path} HTTP/1.1" {status} {size} "{pick:-|https://shop.example.com/|https://shop.example.com/search|https://www.google.com/}" "{agent}"'
+    attrs:
+      log.file.name: access_log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "{status}"
+      http.response.body.size: "{size=lognorm:5300:0.9:0}"
+      client.address: "{peer=ip}"
+      user_agent.original: &browsers "{agent=pick:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36|Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15|Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1|Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0|Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36}"
+      network.protocol.version: "1.1"
+
+  # Addresses the shop had before: mod_alias answers them itself with a 301
+  # to the new one, and no service sees them.
+  - rate: 0.05
+    per: calls
+    severity: info
+    body: '{peer} - - [{time:clf}] "GET {path} HTTP/1.1" 301 {size} "{pick:-|-|https://www.google.com/|https://duckduckgo.com/}" "{agent}"'
+    attrs:
+      log.file.name: access_log
+      http.request.method: GET
+      url.path: "{path=pick:/index.html|/index.html|/shop/|/shop/index.php|/catalog/item.php|/basket.php|/home}"
+      http.response.status_code: "301"
+      http.response.body.size: "{size=int:228:247}"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      network.protocol.version: "1.1"
+
+  # Scanners asking for what is not there, at any hour: only the shop's own
+  # routes are proxied, the rest gets Apache's own 404 page (196 bytes).
+  - rate: 0.004
+    load: 0
+    severity: info
+    body: '{peer} - - [{time:clf}] "GET {path} HTTP/1.1" 404 196 "-" "{agent}"'
+    attrs:
+      log.file.name: access_log
+      http.request.method: GET
+      url.path: "{path=pick:/.env|/.env|/wp-login.php|/.git/config|/phpmyadmin/|/xmlrpc.php|/admin/|/actuator/health}"
+      http.response.status_code: "404"
+      http.response.body.size: "196"
+      client.address: "{peer=ip}"
+      user_agent.original: "{agent=pick:python-requests/2.32.3|python-requests/2.32.3|curl/8.5.0|Go-http-client/1.1|Mozilla/5.0 zgrab/0.x|Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36}"
+      network.protocol.version: "1.1"
+
+  # The collector on the same machine reading mod_status, once a scrape.
+  - rate: 0.0167
+    load: 0
+    severity: info
+    body: '127.0.0.1 - - [{time:clf}] "GET /server-status?auto HTTP/1.1" 200 {size} "-" "Go-http-client/1.1"'
+    attrs:
+      log.file.name: access_log
+      http.request.method: GET
+      url.path: /server-status
+      url.query: auto
+      http.response.status_code: "200"
+      http.response.body.size: "{size=int:1679:1694}"
+      client.address: 127.0.0.1
+      user_agent.original: Go-http-client/1.1
+      network.protocol.version: "1.1"
+
+  # What a failing frontend looks like from here: a 5xx in the access log for
+  # every request that fails in the traces, on the route that failed. Rare
+  # while all is well; when an incident makes the frontend fail, exactly as
+  # many more.
+  # Four times in five the frontend answered, with the 500 its span has,
+  - rate: 0.8
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path, status: error_status}
+    rows:
+      - {method: GET, path: /, status: "500"}
+    body: '{peer} - - [{time:clf}] "{method} {path} HTTP/1.1" {status} {size} "-" "{agent}"'
+    attrs:
+      log.file.name: access_log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "{status}"
+      http.response.body.size: "{size=int:226:412}"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      network.protocol.version: "1.1"
+  # a 502 Proxy Error when it closed the connection without an answer,
+  - rate: 0.1
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{peer} - - [{time:clf}] "{method} {path} HTTP/1.1" 502 341 "-" "{agent}"'
+    attrs:
+      log.file.name: access_log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "502"
+      http.response.body.size: "341"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      network.protocol.version: "1.1"
+  # a 503 Service Unavailable when it refused the connection,
+  - rate: 0.05
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{peer} - - [{time:clf}] "{method} {path} HTTP/1.1" 503 299 "-" "{agent}"'
+    attrs:
+      log.file.name: access_log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "503"
+      http.response.body.size: "299"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      network.protocol.version: "1.1"
+  # and a 504 Gateway Timeout when it did not answer within ProxyTimeout.
+  - rate: 0.05
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{peer} - - [{time:clf}] "{method} {path} HTTP/1.1" 504 247 "-" "{agent}"'
+    attrs:
+      log.file.name: access_log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "504"
+      http.response.body.size: "247"
+      client.address: "{peer=ip}"
+      user_agent.original: *browsers
+      network.protocol.version: "1.1"
+
+  # ---- error_log -----------------------------------------------------------
+  # mod_proxy's lines in the error log, two for each 502, 503 and 504, as
+  # many as the access log has of each. Since 2.4.60 the tid is the kernel's
+  # thread id: the sixteen children have consecutive pids, their threads the
+  # numbers after.
+  # The frontend closed the connection (the 502s)...
+  - rate: 0.1
+    per: failures
+    severity: error
+    body: '[{time:weekday} {time:mon} {time:day} {time:hms}.{time:us} {time:year}] [proxy_http:error] [pid 481{int:12:27}:tid 48{int:130:560}] {pick:(104)Connection reset by peer|(104)Connection reset by peer|(20014)Internal error (specific information not available)}: [client {ip}:{int:32768:60999}] AH01102: error reading status line from remote server frontend.shop.svc.cluster.local:8080'
+    attrs: {log.file.name: error_log}
+  - rate: 0.1
+    per: failures
+    severity: error
+    from_topology: {path: path}
+    rows:
+      - {path: /}
+    body: '[{time:weekday} {time:mon} {time:day} {time:hms}.{time:us} {time:year}] [proxy:error] [pid 481{int:12:27}:tid 48{int:130:560}] [client {ip}:{int:32768:60999}] AH00898: Error reading from remote server returned by {path}'
+    attrs: {log.file.name: error_log}
+  # ...refused it (the 503s)...
+  - rate: 0.05
+    per: failures
+    severity: error
+    body: '[{time:weekday} {time:mon} {time:day} {time:hms}.{time:us} {time:year}] [proxy:error] [pid 481{int:12:27}:tid 48{int:130:560}] (111)Connection refused: AH00957: http: attempt to connect to 172.20.114.37:8080 (frontend.shop.svc.cluster.local:8080) failed'
+    attrs: {log.file.name: error_log}
+  - rate: 0.05
+    per: failures
+    severity: error
+    body: '[{time:weekday} {time:mon} {time:day} {time:hms}.{time:us} {time:year}] [proxy_http:error] [pid 481{int:12:27}:tid 48{int:130:560}] [client {ip}:{int:32768:60999}] AH01114: HTTP: failed to make connection to backend: frontend.shop.svc.cluster.local'
+    attrs: {log.file.name: error_log}
+  # ...or did not answer in time (the 504s).
+  - rate: 0.05
+    per: failures
+    severity: error
+    body: '[{time:weekday} {time:mon} {time:day} {time:hms}.{time:us} {time:year}] [proxy_http:error] [pid 481{int:12:27}:tid 48{int:130:560}] (70007)The timeout specified has expired: [client {ip}:{int:32768:60999}] AH01102: error reading status line from remote server frontend.shop.svc.cluster.local:8080'
+    attrs: {log.file.name: error_log}
+  - rate: 0.05
+    per: failures
+    severity: error
+    from_topology: {path: path}
+    rows:
+      - {path: /}
+    body: '[{time:weekday} {time:mon} {time:day} {time:hms}.{time:us} {time:year}] [proxy:error] [pid 481{int:12:27}:tid 48{int:130:560}] [client {ip}:{int:32768:60999}] AH00898: Error reading from remote server returned by {path}'
+    attrs: {log.file.name: error_log}
+
+  # Only when the server itself saturates: the parent process finds fewer
+  # than MinSpareThreads (75) of the threads idle and no slot left to start
+  # more in. (httpd says so once; here it is a line every few minutes for as
+  # long as the saturation lasts.)
+  - rate: 0
+    surge: 0.004
+    role: saturation
+    severity: error
+    body: '[{time:weekday} {time:mon} {time:day} {time:hms}.{time:us} {time:year}] [mpm_event:error] [pid 1287:tid 1287] AH10159: server is within MinSpareThreads of MaxRequestWorkers, consider raising the MaxRequestWorkers setting'
+    attrs: {log.file.name: error_log}
+
+  # The parent process after logrotate's weekly graceful restart: the
+  # children are replaced, the scoreboard and the uptime carry on.
+  - rate: 0.0000017
+    load: 0
+    severity: info
+    body: '[{time:weekday} {time:mon} {time:day} {time:hms}.{time:us} {time:year}] [mpm_event:notice] [pid 1287:tid 1287] AH00489: Apache/{version} (Unix) OpenSSL/3.2.2 configured -- resuming normal operations'
+    attrs: {log.file.name: error_log}

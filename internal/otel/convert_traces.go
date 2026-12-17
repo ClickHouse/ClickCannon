@@ -23,6 +23,8 @@ type tracesBuilder struct {
 	groups map[tracesGroupKey]*tracepb.ResourceSpans
 	order  []*tracepb.ResourceSpans
 	count  int
+	// types restores the types of attribute values; nil exports strings.
+	types AttrTypes
 }
 
 func newTracesBuilder() *tracesBuilder {
@@ -45,7 +47,7 @@ func (b *tracesBuilder) add(r *block.TraceRow) {
 	rs := b.groups[key]
 	if rs == nil {
 		rs = &tracepb.ResourceSpans{
-			Resource: buildResource(r.ServiceName, r.ResourceAttrs),
+			Resource: buildResource(r.ServiceName, r.ResourceAttrs, b.types),
 			ScopeSpans: []*tracepb.ScopeSpans{{
 				Scope: &commonpb.InstrumentationScope{Name: r.ScopeName, Version: r.ScopeVersion},
 			}},
@@ -64,7 +66,7 @@ func (b *tracesBuilder) add(r *block.TraceRow) {
 		Kind:              spanKind(r.SpanKind),
 		StartTimeUnixNano: start,
 		EndTimeUnixNano:   start + r.Duration,
-		Attributes:        attrsFromKV(r.SpanAttrs),
+		Attributes:        attrsFromKV(r.SpanAttrs, b.types),
 		Status:            &tracepb.Status{Code: statusCode(r.StatusCode), Message: r.StatusMessage},
 	}
 
@@ -75,7 +77,7 @@ func (b *tracesBuilder) add(r *block.TraceRow) {
 			span.Events = append(span.Events, &tracepb.Span_Event{
 				TimeUnixNano: nano(e.Timestamp),
 				Name:         e.Name,
-				Attributes:   attrsFromKV(e.Attrs),
+				Attributes:   attrsFromKV(e.Attrs, b.types),
 			})
 		}
 	}
@@ -87,7 +89,7 @@ func (b *tracesBuilder) add(r *block.TraceRow) {
 				TraceId:    decodeID(l.TraceID),
 				SpanId:     decodeID(l.SpanID),
 				TraceState: l.TraceState,
-				Attributes: attrsFromKV(l.Attrs),
+				Attributes: attrsFromKV(l.Attrs, b.types),
 			})
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -20,6 +21,7 @@ import (
 type exporter interface {
 	exportLogs(ctx context.Context, req *collogspb.ExportLogsServiceRequest) error
 	exportTraces(ctx context.Context, req *coltracepb.ExportTraceServiceRequest) error
+	exportMetrics(ctx context.Context, req *colmetricspb.ExportMetricsServiceRequest) error
 	close() error
 }
 
@@ -34,11 +36,12 @@ func dial(cfg *Config) (exporter, error) {
 }
 
 // grpcClient is a thin OTLP/gRPC export client. It holds one gRPC connection and
-// the logs and traces service clients (only one is used per exporter run).
+// the logs, traces and metrics service clients (only one is used per exporter run).
 type grpcClient struct {
 	conn    *grpc.ClientConn
 	logs    collogspb.LogsServiceClient
 	traces  coltracepb.TraceServiceClient
+	metrics colmetricspb.MetricsServiceClient
 	md      metadata.MD
 	timeout time.Duration
 }
@@ -70,6 +73,7 @@ func dialGRPC(cfg *Config) (*grpcClient, error) {
 		conn:    conn,
 		logs:    collogspb.NewLogsServiceClient(conn),
 		traces:  coltracepb.NewTraceServiceClient(conn),
+		metrics: colmetricspb.NewMetricsServiceClient(conn),
 		timeout: cfg.Timeout,
 	}
 	if len(cfg.Headers) > 0 {
@@ -89,6 +93,13 @@ func (c *grpcClient) exportTraces(ctx context.Context, req *coltracepb.ExportTra
 	ctx, cancel := c.callContext(ctx)
 	defer cancel()
 	_, err := c.traces.Export(ctx, req)
+	return err
+}
+
+func (c *grpcClient) exportMetrics(ctx context.Context, req *colmetricspb.ExportMetricsServiceRequest) error {
+	ctx, cancel := c.callContext(ctx)
+	defer cancel()
+	_, err := c.metrics.Export(ctx, req)
 	return err
 }
 

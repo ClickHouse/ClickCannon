@@ -1,0 +1,178 @@
+# The V8 heap and collector of every Node.js service, as
+# @opentelemetry/instrumentation-runtime-node reports them (Node 22, V8 12.4):
+# the heap spaces of v8.getHeapSpaceStatistics() and the collections a
+# PerformanceObserver sees.
+#
+# The container is the one the kubernetes unit describes: 1 GiB, of which it
+# uses about 400 MiB. The frontend, a server-side renderer, has 246 MiB of
+# that as V8 heap: most of it old space, a young generation grown to its two
+# 16 MiB semi-spaces, the rest code, trusted space (bytecode) and large
+# objects. payment-service has three quarters as much of everything but the
+# young generation. In a container of 1 GiB V8 lets the old generation reach
+# 512 MiB.
+#
+# In an incident what waits is kept: old space fills and grows towards that
+# limit, as the kubelet sees the container's memory do, mark-compacts follow
+# one another, and sockets and timers pile up.
+unit: v8js
+
+dimensions:
+  # The eleven spaces V8 12.4 has. The read-only and shared spaces report
+  # zeros in a process that shares nothing: Node reports them all the same.
+  v8js.heap.space.name:
+    - read_only_space
+    - new_space
+    - old_space
+    - code_space
+    - shared_space
+    - trusted_space
+    - new_large_object_space
+    - large_object_space
+    - code_large_object_space
+    - shared_large_object_space
+    - trusted_large_object_space
+  # What keeps a server's loop alive: its listening socket, the connections
+  # in and out, and their timers. No terminal in a container.
+  v8js.resource.type: [TCPServerWrap, TCPSocketWrap, Timeout]
+
+metrics:
+  # ---- heap spaces
+  # A space's size is whole pages (256 KiB; a large object has its own), and
+  # all of it is resident: the physical size is the size. The frontend's
+  # sizes are whole MiB, so that three quarters of one is still whole pages.
+  v8js.memory.heap.space.size: &size
+    model: constant
+    value: 1
+    weights:
+      v8js.heap.space.name:
+        read_only_space: 0
+        code_space: 6291456               #  24 pages
+        shared_space: 0
+        trusted_space: 12582912           #  48 pages
+        new_large_object_space: 0
+        large_object_space: 21495808
+        code_large_object_space: 0
+        shared_large_object_space: 0
+        trusted_large_object_space: 0
+    cases:
+      - {when: {service.name: payment-service}, value: 0.75}
+      # Two 16 MiB semi-spaces, in both services.
+      - {when: {v8js.heap.space.name: new_space}, value: 33554432}
+      # 704 pages, and more when what is in them no longer fits.
+      - when: {v8js.heap.space.name: old_space}
+        model: ratio
+        base: 184549376
+        max: 512Mi
+        load: 0
+        noise: 0
+        role: saturation
+      - {when: {v8js.heap.space.name: old_space, service.name: payment-service}, base: 138412032}
+  v8js.memory.heap.space.physical_size: *size
+  # used + available <= size must hold in every space, and in new_space they
+  # must fit the one semi-space being allocated in (16 MiB). Spread and noise
+  # add at most 8% to a pod's used and to its available: the bases leave that
+  # much room, and old space's used, available and size keep it as they move
+  # in an incident. Keep it when changing a number.
+  v8js.memory.heap.used:
+    model: level
+    base: 1Mi
+    spread: 0.02
+    load: 0
+    noise: 0.012
+    weights:
+      v8js.heap.space.name:               # MiB
+        read_only_space: 0
+        code_space: 4.9
+        shared_space: 0
+        trusted_space: 10.1
+        new_large_object_space: 0
+        large_object_space: 18.6
+        code_large_object_space: 0
+        shared_large_object_space: 0
+        trusted_large_object_space: 0
+    cases:
+      - {when: {service.name: payment-service}, base: 0.75Mi}
+      # Filled and emptied by every scavenge: a report finds it anywhere.
+      - when: {v8js.heap.space.name: new_space}
+        base: 6Mi
+        noise: 0.2
+        max: 9.5Mi
+      - when: {v8js.heap.space.name: old_space}
+        model: ratio
+        base: 148Mi
+        max: 480Mi
+        role: saturation
+      - {when: {v8js.heap.space.name: old_space, service.name: payment-service}, base: 111Mi}
+  v8js.memory.heap.space.available_size:
+    model: level
+    base: 1Mi
+    spread: 0.02
+    load: 0
+    noise: 0.01
+    weights:
+      v8js.heap.space.name:               # MiB
+        read_only_space: 0
+        code_space: 0.5
+        shared_space: 0
+        trusted_space: 0.8
+        large_object_space: 0
+        code_large_object_space: 0
+        shared_large_object_space: 0
+        trusted_large_object_space: 0
+    cases:
+      - {when: {service.name: payment-service}, base: 0.75Mi}
+      - when: {v8js.heap.space.name: new_space}
+        base: 5Mi
+        noise: 0.2
+        max: 6.4Mi
+      # The free lists of old space, which run down as it fills.
+      - when: {v8js.heap.space.name: old_space}
+        base: 12Mi
+        surge: -9Mi
+        min: 1Mi
+        role: saturation
+      - {when: {v8js.heap.space.name: old_space, service.name: payment-service}, base: 9Mi, surge: -6.75Mi}
+      # Nothing is in the new large object space, and it reports a
+      # semi-space's 16 MiB as available, exactly.
+      - {when: {v8js.heap.space.name: new_large_object_space}, model: constant, value: 16777216, spread: 0}
+
+  # ---- garbage collection
+  # A scavenge for every eight requests or so (about 2 MB a request into a
+  # 16 MiB semi-space) and one every fifty seconds for what an idle process
+  # allocates. One mark-compact to eighty scavenges, with a few incremental
+  # marking steps and a pass of weak callbacks. Near the heap's limit a
+  # mark-compact frees little and the next is soon needed: one every ten
+  # seconds in a frontend at a saturation of 0.8, and as many fewer in
+  # payment-service as it serves fewer requests.
+  v8js.gc.duration:
+    base: 0.12
+    per: calls
+    load: 1
+    plus: 0.02
+    median: 0.0012
+    sigma: 0.8
+    role: saturation
+    surge: 0.4
+    weights:
+      v8js.gc.type: {minor: 1, major: 0.012, incremental: 0.03, weakcb: 0.012}
+    cases:
+      - {when: {v8js.gc.type: major}, median: 0.02, sigma: 0.6, surge: 0.05}
+      - {when: {v8js.gc.type: incremental}, median: 0.0004, sigma: 0.9, surge: 0.125}
+      - {when: {v8js.gc.type: weakcb}, median: 0.00015, sigma: 0.9, surge: 0.05}
+
+  # ---- what keeps the loop alive
+  # One listening socket; a dozen sockets and their timers in the frontend
+  # and half as many in payment-service. Requests that wait keep theirs.
+  v8js.resource.active:
+    model: level
+    base: 1
+    spread: 0.15
+    load: 0.2
+    noise: 0.05
+    max: 0                              # no upper limit
+    role: saturation
+    weights:
+      v8js.resource.type: {TCPSocketWrap: 12, Timeout: 17}
+    cases:
+      - {when: {service.name: payment-service}, base: 0.5}
+      - {when: {v8js.resource.type: TCPServerWrap}, model: constant, value: 1, spread: 0}

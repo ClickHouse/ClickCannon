@@ -1,0 +1,181 @@
+# The collector's nsxt receiver: it polls the NSX Manager API and reports, for
+# every manager node and every transport node, CPU, memory and filesystem, and
+# for each of their network interfaces the bytes and packets through it.
+#
+# The estate is the NSX deployment of the Dublin vSphere cluster: one manager
+# appliance (dub-nsxmgr10), the three ESXi hosts prepared as host transport
+# nodes and two edge nodes (dub-nsxedge10 and 11). The collector that polls
+# the manager runs on dub-otelcol10.
+#
+# As the receiver does, the node's own resource says `manager` or `transport`
+# in nsxt.node.type, and the resource of an interface carries the API's
+# resource type instead (`ClusterNodeConfig`, `TransportNode`) and the
+# interface's name in device.id.
+#
+# The three kinds of node are not alike, and the numbers are the ones the
+# same machines have in the vcenter unit: the manager is a busy appliance of
+# 16 GB, a host is an ESXi server of 128 GB whose vmnic1 carries vSAN, an
+# edge has cores that only forward packets, and of the two edges only
+# dub-nsxedge10 is active. When things saturate, CPU fills (a host as far as
+# its VMs can take it), the manager's memory fills, and the interfaces that
+# carry traffic drop what they receive. Nothing here fails or slows of its
+# own accord.
+#
+# Nothing here is driven by the shop's traffic: no `per: calls`.
+unit: nsxt
+
+resource:
+  host.name: dub-otelcol10.corp.example.com
+
+entities:
+  node:
+    rows:
+      - {nsxt.node.name: dub-nsxmgr10, nsxt.node.id: 64a97009-546c-4308-9062-802e154a5212, nsxt.node.type: manager}
+      - {nsxt.node.name: dub-esx10.corp.example.com, nsxt.node.id: 6066e44d-49b3-4180-8dae-9352ec551785, nsxt.node.type: transport}
+      - {nsxt.node.name: dub-esx11.corp.example.com, nsxt.node.id: e72d9720-0846-4583-bf5d-76472d023dcd, nsxt.node.type: transport}
+      - {nsxt.node.name: dub-esx12.corp.example.com, nsxt.node.id: cdf6c2e5-ebef-4076-8a04-e6a25287bea5, nsxt.node.type: transport}
+      - {nsxt.node.name: dub-nsxedge10, nsxt.node.id: e3f934d4-5e4f-4a93-9199-8574c8713c08, nsxt.node.type: transport}
+      - {nsxt.node.name: dub-nsxedge11, nsxt.node.id: 89667c6b-814e-4618-a3e4-ccd27e15669f, nsxt.node.type: transport}
+
+  # The manager's one interface, the two uplinks of each host and, on each
+  # edge, the management interface and the two datapath (fast path) ones.
+  interface:
+    rows:
+      - {nsxt.node.name: dub-nsxmgr10, nsxt.node.id: 64a97009-546c-4308-9062-802e154a5212, nsxt.node.type: ClusterNodeConfig, device.id: eth0}
+      - {nsxt.node.name: dub-esx10.corp.example.com, nsxt.node.id: 6066e44d-49b3-4180-8dae-9352ec551785, nsxt.node.type: TransportNode, device.id: vmnic0}
+      - {nsxt.node.name: dub-esx10.corp.example.com, nsxt.node.id: 6066e44d-49b3-4180-8dae-9352ec551785, nsxt.node.type: TransportNode, device.id: vmnic1}
+      - {nsxt.node.name: dub-esx11.corp.example.com, nsxt.node.id: e72d9720-0846-4583-bf5d-76472d023dcd, nsxt.node.type: TransportNode, device.id: vmnic0}
+      - {nsxt.node.name: dub-esx11.corp.example.com, nsxt.node.id: e72d9720-0846-4583-bf5d-76472d023dcd, nsxt.node.type: TransportNode, device.id: vmnic1}
+      - {nsxt.node.name: dub-esx12.corp.example.com, nsxt.node.id: cdf6c2e5-ebef-4076-8a04-e6a25287bea5, nsxt.node.type: TransportNode, device.id: vmnic0}
+      - {nsxt.node.name: dub-esx12.corp.example.com, nsxt.node.id: cdf6c2e5-ebef-4076-8a04-e6a25287bea5, nsxt.node.type: TransportNode, device.id: vmnic1}
+      - {nsxt.node.name: dub-nsxedge10, nsxt.node.id: e3f934d4-5e4f-4a93-9199-8574c8713c08, nsxt.node.type: TransportNode, device.id: eth0}
+      - {nsxt.node.name: dub-nsxedge10, nsxt.node.id: e3f934d4-5e4f-4a93-9199-8574c8713c08, nsxt.node.type: TransportNode, device.id: fp-eth0}
+      - {nsxt.node.name: dub-nsxedge10, nsxt.node.id: e3f934d4-5e4f-4a93-9199-8574c8713c08, nsxt.node.type: TransportNode, device.id: fp-eth1}
+      - {nsxt.node.name: dub-nsxedge11, nsxt.node.id: 89667c6b-814e-4618-a3e4-ccd27e15669f, nsxt.node.type: TransportNode, device.id: eth0}
+      - {nsxt.node.name: dub-nsxedge11, nsxt.node.id: 89667c6b-814e-4618-a3e4-ccd27e15669f, nsxt.node.type: TransportNode, device.id: fp-eth0}
+      - {nsxt.node.name: dub-nsxedge11, nsxt.node.id: 89667c6b-814e-4618-a3e4-ccd27e15669f, nsxt.node.type: TransportNode, device.id: fp-eth1}
+
+scopes:
+  - {prefix: nsxt.node.network., entity: interface}
+  - {prefix: nsxt.node., entity: node}
+
+metrics:
+  # ---- per node ----
+  # Percent. `services` is the ordinary cores; `datapath` is the cores that
+  # only forward packets, which only an edge has: a few percent on the active
+  # one, next to nothing on the standby.
+  nsxt.node.cpu.utilization:
+    model: ratio
+    base: 1
+    max: 100
+    weights:
+      class: {services: 1, datapath: 0}
+      nsxt.node.name: {dub-nsxmgr10: 17, dub-esx10.corp.example.com: 10.6, dub-esx11.corp.example.com: 10.7, dub-esx12.corp.example.com: 10.4, dub-nsxedge10: 9, dub-nsxedge11: 8}
+    load: 0.4
+    noise: 0.08
+    role: saturation
+    cases:
+      # Twelve busy vCPUs and the hypervisor are four fifths of a host.
+      - {when: {nsxt.node.name: "dub-esx1*"}, max: 80, load: 0.32}
+      - {when: {class: datapath}, role: none}
+      - {when: {nsxt.node.name: dub-nsxedge10, class: datapath}, base: 6, load: 0.6, noise: 0.15, role: saturation}
+      - {when: {nsxt.node.name: dub-nsxedge11, class: datapath}, base: 0.4, load: 0, noise: 0.15}
+  # Kilobytes, as the API gives them. The cache is a part of what is used; a
+  # host has none to speak of. Only the manager's memory moves: an edge's is
+  # huge pages it took at boot, and a host's is what its VMs were granted.
+  nsxt.node.memory.usage:
+    model: level
+    base: 1
+    weights:
+      nsxt.node.name: {dub-nsxmgr10: 12300000, dub-esx10.corp.example.com: 60635000, dub-esx11.corp.example.com: 61950000, dub-esx12.corp.example.com: 55142000, dub-nsxedge10: 10150000, dub-nsxedge11: 10080000}
+    load: 0
+    noise: 0.002
+    min: 0
+    role: none
+    cases:
+      - {when: {nsxt.node.name: dub-nsxmgr10}, model: ratio, base: 12300000, max: 16777216, load: 0.04, noise: 0.006, role: saturation}
+  nsxt.node.memory.cache.usage:
+    model: level
+    base: 1
+    weights:
+      nsxt.node.name: {dub-nsxmgr10: 2600000, dub-esx10.corp.example.com: 41000, dub-esx11.corp.example.com: 39000, dub-esx12.corp.example.com: 44000, dub-nsxedge10: 910000, dub-nsxedge11: 880000}
+    load: 0.02
+    noise: 0.01
+    min: 0
+    role: none
+  # The disks are the ones the VMs have in vCenter: 300 GiB on the manager,
+  # 200 on an edge; a host's is its boot volume. The percentage is the
+  # share's, node by node.
+  nsxt.node.filesystem.usage:
+    model: share
+    by: state
+    total: 128Gi
+    shares: {used: 0.08, available: 0.92}
+    slack: none
+    load: 0
+    noise: 0
+    cases:
+      - {when: {nsxt.node.name: dub-nsxmgr10}, total: 300Gi, shares: {used: 0.28, available: 0.72}}
+      - {when: {nsxt.node.name: [dub-nsxedge10, dub-nsxedge11]}, total: 200Gi, shares: {used: 0.07, available: 0.93}}
+  nsxt.node.filesystem.utilization:
+    model: ratio
+    base: 1
+    max: 100
+    weights:
+      nsxt.node.name: {dub-nsxmgr10: 28, dub-esx10.corp.example.com: 8, dub-esx11.corp.example.com: 8, dub-esx12.corp.example.com: 8, dub-nsxedge10: 7, dub-nsxedge11: 7}
+    load: 0
+    noise: 0
+    role: none
+
+  # ---- per interface ----
+  # Bytes come with packets: `base` is packets a second in each direction and
+  # `each` what a packet holds, so the packet counter below, with the same
+  # numbers, counts the packets these bytes came in. The rule is a fast-path
+  # interface of the active edge; the cases are the others: vSAN's jumbo
+  # frames on a host's vmnic1 (heaviest on dub-esx12, where the busy disks
+  # are), the VMs' and management traffic on its vmnic0, the manager's and
+  # the edges' management interfaces, and the standby edge's keepalives.
+  nsxt.node.network.io:
+    model: rate
+    base: 440
+    each: 613
+    sigma: 0.6
+    weights:
+      direction: {received: 1.05, transmitted: 0.95}
+      nsxt.node.name: {dub-esx10.corp.example.com: 0.888, dub-esx11.corp.example.com: 0.906, dub-esx12.corp.example.com: 1.205}
+    load: 0.5
+    noise: 0.1
+    role: none
+    cases:
+      - {when: {device.id: vmnic1}, base: 3300, each: 4112, sigma: 0.4}
+      - {when: {device.id: vmnic0, nsxt.node.name: dub-esx10.corp.example.com}, base: 1280}
+      - {when: {device.id: vmnic0, nsxt.node.name: dub-esx11.corp.example.com}, base: 325}
+      - {when: {device.id: vmnic0, nsxt.node.name: dub-esx12.corp.example.com}, base: 1351}
+      - {when: {device.id: eth0, nsxt.node.name: dub-nsxmgr10}, base: 142}
+      - {when: {device.id: eth0, nsxt.node.name: [dub-nsxedge10, dub-nsxedge11]}, base: 38, load: 0.1}
+      - {when: {device.id: fp-eth0, nsxt.node.name: dub-nsxedge11}, base: 35, load: 0}
+      - {when: {device.id: fp-eth1, nsxt.node.name: dub-nsxedge11}, base: 12, load: 0}
+  # Nothing is dropped until a saturated host or edge stops emptying its
+  # receive rings in time; errors do not happen on these links.
+  nsxt.node.network.packet.count:
+    model: rate
+    base: 440
+    twin: nsxt.node.network.io
+    weights:
+      direction: {received: 1.05, transmitted: 0.95}
+      nsxt.node.name: {dub-esx10.corp.example.com: 0.888, dub-esx11.corp.example.com: 0.906, dub-esx12.corp.example.com: 1.205}
+    load: 0.5
+    noise: 0.1
+    role: none
+    cases:
+      - {when: {device.id: vmnic1}, base: 3300}
+      - {when: {device.id: vmnic0, nsxt.node.name: dub-esx10.corp.example.com}, base: 1280}
+      - {when: {device.id: vmnic0, nsxt.node.name: dub-esx11.corp.example.com}, base: 325}
+      - {when: {device.id: vmnic0, nsxt.node.name: dub-esx12.corp.example.com}, base: 1351}
+      - {when: {device.id: eth0, nsxt.node.name: dub-nsxmgr10}, base: 142}
+      - {when: {device.id: eth0, nsxt.node.name: [dub-nsxedge10, dub-nsxedge11]}, base: 38, load: 0.1}
+      - {when: {device.id: fp-eth0, nsxt.node.name: dub-nsxedge11}, base: 35, load: 0}
+      - {when: {device.id: fp-eth1, nsxt.node.name: dub-nsxedge11}, base: 12, load: 0}
+      - {when: {type: [dropped, errored]}, base: 0, load: 0}
+      - {when: {type: dropped, direction: received, device.id: [vmnic0, vmnic1]}, surge: 8.5, role: saturation}
+      - {when: {type: dropped, direction: received, device.id: [fp-eth0, fp-eth1], nsxt.node.name: dub-nsxedge10}, surge: 11, role: saturation}

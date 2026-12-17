@@ -1,0 +1,564 @@
+# The semantic conventions' hardware metrics (hw.*), as a hardware monitoring
+# agent reports them for a physical server: every component is told apart by
+# hw.id, hw.name and hw.parent on the data points, under the server's resource.
+#
+# The servers are the two physical machines of the Dublin server room that
+# are not part of the vSphere cluster: the studio's media servers, Dell
+# PowerEdge R750 (2 x Xeon Gold 5318Y, 8 x 32 GB, a PERC H755 with six
+# 1.92 TB SSDs in one RAID 10 volume, two 1100 W power supplies, an NVIDIA T4
+# that transcodes product video, and an external LTO-8 drive for the archive).
+# Component ids are the FQDDs the server's own inventory uses.
+#
+# Power, temperatures and fan speeds are an idle part (`plus`) and a part
+# that follows the day's work; they do not react to incidents other than
+# through load. What an incident shows is what breaks and what fills:
+#   errors      on dub-media10 the DIMM in B2 takes correctable errors and is
+#               degraded; on dub-media11 the disk in bay 3 takes media errors,
+#               reallocates sectors and is degraded (predicted to fail)
+#   saturation  the T4 is full: utilisation, memory, and power at its 70 W cap
+#
+# Nothing here is driven by the shop's traffic: no `per: calls`.
+unit: hw
+instances: 2
+
+resource:
+  host.name: dub-media1{i}.corp.example.com
+  service.name: hardware-monitor
+
+entities:
+  # Every component, for hw.status.
+  component:
+    point: true
+    rows:
+      - {hw.id: System.Embedded.1, hw.name: PowerEdge R750, hw.parent: "", hw.type: enclosure}
+      - {hw.id: CPU.Socket.1, hw.name: CPU 1, hw.parent: System.Embedded.1, hw.type: cpu}
+      - {hw.id: CPU.Socket.2, hw.name: CPU 2, hw.parent: System.Embedded.1, hw.type: cpu}
+      - {hw.id: DIMM.Socket.A1, hw.name: DIMM A1, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.A2, hw.name: DIMM A2, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.A3, hw.name: DIMM A3, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.A4, hw.name: DIMM A4, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B1, hw.name: DIMM B1, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B2, hw.name: DIMM B2, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B3, hw.name: DIMM B3, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B4, hw.name: DIMM B4, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: RAID.SL.3-1, hw.name: PERC H755 Front, hw.parent: System.Embedded.1, hw.type: disk_controller}
+      - {hw.id: NonRAID.Slot.5-1, hw.name: HBA355e Adapter, hw.parent: System.Embedded.1, hw.type: disk_controller}
+      - {hw.id: "Disk.Bay.0:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:0", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.1:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:1", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.2:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:2", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.3:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:3", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.4:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:4", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.5:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:5", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Virtual.0:RAID.SL.3-1", hw.name: Virtual Disk 0, hw.parent: RAID.SL.3-1, hw.type: logical_disk}
+      - {hw.id: "Battery.Integrated.1:RAID.SL.3-1", hw.name: Battery on RAID Controller in SL 3, hw.parent: RAID.SL.3-1, hw.type: battery}
+      - {hw.id: Fan.Embedded.1, hw.name: System Board Fan1, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.2, hw.name: System Board Fan2, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.3, hw.name: System Board Fan3, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.4, hw.name: System Board Fan4, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.5, hw.name: System Board Fan5, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.6, hw.name: System Board Fan6, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: PSU.Slot.1, hw.name: Power Supply 1, hw.parent: System.Embedded.1, hw.type: power_supply}
+      - {hw.id: PSU.Slot.2, hw.name: Power Supply 2, hw.parent: System.Embedded.1, hw.type: power_supply}
+      - {hw.id: "iDRAC.Embedded.1#SystemBoardInletTemp", hw.name: System Board Inlet Temp, hw.parent: System.Embedded.1, hw.type: temperature}
+      - {hw.id: "iDRAC.Embedded.1#SystemBoardExhaustTemp", hw.name: System Board Exhaust Temp, hw.parent: System.Embedded.1, hw.type: temperature}
+      - {hw.id: "iDRAC.Embedded.1#CPU1Temp", hw.name: CPU1 Temp, hw.parent: CPU.Socket.1, hw.type: temperature}
+      - {hw.id: "iDRAC.Embedded.1#CPU2Temp", hw.name: CPU2 Temp, hw.parent: CPU.Socket.2, hw.type: temperature}
+      - {hw.id: "iDRAC.Embedded.1#SystemBoard12V", hw.name: System Board 12V, hw.parent: System.Embedded.1, hw.type: voltage}
+      - {hw.id: "iDRAC.Embedded.1#SystemBoard5V", hw.name: System Board 5V, hw.parent: System.Embedded.1, hw.type: voltage}
+      - {hw.id: "iDRAC.Embedded.1#SystemBoard3.3V", hw.name: System Board 3.3V, hw.parent: System.Embedded.1, hw.type: voltage}
+      - {hw.id: NIC.Integrated.1-1-1, hw.name: Integrated NIC 1 Port 1 Partition 1, hw.parent: System.Embedded.1, hw.type: network}
+      - {hw.id: NIC.Integrated.1-2-1, hw.name: Integrated NIC 1 Port 2 Partition 1, hw.parent: System.Embedded.1, hw.type: network}
+      - {hw.id: NIC.Embedded.1-1-1, hw.name: Embedded NIC 1 Port 1 Partition 1, hw.parent: System.Embedded.1, hw.type: network}
+      - {hw.id: NIC.Embedded.2-1-1, hw.name: Embedded NIC 2 Port 1 Partition 1, hw.parent: System.Embedded.1, hw.type: network}
+      - {hw.id: Video.Slot.7-1, hw.name: Video in Slot 7, hw.parent: System.Embedded.1, hw.type: gpu}
+      - {hw.id: st0, hw.name: IBM ULT3580-HH8, hw.parent: NonRAID.Slot.5-1, hw.type: tape_drive}
+
+  # The components that draw power of their own, for hw.power and hw.energy.
+  powered:
+    point: true
+    rows:
+      - {hw.id: CPU.Socket.1, hw.name: CPU 1, hw.parent: System.Embedded.1, hw.type: cpu}
+      - {hw.id: CPU.Socket.2, hw.name: CPU 2, hw.parent: System.Embedded.1, hw.type: cpu}
+      - {hw.id: DIMM.Socket.A1, hw.name: DIMM A1, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.A2, hw.name: DIMM A2, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.A3, hw.name: DIMM A3, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.A4, hw.name: DIMM A4, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B1, hw.name: DIMM B1, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B2, hw.name: DIMM B2, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B3, hw.name: DIMM B3, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B4, hw.name: DIMM B4, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: RAID.SL.3-1, hw.name: PERC H755 Front, hw.parent: System.Embedded.1, hw.type: disk_controller}
+      - {hw.id: NonRAID.Slot.5-1, hw.name: HBA355e Adapter, hw.parent: System.Embedded.1, hw.type: disk_controller}
+      - {hw.id: "Disk.Bay.0:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:0", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.1:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:1", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.2:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:2", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.3:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:3", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.4:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:4", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.5:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:5", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: Fan.Embedded.1, hw.name: System Board Fan1, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.2, hw.name: System Board Fan2, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.3, hw.name: System Board Fan3, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.4, hw.name: System Board Fan4, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.5, hw.name: System Board Fan5, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: Fan.Embedded.6, hw.name: System Board Fan6, hw.parent: System.Embedded.1, hw.type: fan}
+      - {hw.id: NIC.Integrated.1-1-1, hw.name: Integrated NIC 1 Port 1 Partition 1, hw.parent: System.Embedded.1, hw.type: network}
+      - {hw.id: NIC.Integrated.1-2-1, hw.name: Integrated NIC 1 Port 2 Partition 1, hw.parent: System.Embedded.1, hw.type: network}
+      - {hw.id: NIC.Embedded.1-1-1, hw.name: Embedded NIC 1 Port 1 Partition 1, hw.parent: System.Embedded.1, hw.type: network}
+      - {hw.id: Video.Slot.7-1, hw.name: Video in Slot 7, hw.parent: System.Embedded.1, hw.type: gpu}
+      - {hw.id: st0, hw.name: IBM ULT3580-HH8, hw.parent: NonRAID.Slot.5-1, hw.type: tape_drive}
+
+  # The components that count corrected errors, for hw.errors.
+  error_source:
+    point: true
+    rows:
+      - {hw.id: CPU.Socket.1, hw.name: CPU 1, hw.parent: System.Embedded.1, hw.type: cpu}
+      - {hw.id: CPU.Socket.2, hw.name: CPU 2, hw.parent: System.Embedded.1, hw.type: cpu}
+      - {hw.id: DIMM.Socket.A1, hw.name: DIMM A1, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.A2, hw.name: DIMM A2, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.A3, hw.name: DIMM A3, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.A4, hw.name: DIMM A4, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B1, hw.name: DIMM B1, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B2, hw.name: DIMM B2, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B3, hw.name: DIMM B3, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: DIMM.Socket.B4, hw.name: DIMM B4, hw.parent: System.Embedded.1, hw.type: memory}
+      - {hw.id: "Disk.Bay.0:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:0", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.1:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:1", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.2:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:2", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.3:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:3", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.4:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:4", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Bay.5:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:5", hw.parent: RAID.SL.3-1, hw.type: physical_disk}
+      - {hw.id: "Disk.Virtual.0:RAID.SL.3-1", hw.name: Virtual Disk 0, hw.parent: RAID.SL.3-1, hw.type: logical_disk}
+      - {hw.id: Video.Slot.7-1, hw.name: Video in Slot 7, hw.parent: System.Embedded.1, hw.type: gpu}
+
+  # The server itself, for the hw.host.* metrics. It has no parent.
+  enclosure:
+    point: true
+    rows:
+      - {hw.id: System.Embedded.1, hw.name: PowerEdge R750}
+
+  cpu:
+    point: true
+    rows:
+      - {hw.id: CPU.Socket.1, hw.name: CPU 1, hw.parent: System.Embedded.1, hw.model: "Intel(R) Xeon(R) Gold 5318Y CPU @ 2.10GHz", hw.vendor: Intel}
+      - {hw.id: CPU.Socket.2, hw.name: CPU 2, hw.parent: System.Embedded.1, hw.model: "Intel(R) Xeon(R) Gold 5318Y CPU @ 2.10GHz", hw.vendor: Intel}
+
+  memory:
+    point: true
+    rows:
+      - {hw.id: DIMM.Socket.A1, hw.name: DIMM A1, hw.parent: System.Embedded.1, hw.memory.type: DDR4, hw.model: M393A4K40EB3-CWE, hw.vendor: Samsung, hw.serial_number: "37A2C1{i}4"}
+      - {hw.id: DIMM.Socket.A2, hw.name: DIMM A2, hw.parent: System.Embedded.1, hw.memory.type: DDR4, hw.model: M393A4K40EB3-CWE, hw.vendor: Samsung, hw.serial_number: "37A2C1{i}9"}
+      - {hw.id: DIMM.Socket.A3, hw.name: DIMM A3, hw.parent: System.Embedded.1, hw.memory.type: DDR4, hw.model: M393A4K40EB3-CWE, hw.vendor: Samsung, hw.serial_number: "37A2C2{i}1"}
+      - {hw.id: DIMM.Socket.A4, hw.name: DIMM A4, hw.parent: System.Embedded.1, hw.memory.type: DDR4, hw.model: M393A4K40EB3-CWE, hw.vendor: Samsung, hw.serial_number: "37A2C2{i}6"}
+      - {hw.id: DIMM.Socket.B1, hw.name: DIMM B1, hw.parent: System.Embedded.1, hw.memory.type: DDR4, hw.model: M393A4K40EB3-CWE, hw.vendor: Samsung, hw.serial_number: "37A2D0{i}3"}
+      - {hw.id: DIMM.Socket.B2, hw.name: DIMM B2, hw.parent: System.Embedded.1, hw.memory.type: DDR4, hw.model: M393A4K40EB3-CWE, hw.vendor: Samsung, hw.serial_number: "37A2D0{i}8"}
+      - {hw.id: DIMM.Socket.B3, hw.name: DIMM B3, hw.parent: System.Embedded.1, hw.memory.type: DDR4, hw.model: M393A4K40EB3-CWE, hw.vendor: Samsung, hw.serial_number: "37A2D1{i}2"}
+      - {hw.id: DIMM.Socket.B4, hw.name: DIMM B4, hw.parent: System.Embedded.1, hw.memory.type: DDR4, hw.model: M393A4K40EB3-CWE, hw.vendor: Samsung, hw.serial_number: "37A2D1{i}7"}
+
+  physical_disk:
+    point: true
+    rows:
+      - {hw.id: "Disk.Bay.0:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:0", hw.parent: RAID.SL.3-1, hw.physical_disk.type: SSD, hw.model: MZILT1T9HBJR0D3, hw.vendor: Samsung, hw.firmware_version: DSA3, hw.serial_number: "S5STNA0R{i}00417"}
+      - {hw.id: "Disk.Bay.1:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:1", hw.parent: RAID.SL.3-1, hw.physical_disk.type: SSD, hw.model: MZILT1T9HBJR0D3, hw.vendor: Samsung, hw.firmware_version: DSA3, hw.serial_number: "S5STNA0R{i}00418"}
+      - {hw.id: "Disk.Bay.2:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:2", hw.parent: RAID.SL.3-1, hw.physical_disk.type: SSD, hw.model: MZILT1T9HBJR0D3, hw.vendor: Samsung, hw.firmware_version: DSA3, hw.serial_number: "S5STNA0R{i}00422"}
+      - {hw.id: "Disk.Bay.3:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:3", hw.parent: RAID.SL.3-1, hw.physical_disk.type: SSD, hw.model: MZILT1T9HBJR0D3, hw.vendor: Samsung, hw.firmware_version: DSA3, hw.serial_number: "S5STNA0R{i}00431"}
+      - {hw.id: "Disk.Bay.4:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:4", hw.parent: RAID.SL.3-1, hw.physical_disk.type: SSD, hw.model: MZILT1T9HBJR0D3, hw.vendor: Samsung, hw.firmware_version: DSA3, hw.serial_number: "S5STNA0R{i}00436"}
+      - {hw.id: "Disk.Bay.5:Enclosure.Internal.0-1:RAID.SL.3-1", hw.name: "Solid State Disk 0:1:5", hw.parent: RAID.SL.3-1, hw.physical_disk.type: SSD, hw.model: MZILT1T9HBJR0D3, hw.vendor: Samsung, hw.firmware_version: DSA3, hw.serial_number: "S5STNA0R{i}00440"}
+
+  logical_disk:
+    point: true
+    rows:
+      - {hw.id: "Disk.Virtual.0:RAID.SL.3-1", hw.name: Virtual Disk 0, hw.parent: RAID.SL.3-1, hw.logical_disk.raid_level: RAID10}
+
+  # The RAID controller's cache battery.
+  battery:
+    point: true
+    rows:
+      - {hw.id: "Battery.Integrated.1:RAID.SL.3-1", hw.name: Battery on RAID Controller in SL 3, hw.parent: RAID.SL.3-1, hw.model: PERC H755 Front BBU, hw.vendor: Dell, hw.battery.chemistry: Li-ion, hw.battery.capacity: 7Wh}
+
+  fan:
+    point: true
+    rows:
+      - {hw.id: Fan.Embedded.1, hw.name: System Board Fan1, hw.parent: System.Embedded.1, hw.sensor_location: System Board}
+      - {hw.id: Fan.Embedded.2, hw.name: System Board Fan2, hw.parent: System.Embedded.1, hw.sensor_location: System Board}
+      - {hw.id: Fan.Embedded.3, hw.name: System Board Fan3, hw.parent: System.Embedded.1, hw.sensor_location: System Board}
+      - {hw.id: Fan.Embedded.4, hw.name: System Board Fan4, hw.parent: System.Embedded.1, hw.sensor_location: System Board}
+      - {hw.id: Fan.Embedded.5, hw.name: System Board Fan5, hw.parent: System.Embedded.1, hw.sensor_location: System Board}
+      - {hw.id: Fan.Embedded.6, hw.name: System Board Fan6, hw.parent: System.Embedded.1, hw.sensor_location: System Board}
+
+  power_supply:
+    point: true
+    rows:
+      - {hw.id: PSU.Slot.1, hw.name: Power Supply 1, hw.parent: System.Embedded.1, hw.model: "PWR SPLY,1100W,RDNT,LTON", hw.vendor: Dell, hw.serial_number: "CNLOD002{i}K14A7"}
+      - {hw.id: PSU.Slot.2, hw.name: Power Supply 2, hw.parent: System.Embedded.1, hw.model: "PWR SPLY,1100W,RDNT,LTON", hw.vendor: Dell, hw.serial_number: "CNLOD002{i}K14B2"}
+
+  temperature:
+    point: true
+    rows:
+      - {hw.id: "iDRAC.Embedded.1#SystemBoardInletTemp", hw.name: System Board Inlet Temp, hw.parent: System.Embedded.1, hw.sensor_location: Inlet}
+      - {hw.id: "iDRAC.Embedded.1#SystemBoardExhaustTemp", hw.name: System Board Exhaust Temp, hw.parent: System.Embedded.1, hw.sensor_location: Exhaust}
+      - {hw.id: "iDRAC.Embedded.1#CPU1Temp", hw.name: CPU1 Temp, hw.parent: CPU.Socket.1, hw.sensor_location: CPU1}
+      - {hw.id: "iDRAC.Embedded.1#CPU2Temp", hw.name: CPU2 Temp, hw.parent: CPU.Socket.2, hw.sensor_location: CPU2}
+
+  voltage:
+    point: true
+    rows:
+      - {hw.id: "iDRAC.Embedded.1#SystemBoard12V", hw.name: System Board 12V, hw.parent: System.Embedded.1, hw.sensor_location: System Board}
+      - {hw.id: "iDRAC.Embedded.1#SystemBoard5V", hw.name: System Board 5V, hw.parent: System.Embedded.1, hw.sensor_location: System Board}
+      - {hw.id: "iDRAC.Embedded.1#SystemBoard3.3V", hw.name: System Board 3.3V, hw.parent: System.Embedded.1, hw.sensor_location: System Board}
+
+  # Two 25 GbE ports on the OCP card and the two 1 GbE ports on the board,
+  # the second of which has no cable.
+  nic:
+    point: true
+    rows:
+      - {hw.id: NIC.Integrated.1-1-1, hw.name: Integrated NIC 1 Port 1 Partition 1, hw.parent: System.Embedded.1, hw.model: Broadcom Adv. Dual 25Gb Ethernet, hw.vendor: Broadcom, hw.serial_number: "TW0CD1D{i}WSF00A", hw.network.physical_address: "00-62-0B-A1-B{i}-C0"}
+      - {hw.id: NIC.Integrated.1-2-1, hw.name: Integrated NIC 1 Port 2 Partition 1, hw.parent: System.Embedded.1, hw.model: Broadcom Adv. Dual 25Gb Ethernet, hw.vendor: Broadcom, hw.serial_number: "TW0CD1D{i}WSF00A", hw.network.physical_address: "00-62-0B-A1-B{i}-C1"}
+      - {hw.id: NIC.Embedded.1-1-1, hw.name: Embedded NIC 1 Port 1 Partition 1, hw.parent: System.Embedded.1, hw.model: Broadcom Gigabit Ethernet BCM5720, hw.vendor: Broadcom, hw.serial_number: "CNFCP00{i}37003K", hw.network.physical_address: "B0-7B-25-D4-0{i}-5E"}
+      - {hw.id: NIC.Embedded.2-1-1, hw.name: Embedded NIC 2 Port 1 Partition 1, hw.parent: System.Embedded.1, hw.model: Broadcom Gigabit Ethernet BCM5720, hw.vendor: Broadcom, hw.serial_number: "CNFCP00{i}37003K", hw.network.physical_address: "B0-7B-25-D4-0{i}-5F"}
+
+  gpu:
+    point: true
+    rows:
+      - {hw.id: Video.Slot.7-1, hw.name: Video in Slot 7, hw.parent: System.Embedded.1, hw.model: Tesla T4, hw.vendor: NVIDIA, hw.serial_number: "132092101{i}457", hw.driver_version: "535.154.05", hw.firmware_version: "90.04.96.00.02"}
+
+  tape_drive:
+    point: true
+    rows:
+      - {hw.id: st0, hw.name: IBM ULT3580-HH8, hw.parent: NonRAID.Slot.5-1, hw.model: ULT3580-HH8, hw.vendor: IBM, hw.serial_number: "10WT03654{i}"}
+
+scopes:
+  - {prefix: hw.battery., entity: battery}
+  - {prefix: hw.cpu., entity: cpu}
+  - {prefix: hw.fan., entity: fan}
+  - {prefix: hw.gpu., entity: gpu}
+  - {prefix: hw.host., entity: enclosure}
+  - {prefix: hw.logical_disk., entity: logical_disk}
+  - {prefix: hw.memory., entity: memory}
+  - {prefix: hw.network., entity: nic}
+  - {prefix: hw.physical_disk., entity: physical_disk}
+  - {prefix: hw.power_supply., entity: power_supply}
+  - {prefix: hw.tape_drive., entity: tape_drive}
+  - {prefix: hw.temperature, entity: temperature}
+  - {prefix: hw.voltage, entity: voltage}
+
+# The metrics that cover every type of component (hw.status, hw.errors,
+# hw.power, hw.energy) declare the attributes of all of them; a component
+# only has its own. The typed metrics take theirs from their entity.
+dimensions:
+  hw.state: [ok, degraded, failed]
+  hw.battery.capacity: []
+  hw.battery.chemistry: []
+  hw.bios_version: []
+  hw.driver_version: []
+  hw.enclosure.type: []
+  hw.firmware_version: []
+  hw.logical_disk.raid_level: []
+  hw.memory.type: []
+  hw.model: []
+  hw.network.physical_address: []
+  hw.physical_disk.type: []
+  hw.sensor_location: []
+  hw.serial_number: []
+  hw.vendor: []
+
+metrics:
+  # ---- every component ----
+  # One-hot by state: ok is 1, the others 0. The two parts that an incident
+  # breaks go to degraded while it lasts. The surges are far more than the
+  # distance between 0 and 1, so that a part's two states change in the same
+  # second.
+  hw.status:
+    entity: component
+    model: constant
+    value: 1
+    weights: {hw.state: {ok: 1, degraded: 0, failed: 0}}
+    cases:
+      - when: {i: 0, hw.id: DIMM.Socket.B2, hw.state: ok}
+        model: level
+        base: 1
+        load: 0
+        noise: 0
+        min: 0
+        surge: -100000
+        role: errors
+      - when: {i: 0, hw.id: DIMM.Socket.B2, hw.state: degraded}
+        model: level
+        base: 0
+        load: 0
+        noise: 0
+        max: 1
+        surge: 100000
+        role: errors
+      - when: {i: 1, hw.id: "Disk.Bay.3:Enclosure.Internal.0-1:RAID.SL.3-1", hw.state: ok}
+        model: level
+        base: 1
+        load: 0
+        noise: 0
+        min: 0
+        surge: -100000
+        role: errors
+      - when: {i: 1, hw.id: "Disk.Bay.3:Enclosure.Internal.0-1:RAID.SL.3-1", hw.state: degraded}
+        model: level
+        base: 0
+        load: 0
+        noise: 0
+        max: 1
+        surge: 100000
+        role: errors
+  # Healthy hardware counts no errors. A DIMM that is going takes correctable
+  # errors by the dozen a minute, a disk a media error or two.
+  hw.errors:
+    entity: error_source
+    model: rate
+    base: 0
+    attrs: {network.io.direction: []}
+    load: 0
+    noise: 0.3
+    role: errors
+    cases:
+      - when: {i: 0, hw.id: DIMM.Socket.B2}
+        surge: 2.5
+      - when: {i: 1, hw.id: "Disk.Bay.3:Enclosure.Internal.0-1:RAID.SL.3-1"}
+        surge: 0.15
+  # Watts per component: what it draws idle, and what the day's work adds at
+  # mean load. The energy counter adds up the power, a joule for every watt
+  # each second. A T4 that is full draws its 70 W.
+  hw.power:
+    entity: powered
+    model: level
+    base: 1
+    plus: 1
+    load: 1
+    noise: 0.03
+    min: 0
+    role: none
+    cases:
+      - {when: {hw.type: cpu}, base: 44, plus: 38}
+      - {when: {hw.type: memory}, base: 0.6, plus: 3}
+      - {when: {hw.type: disk_controller}, base: 0.5, plus: 8.5}
+      - {when: {hw.type: physical_disk}, base: 1, plus: 3.2}
+      - {when: {hw.type: fan}, base: 1.5, plus: 4}
+      - {when: {hw.type: network}, base: 0.3, plus: 4.2}
+      - {when: {hw.type: gpu}, base: 16, plus: 10, role: saturation, max: 70}
+      - {when: {hw.type: tape_drive}, base: 0.2, plus: 5.8}
+  hw.energy: {entity: powered, adds_up: hw.power}
+
+  # ---- the server as a whole ----
+  # At the wall: 401 W at mean load, 262 W of it idle. The components above
+  # are 315 W of that; the rest is the board, the backplane and what the
+  # supply loses.
+  hw.host.power: {model: level, base: 139, plus: 262, attrs: {hw.parent: []}, load: 1, noise: 0.03, min: 0, role: none}
+  hw.host.energy: {adds_up: hw.host.power, attrs: {hw.parent: []}}
+  # The inlet sensor's reading: the room, which the day warms by a degree or
+  # two. The margin is what is left to the inlet's warning threshold
+  # (40 Cel), so it falls as the load rises.
+  hw.host.ambient_temperature: {model: level, base: 2, plus: 21.5, attrs: {hw.parent: []}, load: 1, noise: 0.012, min: 0, role: none}
+  hw.host.heating_margin: {model: level, base: 16.5, attrs: {hw.parent: []}, load: -0.11, noise: 0.012, min: 0, role: none}
+
+  # ---- CPUs: 2.1 GHz nominal, 3.4 GHz with turbo; idle cores clock down ----
+  hw.cpu.speed: {model: level, base: 900000000, plus: 1400000000, load: 1, noise: 0.07, min: 800000000, max: 3400000000, role: none}
+  hw.cpu.speed.limit: {model: constant, value: 3400000000, attrs: {hw.limit_type: [max]}}
+
+  # ---- memory and disks ----
+  hw.memory.size: {model: constant, value: 34359738368}
+  hw.physical_disk.size: {model: constant, value: 1920383410176}
+  hw.physical_disk.endurance_utilization: {model: constant, value: 0.97, spread: 0.01}
+  # The disks went into service together: the same hours on each. None has
+  # reallocated a sector; the one that fails starts to.
+  hw.physical_disk.smart:
+    model: constant
+    value: 1
+    attrs: {hw.physical_disk.smart_attribute: [Reallocated Sectors Count, Power-On Hours, Power Cycle Count]}
+    weights: {hw.physical_disk.smart_attribute: {Reallocated Sectors Count: 0, Power-On Hours: 21400, Power Cycle Count: 14}}
+    growth: 0.00112          # 24 hours a day
+    cases:
+      - when: {i: 1, hw.id: "Disk.Bay.3:Enclosure.Internal.0-1:RAID.SL.3-1", hw.physical_disk.smart_attribute: Reallocated Sectors Count}
+        model: rate
+        base: 0
+        load: 0
+        noise: 0
+        surge: 0.05
+        role: errors
+  # Six 1.92 TB disks in RAID 10. An archive does not fill in an afternoon.
+  hw.logical_disk.limit: {model: constant, value: 5759539617792}
+  hw.logical_disk.usage:
+    model: share
+    by: hw.logical_disk.state
+    total: 5759539617792
+    shares: {used: 0.58}
+    slack: free
+    load: 0
+    noise: 0
+    role: none
+  hw.logical_disk.utilization:
+    model: share
+    by: hw.logical_disk.state
+    total: 1
+    shares: {used: 0.58}
+    slack: free
+    load: 0
+    noise: 0
+    role: none
+
+  # ---- the controller's battery: full, and topping up ----
+  hw.battery.charge: {model: level, base: 0.99, load: 0, noise: 0.004, max: 1, role: none}
+  hw.battery.charge.limit: {model: constant, value: 0.5, attrs: {hw.limit_type: [low.critical]}}
+  hw.battery.time_left:
+    model: level
+    base: 180
+    attrs: {hw.state: [ok], hw.battery.state: [charging]}
+    load: 0
+    noise: 0.12
+    min: 0
+    role: none
+
+  # ---- fans: 28% of full speed (16800 rpm) idle, 35% at mean load ----
+  hw.fan.speed: {model: level, base: 1180, plus: 4700, spread: 0.05, load: 1, noise: 0.02, max: 16800, role: none}
+  hw.fan.speed_ratio: {model: level, base: 0.07024, plus: 0.27976, spread: 0.05, load: 1, noise: 0.02, max: 1, role: none, twin: hw.fan.speed}
+  hw.fan.speed.limit:
+    model: constant
+    value: 1
+    attrs: {hw.limit_type: [low.degraded, low.critical]}
+    weights: {hw.limit_type: {low.degraded: 840, low.critical: 600}}
+
+  # ---- power supplies: 1100 W each, in hot spare mode. The first carries
+  # the server (what it draws at the wall less what the supply loses); the
+  # second sleeps until the first fails. ----
+  hw.power_supply.limit: {model: constant, value: 1100, attrs: {hw.limit_type: [max]}}
+  hw.power_supply.usage:
+    model: level
+    base: 131
+    plus: 244
+    load: 1
+    noise: 0.03
+    min: 0
+    role: none
+    cases:
+      - {when: {hw.id: PSU.Slot.2}, base: 0, plus: 0}
+  hw.power_supply.utilization:
+    model: level
+    base: 0.11909
+    plus: 0.22182
+    load: 1
+    noise: 0.03
+    min: 0
+    max: 1
+    role: none
+    twin: hw.power_supply.usage
+    cases:
+      - {when: {hw.id: PSU.Slot.2}, base: 0, plus: 0}
+
+  # ---- sensors: what each reads idle, and what the day's work adds at mean
+  # load. The inlet reads the room. The limits are the warning and the
+  # failure threshold. ----
+  hw.temperature:
+    model: level
+    base: 16
+    plus: 38
+    load: 1
+    noise: 0.012
+    min: 0
+    role: none
+    cases:
+      - {when: {hw.sensor_location: CPU2}, base: 15, plus: 37}
+      - {when: {hw.sensor_location: Exhaust}, base: 7.5, plus: 31.5}
+      - {when: {hw.sensor_location: Inlet}, base: 2, plus: 21.5}
+  hw.temperature.limit:
+    model: constant
+    value: 1
+    attrs: {hw.limit_type: [high.degraded, high.critical]}
+    weights:
+      hw.sensor_location: {Inlet: 40, Exhaust: 70, CPU1: 90, CPU2: 90}
+      hw.limit_type: {high.degraded: 1, high.critical: 1.1}
+  hw.voltage:
+    model: level
+    base: 1
+    weights: {hw.name: {System Board 12V: 12.08, System Board 5V: 5.03, System Board 3.3V: 3.32}}
+    load: 0
+    noise: 0.002
+    min: 0
+    role: none
+  hw.voltage.nominal:
+    model: constant
+    value: 1
+    weights: {hw.name: {System Board 12V: 12, System Board 5V: 5, System Board 3.3V: 3.3}}
+  hw.voltage.limit:
+    model: constant
+    value: 1
+    attrs: {hw.limit_type: [low.critical, high.critical]}
+    weights:
+      hw.name: {System Board 12V: 12, System Board 5V: 5, System Board 3.3V: 3.3}
+      hw.limit_type: {low.critical: 0.9, high.critical: 1.1}
+
+  # ---- network ports ----
+  hw.network.up:
+    model: constant
+    value: 1
+    weights: {hw.id: {NIC.Embedded.2-1-1: 0}}
+  hw.network.bandwidth.limit:
+    model: constant
+    value: 1
+    weights: {hw.id: {NIC.Integrated.1-1-1: 3125000000, NIC.Integrated.1-2-1: 3125000000, NIC.Embedded.1-1-1: 125000000, NIC.Embedded.2-1-1: 0}}
+  hw.network.bandwidth.utilization:
+    model: level
+    base: 1
+    weights: {hw.id: {NIC.Integrated.1-1-1: 0.002, NIC.Integrated.1-2-1: 0.0015, NIC.Embedded.1-1-1: 0.00056, NIC.Embedded.2-1-1: 0}}
+    load: 0.5
+    noise: 0.15
+    max: 1
+    role: none
+  # Packets a second by port and direction, and the bytes they carry: a
+  # thousand a packet on average, between acknowledgements and full frames
+  # of video.
+  hw.network.packets:
+    model: rate
+    base: 1
+    weights:
+      hw.id: {NIC.Integrated.1-1-1: 6200, NIC.Integrated.1-2-1: 4700, NIC.Embedded.1-1-1: 180, NIC.Embedded.2-1-1: 0}
+      network.io.direction: {receive: 1, transmit: 0.7}
+    load: 0.5
+    noise: 0.1
+    role: none
+  hw.network.io:
+    model: rate
+    base: 1
+    each: 1000
+    sigma: 0.7
+    twin: hw.network.packets
+    weights:
+      hw.id: {NIC.Integrated.1-1-1: 6200, NIC.Integrated.1-2-1: 4700, NIC.Embedded.1-1-1: 180, NIC.Embedded.2-1-1: 0}
+      network.io.direction: {receive: 1, transmit: 0.7}
+    load: 0.5
+    noise: 0.1
+    role: none
+
+  # ---- the T4: 15360 MiB, mostly decoding and encoding video. It is the
+  # one thing here that fills: work queues on it when the server is
+  # saturated. ----
+  hw.gpu.memory.limit: {model: constant, value: 16106127360}
+  hw.gpu.memory.usage: {model: ratio, base: 2576980377.6, max: 16106127360, load: 0.3, noise: 0.04, role: saturation}
+  hw.gpu.memory.utilization: {model: ratio, base: 0.16, max: 1, load: 0.3, noise: 0.04, role: saturation, twin: hw.gpu.memory.usage}
+  hw.gpu.utilization:
+    model: ratio
+    base: 1
+    max: 1
+    weights: {hw.gpu.task: {general: 0.21, decoder: 0.14, encoder: 0.09}}
+    load: 0.6
+    noise: 0.15
+    role: saturation
+  hw.gpu.io:
+    model: rate
+    base: 1
+    weights: {network.io.direction: {receive: 28000000, transmit: 9000000}}
+    load: 0.6
+    noise: 0.1
+    role: none
+
+  # ---- the tape drive: a handful of cartridges a day ----
+  hw.tape_drive.operations:
+    model: rate
+    base: 0.00012
+    weights: {hw.tape_drive.operation_type: {mount: 1, unmount: 1, clean: 0.01}}
+    load: 0
+    noise: 0
+    role: none

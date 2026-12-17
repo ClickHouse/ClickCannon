@@ -1,0 +1,1521 @@
+# Microsoft SQL Server, as the collector's sqlserver receiver reports it
+# (performance counters and its direct-connection queries), plus the server's
+# ERRORLOG and the receiver's five events.
+#
+# The instance is SQL Server 2022 on Linux, which is what the simulated node
+# is: files under /var/opt/mssql/data, one disk prefix "/", times in UTC. It
+# has the default memory limit (80% of the host) and max server memory set to
+# 62.5% of the host, eight tempdb data files (one per CPU), and it is the
+# primary of availability group ag1 with one synchronous secondary,
+# sqlserver-1.
+#
+# The databases, tables, statements and login are the ones the simulated
+# services use, so the metrics, the query samples and the top queries line up
+# with the db spans in the traces. The services only read (point SELECTs on
+# dbo.Users and dbo.Addresses), and their statements take milliseconds, in
+# an incident too, as their spans do. What writes is outside them and small:
+# three SQL Server Agent jobs (the procedures of db.server.top_procedure) and
+# crm-sync, an integration that copies tiers and addresses from the CRM. It
+# runs a few workers under a login of its own from a host outside the
+# cluster, and it keeps a transaction open while it talks to the CRM. That
+# is where the log flushes, the lock waits, the session that blocks others
+# while it sits idle and the deadlocks come from.
+#
+# Rates are per statement the services run (`per: calls`) where the traffic
+# drives them; sizes and limits are constants; the system databases, the
+# jobs and the monitoring go on whatever the traffic.
+#
+# An incident shows in three ways, each with its own signs:
+#   saturation  crm-sync's workers, and the tier refresh job with them,
+#               queue behind one of its sessions that sits on an open
+#               transaction (sessions blocked, lock waits and their time,
+#               the jobs' lock timeouts, the query samples);
+#               the processors are busy and the buffer pool is short of
+#               memory (page life expectancy, hit ratio, page reads, free
+#               list stalls, memory grants and error 8645);
+#   latency     storage is slow and at times stalls: the time spent in file
+#               I/O and log flushes, error 833 and slow checkpoints;
+#   errors      calls fail: deadlock victims (a quarter of them), cancelled
+#               queries (attentions), sessions lost in a connection reset,
+#               failed logins, and the secondary replica dropping out.
+unit: sqlserver
+
+entities:
+  # One resource per database, as the receiver reports the Databases
+  # performance object: the services' databases and the system ones.
+  database:
+    attrs:
+      sqlserver.database.name: {topology: namespaces, default: [Accounts], also: [master, tempdb, model, msdb]}
+  # What the receiver only reports for user databases.
+  userdb:
+    attrs:
+      sqlserver.database.name: {topology: namespaces, default: [Accounts]}
+  # Two indexes a table: the clustered primary key (1) and one nonclustered
+  # index (2). LoginHistory and RefreshTokens are the tables the jobs work on.
+  index:
+    in: userdb
+    point: true
+    attrs:
+      sqlserver.schema.name: [dbo]
+      sqlserver.object.name:
+        topology: collections
+        default: [Users, Addresses]
+        also: [LoginHistory, RefreshTokens]
+      sqlserver.index.id: [1, 2]
+  # sys.dm_os_wait_stats is read once, in master.
+  master:
+    attrs:
+      sqlserver.database.name: [master]
+  # The files of every database, each under its own database's resource. A
+  # file's names and type belong together and to one database, so they are
+  # listed as rows; `file` then turns the row's database into the resource
+  # attribute. user_database and of_database only tie the rows together: no
+  # metric has them, so they are never reported.
+  fileset:
+    point: true
+    attrs:
+      user_database: {topology: namespaces, default: [Accounts]}
+  filespec:
+    in: fileset
+    point: true
+    rows:
+      - {of_database: "{user_database}", physical_filename: "/var/opt/mssql/data/{user_database}.mdf", logical_filename: "{user_database}", file_type: ROWS}
+      - {of_database: "{user_database}", physical_filename: "/var/opt/mssql/data/{user_database}_log.ldf", logical_filename: "{user_database}_log", file_type: LOG}
+      - {of_database: master, physical_filename: /var/opt/mssql/data/master.mdf, logical_filename: master, file_type: ROWS}
+      - {of_database: master, physical_filename: /var/opt/mssql/data/mastlog.ldf, logical_filename: mastlog, file_type: LOG}
+      - {of_database: tempdb, physical_filename: /var/opt/mssql/data/tempdb.mdf, logical_filename: tempdev, file_type: ROWS}
+      - {of_database: tempdb, physical_filename: /var/opt/mssql/data/tempdb2.ndf, logical_filename: tempdev2, file_type: ROWS}
+      - {of_database: tempdb, physical_filename: /var/opt/mssql/data/tempdb3.ndf, logical_filename: tempdev3, file_type: ROWS}
+      - {of_database: tempdb, physical_filename: /var/opt/mssql/data/tempdb4.ndf, logical_filename: tempdev4, file_type: ROWS}
+      - {of_database: tempdb, physical_filename: /var/opt/mssql/data/tempdb5.ndf, logical_filename: tempdev5, file_type: ROWS}
+      - {of_database: tempdb, physical_filename: /var/opt/mssql/data/tempdb6.ndf, logical_filename: tempdev6, file_type: ROWS}
+      - {of_database: tempdb, physical_filename: /var/opt/mssql/data/tempdb7.ndf, logical_filename: tempdev7, file_type: ROWS}
+      - {of_database: tempdb, physical_filename: /var/opt/mssql/data/tempdb8.ndf, logical_filename: tempdev8, file_type: ROWS}
+      - {of_database: tempdb, physical_filename: /var/opt/mssql/data/templog.ldf, logical_filename: templog, file_type: LOG}
+      - {of_database: model, physical_filename: /var/opt/mssql/data/model.mdf, logical_filename: modeldev, file_type: ROWS}
+      - {of_database: model, physical_filename: /var/opt/mssql/data/modellog.ldf, logical_filename: modellog, file_type: LOG}
+      - {of_database: msdb, physical_filename: /var/opt/mssql/data/MSDBData.mdf, logical_filename: MSDBData, file_type: ROWS}
+      - {of_database: msdb, physical_filename: /var/opt/mssql/data/MSDBLog.ldf, logical_filename: MSDBLog, file_type: LOG}
+  file:
+    in: filespec
+    attrs:
+      sqlserver.database.name: ["{of_database}"]
+
+dimensions:
+  db.namespace: ["{sqlserver.database.name}"]
+  sqlserver.availability_group.name: [ag1]
+  sqlserver.replica.name: [sqlserver-1]
+  # One NUMA node, so the Buffer Node counter repeats the Buffer Manager's.
+  performance_counter.object_name: ["SQLServer:Buffer Manager", "SQLServer:Buffer Node"]
+  sqlserver.file.path.prefix: ["/"]
+  sqlserver.workload_group.name: [default, internal]
+  sqlserver.resource_pool.name: [default, internal]
+
+# Every metric below says what it is. `role: none` and the two zero limits
+# keep the generator from adding a role or a clamp of its own guessing.
+defaults:
+  entity: instance
+  role: none
+  min: 0
+  max: 0
+
+metrics:
+  # ---- SQL Statistics. A call is one statement of the services: one batch.
+  # The `plus` is what goes on whatever they do: the jobs, crm-sync and the
+  # monitoring, whose ad hoc queries are also the compilations (the services'
+  # own statements are parameterized and stay in the plan cache). An attention
+  # is a client that gave up on its query; of the calls an incident fails,
+  # four in ten end that way.
+  sqlserver.batch.request.rate: {model: level, base: 1, per: calls, plus: 0.12, load: 1, noise: 0.1}
+  sqlserver.batch.sql_compilation.rate: {model: level, base: 0.004, per: calls, plus: 0.024, load: 1, noise: 0.25}
+  sqlserver.batch.sql_recompilation.rate: {model: level, base: 0.0003, per: calls, plus: 0.0018, load: 1, noise: 0.25}
+  sqlserver.recompilation.ratio: {model: level, base: 7.5, load: 0, noise: 0.2, max: 100}     # recompilations / compilations
+  sqlserver.attention.rate: {model: level, base: 0.0008, per: calls, load: 1, noise: 0.25, role: errors, surge: 0.4}
+  sqlserver.parameterization.rate:      # attempts = failed + safe + unsafe, at every instant
+    model: level
+    base: 0.02
+    per: calls
+    load: 1
+    noise: 0
+    weights: {sqlserver.parameterization.result: {auto_attempted: 1, failed: 0.6, safe: 0.3, unsafe: 0.1, forced: 0}}
+  sqlserver.plan.execution.rate: {model: constant, value: 0}      # no plan guides
+  # Errors raised to clients. Of the calls an incident fails, a quarter are
+  # deadlock victims and 15% failed logins (both user errors), and a fifth
+  # lose their session (severity 20, which kills the connection): the 1205,
+  # 18456 and 18056 lines of the ERRORLOG.
+  sqlserver.error.rate:
+    model: level
+    base: 0.02
+    per: calls
+    load: 1
+    noise: 0.25
+    weights: {sqlserver.error.category: {info: 1, user: 0.1, db_offline: 0, kill_connection: 0}}
+    cases:
+      - when: {sqlserver.error.category: user}
+        role: errors
+        surge: 0.4
+      - when: {sqlserver.error.category: kill_connection}
+        base: 0.00006
+        role: errors
+        surge: 0.2
+
+  # ---- General Statistics. The services keep a small connection pool and
+  # recycle its connections every five minutes, and crm-sync connects for
+  # every run, so there are a few logins a minute; nearly every statement
+  # starts with a connection reset. When statements queue the pools hold a
+  # few more connections. Blocked processes: see Locks.
+  sqlserver.user.connection.count: {model: ratio, base: 14, max: 24, load: 0.2, noise: 0.08, min: 9, role: saturation}
+  sqlserver.login.rate: {model: level, base: 0.027, load: 0.5, noise: 0.25}
+  sqlserver.logout.rate: {model: level, base: 0.027, load: 0.5, noise: 0.25}
+  sqlserver.connection.reset.rate: {model: level, base: 0.96, per: calls, load: 1, noise: 0.1}
+  sqlserver.processes.blocked: {model: level, base: 0.0013, load: 0, noise: 0.25, role: saturation, surge: 4.1}
+  sqlserver.table.count:                # the Active Temp Tables counter
+    model: level
+    base: 3
+    load: 0.3
+    noise: 0.25
+    rows:
+      - {table.state: active, table.status: temporary}
+
+  # ---- Locks. A read-committed point SELECT asks for half a dozen locks and
+  # does not wait. Those that wait are the writers, crm-sync's workers behind
+  # one another, whatever the services' traffic: at rest two or three times
+  # an hour, for the two seconds or so a transaction of crm-sync is open
+  # while the CRM answers. When the server is saturated those transactions
+  # stay open for many seconds and the other workers queue behind them: a
+  # wait every two seconds that lasts six or seven, which is three sessions
+  # blocked at any moment. Waits a second x seconds a wait = sessions blocked
+  # = lock wait time a second, at rest and in an incident; the query samples
+  # show the same sessions.
+  sqlserver.lock.request.rate: {model: level, base: 9, per: calls, plus: 1.5, load: 1, noise: 0.1}
+  sqlserver.lock.wait.rate: {model: level, base: 0.00066, load: 0, noise: 0.25, role: saturation, surge: 0.603}
+  sqlserver.lock.wait_time.avg: {model: ratio, base: 2000, max: 8000, load: 0, noise: 0.25, role: saturation}     # ms
+  sqlserver.lock.wait_time.total:       # seconds: two for each wait
+    model: rate
+    base: 0.00066
+    load: 0
+    noise: 0.15
+    each: 2
+    sigma: 0.4
+    role: saturation
+    surge: 2.06                 # 3.3 seconds of waiting a second at saturation 0.8
+  # The count goes up in the minute the time does, by one wait for its two
+  # seconds. In an incident a wait lasts 6.6 s and `each` stays 2: the
+  # time's surge is 3.3 times the count's.
+  sqlserver.lock.wait.count:
+    model: rate
+    twin: sqlserver.lock.wait_time.total
+    base: 0.00066
+    load: 0
+    noise: 0.15
+    role: saturation
+    surge: 0.625                # a wait every two seconds at saturation 0.8
+    cases:
+      - when: {sqlserver.workload_group.name: internal}      # system tasks do not queue behind crm-sync
+        base: 0.00005
+        role: none
+        surge: 0
+  sqlserver.lock.timeout.rate:          # nearly all are background tasks that ask with a timeout of zero
+    model: level
+    base: 0.03
+    load: 0.3
+    noise: 0.25
+    weights: {sqlserver.lock.timeout.type: {all: 1, nonzero: 0.0012}}
+    cases:
+      - when: {sqlserver.lock.timeout.type: nonzero}      # a job that gave up after its LOCK_TIMEOUT: error 1222
+        role: saturation
+        surge: 0.0021
+  # A deadlock or two a day; in an incident a quarter of the failing calls:
+  # the services' read of an address against crm-sync's change of it.
+  sqlserver.deadlock.rate: {model: level, base: 0.00003, per: calls, load: 1, noise: 0.25, role: errors, surge: 0.25}
+  sqlserver.lock.escalation.rate: {model: level, base: 0.0002, per: calls, load: 1, noise: 0.25}
+  sqlserver.lock.block.count:
+    model: constant
+    value: 1
+    weights: {sqlserver.lock.block.type: {allocated: 5000, owner_allocated: 5550, blocks: 48, owner: 54}}
+  sqlserver.lock.memory: {model: constant, value: 1146880}      # 1120 KB
+
+  # ---- Latches. Superlatches only exist with 32 or more processors. A
+  # saturated server has tasks queueing for tempdb's allocation pages (below):
+  # seven latch waits a second of some 30 ms, in place of one every few
+  # seconds of 1.2 ms.
+  sqlserver.latch.wait.rate: {model: level, base: 0.4, per: calls, load: 1, noise: 0.2, role: saturation}
+  sqlserver.latch.wait_time.avg: {model: level, base: 0.0012, load: 0, noise: 0.25, role: saturation}
+  sqlserver.latch.wait_time.total:      # seconds: 0.4 waits a call of 1.2 ms
+    model: rate
+    base: 0.4
+    per: calls
+    load: 1
+    noise: 0.2
+    each: 0.0012
+    sigma: 0.6
+    role: saturation
+    surge: 345                  # 0.22 seconds of waiting a second at saturation 0.8
+  sqlserver.latch.superlatch.*: {model: constant, value: 0}
+
+  # ---- Access Methods. Users is read by a seek on its primary key (a probe),
+  # Addresses by a range seek on IX_Addresses_UserId and a key lookup.
+  sqlserver.access.scan.rate:
+    model: level
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.12
+    weights: {sqlserver.access.scan.type: {probe: 1.3, range: 0.7, free_space: 0.02}}
+  sqlserver.database.full_scan.rate: {model: level, base: 0.25, per: calls, load: 0.6, noise: 0.2}
+  sqlserver.index.search.rate: {model: level, base: 6, per: calls, load: 1, noise: 0.1}
+  sqlserver.page.split.rate: {model: level, base: 0.01, per: calls, load: 1, noise: 0.25}
+  sqlserver.page.allocation.rate:
+    model: level
+    base: 0.06
+    per: calls
+    load: 1
+    noise: 0.25
+    weights: {sqlserver.page.allocation.type: {allocated: 1, deallocated: 0.9, mixed: 0.1}}
+  sqlserver.extent.operation.rate:
+    model: level
+    base: 0.007
+    per: calls
+    load: 1
+    noise: 0.25
+    weights: {sqlserver.extent.operation.type: {allocated: 1, deallocated: 0.9}}
+  sqlserver.ghost_record.skipped.rate: {model: level, base: 0.02, per: calls, load: 1, noise: 0.25}
+  sqlserver.scan_point.revalidation.rate: {model: level, base: 0.004, per: calls, load: 1, noise: 0.25}
+  sqlserver.page.compression.rate: {model: constant, value: 0}      # no compressed tables
+  sqlserver.worktable.cache.hit_ratio: {model: level, base: 0.97, load: 0, noise: 0.01, min: 0.9, max: 1}
+
+  # ---- Buffer Manager. The hot pages are all in memory: 0.032 pages read
+  # from disk for every 40 looked up is a hit ratio of 99.92%, and a page
+  # stays half a day. A saturated server is short of memory: pages are read
+  # back from disk (0.85 a statement, a hit ratio of 98%), the page life
+  # expectancy collapses, the lazy writer works and requests stall waiting
+  # for a free page. The page reads and writes are the data-file operations
+  # of sqlserver.database.operations, two 8 KiB pages each.
+  sqlserver.page.lookup.rate: {model: level, base: 40, per: calls, plus: 5, load: 1, noise: 0.1}
+  sqlserver.page.operation.rate:
+    model: level
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.25
+    weights: {type: {read: 0.032, write: 0.107}}
+    cases:
+      - when: {type: read}
+        role: saturation
+  sqlserver.page.read_ahead.rate: {model: level, base: 0.012, per: calls, load: 1, noise: 0.25}
+  sqlserver.page.checkpoint.flush.rate: {model: level, base: 0.09, per: calls, load: 1, noise: 0.25}
+  sqlserver.page.lazy_write.rate: {model: level, base: 0.002, per: calls, load: 1, noise: 0.25, role: saturation}
+  sqlserver.page.buffer_cache.free_list.stalls.rate: {model: level, base: 0, noise: 0.25, role: saturation, surge: 0.4}
+  sqlserver.page.buffer_cache.hit_ratio: {model: level, base: 99.92, load: 0, noise: 0.0003, min: 90, max: 100, role: saturation, surge: -2}
+  # Longer when it is quiet. No noise: both counters are one number.
+  sqlserver.page.life_expectancy: {model: level, base: 43200, load: -0.15, noise: 0, min: 300, role: saturation, surge: -50000}
+
+  # ---- Memory. On the default node (32 GiB): a limit of 25.6 GiB, max server
+  # memory 20 GiB, and the buffer pool long since grown to it, so total equals
+  # target and nothing moves, in an incident either: what gives is what the
+  # Buffer Manager reports, and queries that need a memory grant wait for one.
+  # The fractions are whole MiB on that node.
+  sqlserver.host.memory.limit: {model: constant, value: 0.7998046875, per: memory}
+  sqlserver.host.memory.usage:
+    model: share
+    by: system.memory.state
+    total: 0.7998046875
+    per: memory
+    shares: {used: 0.84}
+    slack: free
+    load: 0
+    noise: 0.004
+  sqlserver.memory.area:
+    model: constant
+    value: 1
+    per: memory
+    weights:
+      memory.pool:
+        target: 0.625
+        total: 0.625
+        max_workspace: 0.455078125
+        sql_cache: 0.0029296875
+        connection: 0.0000705718994140625
+        optimizer: 0.00004005432128906
+        granted_workspace: 0.000030517578125
+  sqlserver.memory.page.count:          # 8 KiB pages: 19.5 GiB wanted, 17.5 GiB of data, 176 MiB of plans
+    model: constant
+    value: 0.0001220703125
+    per: memory
+    attrs: {page.pool: [cache, target, database]}
+    weights: {page.pool: {target: 0.609375, database: 0.546875, cache: 0.00537109375}}
+  sqlserver.memory.usage:               # KiB, by resource pool
+    model: constant
+    value: 0.0009765625
+    per: memory
+    weights: {sqlserver.resource_pool.name: {internal: 0.60546875, default: 0.013671875}}
+  sqlserver.memory.cache.object.count:
+    model: level
+    base: 1
+    load: 0.1
+    noise: 0.03
+    weights: {cache.state: {total: 2400, in_use: 14}}
+  sqlserver.memory.grants.pending.count: {model: level, base: 0, noise: 0.25, role: saturation, surge: 1.2}
+
+  # ---- Cursors (only SQL Server Agent uses any), and what is not used at
+  # all: CLR, Service Broker activation, external scripts, I/O governance.
+  sqlserver.cursor.count:
+    model: level
+    base: 1
+    load: 0.2
+    noise: 0.15
+    weights: {cursor.state: {active: 0.4, cached: 7}}
+  sqlserver.cursor.memory.usage: {model: constant, value: 131072}
+  sqlserver.cursor.plan.count: {model: level, base: 3, load: 0, noise: 0.1}
+  sqlserver.cursor.request.rate: {model: level, base: 0.012, load: 0.3, noise: 0.25}
+  sqlserver.clr.execution.time: {model: rate, base: 0}
+  sqlserver.task.*: {model: constant, value: 0}
+  sqlserver.stored_procedure.invocation.rate: {model: constant, value: 0}
+  sqlserver.database.execution.errors: {model: constant, value: 0}
+  sqlserver.resource_pool.disk.throttled.*: {model: constant, value: 0}
+
+  # ---- The host and the scheduler. 576 worker threads is the default
+  # maximum for eight 64-bit processors; active and available add up to it,
+  # in an incident too (nine more at work at saturation 0.8). Then tasks also
+  # queue for a processor, and a request or two for a worker of its scheduler.
+  sqlserver.computer.uptime: {model: uptime}
+  sqlserver.cpu.count: {model: constant, value: 1, per: cpu}
+  sqlserver.cpu.utilization: {model: ratio, base: 0.16, load: 0.6, noise: 0.1, role: saturation}
+  sqlserver.worker.thread.count:
+    model: level
+    base: 1
+    load: 0
+    noise: 0
+    weights: {worker.state: {maximum: 576, active: 62, available: 514, waiting_for_cpu: 0.02}}
+    cases:
+      - when: {worker.state: active}
+        model: ratio
+        base: 62
+        max: 75
+        role: saturation
+      - when: {worker.state: available}
+        role: saturation
+        surge: -10.75
+      - when: {worker.state: waiting_for_cpu}
+        noise: 0.25
+        role: saturation
+        surge: 4.3
+  sqlserver.worker.request.count: {model: level, base: 0, noise: 0.25, role: saturation, surge: 1.5}
+  sqlserver.thread_pool.task.count:
+    model: level
+    base: 1
+    load: 0.1
+    noise: 0.03
+    weights: {sqlserver.thread_pool.task.state: {current: 58, waiting_for_threadpool: 0}}
+
+  # ---- Disk, for the whole instance: the sums of the per-file numbers
+  # below. Operations are what the user database's files see for every call
+  # (0.08 writes, 0.0196 reads) plus what the system databases' files see all
+  # the time; bytes are so many for each operation, on average what the files
+  # below make it. Reads rise with the page reads of a saturated server.
+  sqlserver.disk.operations:
+    model: rate
+    base: 0.08
+    per: calls
+    plus: 0.0568
+    load: 1
+    noise: 0.1
+    cases:
+      - &disk_reads
+        when: {disk.io.direction: read}
+        base: 0.0196
+        plus: 0.0045
+        role: saturation
+        surge: 0.36
+  sqlserver.disk.io:
+    model: rate
+    twin: sqlserver.disk.operations
+    base: 0.08
+    per: calls
+    plus: 0.0568
+    load: 1
+    noise: 0.1
+    cases:
+      - {<<: *disk_reads, each: 16384, sigma: 0.25}
+      - when: {disk.io.direction: write}
+        each: 8320
+        sigma: 0.6
+  sqlserver.resource_pool.disk.operations:
+    model: level
+    base: 0.08
+    per: calls
+    plus: 0.0568
+    load: 1
+    noise: 0.25
+    cases:
+      - when: {direction: read}
+        base: 0.0196
+        plus: 0
+        role: saturation
+
+  # ---- tempdb: eight data files of 1 GiB and a log of 2 GiB, nearly empty.
+  # The version store is small: triggers and online index rebuilds. On a
+  # saturated server a task now and then waits for an allocation page.
+  sqlserver.tempdb.file.size:
+    model: constant
+    value: 1073741824
+    rows:
+      - {file_type: data, sqlserver.tempdb.file.id: 1}
+      - {file_type: log, sqlserver.tempdb.file.id: 2}
+      - {file_type: data, sqlserver.tempdb.file.id: 3}
+      - {file_type: data, sqlserver.tempdb.file.id: 4}
+      - {file_type: data, sqlserver.tempdb.file.id: 5}
+      - {file_type: data, sqlserver.tempdb.file.id: 6}
+      - {file_type: data, sqlserver.tempdb.file.id: 7}
+      - {file_type: data, sqlserver.tempdb.file.id: 8}
+      - {file_type: data, sqlserver.tempdb.file.id: 9}
+    weights: {file_type: {data: 1, log: 2}}
+  sqlserver.database.tempdb.space:      # KiB; the states add up to the data files
+    model: share
+    by: tempdb.state
+    total: 8388608
+    shares: {user_objects: 0.0021, internal_objects: 0.0034, version_store: 0.0004, mixed_extents: 0.0008}
+    slack: free
+    load: 0.3
+    noise: 0.05
+  sqlserver.database.tempdb.version_store.size: {model: level, base: 3355, load: 0.3, noise: 0.05}
+  sqlserver.database.tempdb.version_store.generation.rate: {model: level, base: 14, per: calls, load: 1, noise: 0.25}
+  sqlserver.database.tempdb.version_store.cleanup.rate: {model: level, base: 14, per: calls, load: 1, noise: 0.25}
+  sqlserver.tempdb.allocation.waiters.count:
+    model: level
+    base: 0
+    noise: 0.25
+    role: saturation
+    surge: 0.15
+    weights: {sqlserver.tempdb.allocation.page_type: {pfs: 1, gam: 0.45, sgam: 0.3, other: 0.15}}
+
+  # ---- Per database (the Databases object). In the user database one
+  # statement is one transaction; about one in twenty-five transactions
+  # writes, and each of those waits for one log flush of about 2 KB. The
+  # databases share the calls, the user database with five sixths of the
+  # weight, so 1.2 a call is one for every statement.
+  # The system databases do not follow the traffic: they have `per: none`,
+  # and their weight times the rule's base is what they do in a second
+  # (master and msdb the jobs' bookkeeping, tempdb the work tables).
+  sqlserver.database.count:             # Accounts and the four system databases
+    model: constant
+    value: 5
+    weights: {database.status: {online: 1, restoring: 0, recovering: 0, pending_recovery: 0, suspect: 0, offline: 0}}
+  sqlserver.transaction.rate:
+    entity: database
+    model: level
+    base: 1.2
+    per: calls
+    plus: 0.05
+    load: 1
+    noise: 0.1
+    weights: {sqlserver.database.name: {master: 0.09, tempdb: 0.46, msdb: 0.075, model: 0.0017}}
+    cases:
+      - &steady
+        when: {sqlserver.database.name: [master, model, msdb, tempdb]}
+        per: none
+        plus: 0
+        load: 0
+  sqlserver.transaction.write.rate:
+    entity: database
+    model: level
+    base: 0.048
+    per: calls
+    load: 1
+    noise: 0.25
+    weights: {sqlserver.database.name: {master: 0.0104, tempdb: 2.5, msdb: 0.42, model: 0}}
+    cases: [*steady]
+  sqlserver.transaction_log.flush.rate:
+    entity: database
+    model: level
+    base: 0.054
+    per: calls
+    load: 1
+    noise: 0.25
+    weights: {sqlserver.database.name: {master: 0.0093, tempdb: 0.37, msdb: 0.37, model: 0}}
+    cases: [*steady]
+  sqlserver.transaction_log.flush.wait.rate:
+    entity: database
+    model: level
+    base: 0.048
+    per: calls
+    load: 1
+    noise: 0.25
+    weights: {sqlserver.database.name: {master: 0.0104, tempdb: 0, msdb: 0.42, model: 0}}
+    cases: [*steady]
+  sqlserver.transaction_log.flush.data.rate:
+    entity: database
+    model: level
+    base: 100
+    per: calls
+    load: 1
+    noise: 0.25
+    weights: {sqlserver.database.name: {master: 0.01, tempdb: 1.6, msdb: 0.4, model: 0}}
+    cases: [*steady]
+  sqlserver.transaction_log.growth.count: {entity: database, model: rate, base: 0}      # the logs are pre-sized
+  sqlserver.transaction_log.shrink.count: {entity: database, model: rate, base: 0}
+  sqlserver.transaction_log.usage:      # per cent; the system databases' logs hardly change
+    entity: database
+    model: level
+    base: 14
+    load: 0.2
+    noise: 0.08
+    min: 1
+    max: 96
+    weights: {sqlserver.database.name: {master: 1.93, tempdb: 1.29, msdb: 0.64, model: 0.79}}
+    cases:
+      - when: {sqlserver.database.name: [master, model, msdb, tempdb]}
+        load: 0
+        noise: 0.01
+  # One or two transactions open in the user database, and with a queue of
+  # blocked sessions each of them and the one they wait for.
+  sqlserver.database.transactions.active:
+    entity: database
+    model: ratio
+    base: 1.4
+    max: 7
+    load: 0.3
+    noise: 0.25
+    role: saturation
+    weights: {sqlserver.database.name: {master: 0, tempdb: 1.8, msdb: 0.14, model: 0}}
+    cases:
+      - when: {sqlserver.database.name: [master, model, msdb, tempdb]}
+        model: level
+        load: 0
+        role: none
+  sqlserver.database.backup_or_restore.rate: {entity: database, model: constant, value: 0}      # zero except while a backup runs
+  sqlserver.database.file.size:         # 48 GiB of data, three quarters full, and an 8 GiB log
+    entity: userdb
+    model: constant
+    value: 1073741824
+    attrs: {file_type: [ROWS, LOG]}
+    weights: {file_type: {ROWS: 48, LOG: 8}}
+  # The age of the oldest open transaction: about a second, and with a queue
+  # behind crm-sync that of the transaction it keeps open, half a minute.
+  sqlserver.transaction.longest_running_time: {entity: userdb, model: level, base: 1.1, load: 0.3, noise: 0.25, role: saturation}
+
+  # ---- The availability group, seen from the primary: the secondary keeps up.
+  sqlserver.availability_group.database_replica.queue.rate:
+    entity: userdb
+    model: level
+    base: 1024
+    load: 0
+    noise: 0.04
+    weights: {sqlserver.availability_group.queue.type: {log_send: 4100, redo: 9600}}
+  sqlserver.availability_group.database_replica.queue.size:
+    entity: userdb
+    model: level
+    base: 1024
+    load: 0.5
+    noise: 0.25
+    role: saturation
+    weights: {sqlserver.availability_group.queue.type: {log_send: 3, redo: 28}}
+  sqlserver.availability_group.database_replica.secondary_lag: {entity: userdb, model: level, base: 0.4, load: 0.3, noise: 0.25, role: latency}
+  sqlserver.replica.data.rate:
+    model: level
+    base: 1
+    per: calls
+    load: 0.8
+    noise: 0.2
+    weights: {replica.direction: {transmit: 240, receive: 60}}
+  sqlserver.transaction.mirror_write.rate: {model: level, base: 0.04, per: calls, load: 1, noise: 0.25}
+  sqlserver.transaction.delay: {model: level, base: 0.05, per: calls, load: 1, noise: 0.25, role: latency}     # 0.04 commits waiting 1.2 ms
+
+  # ---- Indexes. Pages are 8 KiB, so size is pages x 8192; a nonclustered
+  # index is a tenth of its table; both indexes of a table have its rows.
+  sqlserver.index.page.count:
+    entity: index
+    model: constant
+    value: 100000
+    weights: &index_pages
+      sqlserver.object.name: {Users: 0.96, Addresses: 0.53, LoginHistory: 41.5, RefreshTokens: 0.84}
+      sqlserver.index.id: {"1": 1, "2": 0.1}
+  sqlserver.index.size:
+    entity: index
+    model: constant
+    value: 819200000
+    weights: *index_pages
+  sqlserver.index.record.count:
+    entity: index
+    model: constant
+    value: 1000000
+    growth: 0.00003
+    weights:
+      sqlserver.object.name: {Users: 1.62, Addresses: 2.14, LoginHistory: 78, RefreshTokens: 3.1}
+  sqlserver.index.fragmentation:
+    entity: index
+    model: level
+    base: 5
+    spread: 0.4
+    load: 0
+    noise: 0.01
+    max: 60
+    weights: {sqlserver.index.id: {"1": 0.3, "2": 4}}
+  sqlserver.index.page.utilization:
+    entity: index
+    model: level
+    base: 90
+    spread: 0.03
+    load: 0
+    noise: 0.002
+    max: 99.6
+    weights: {sqlserver.index.id: {"1": 1.03, "2": 0.82}}
+
+  # ---- Files (sys.dm_io_virtual_file_stats). Seventeen files share the
+  # calls, hence the 17: the weights of the user database's two files are
+  # then operations for every statement, 0.035 writes of two pages to the
+  # data file and 0.045 log flushes of 2 KB. Its data file is read 0.016
+  # times a statement, two pages at a time, and far more when the buffer
+  # pool is short of memory (the page reads above).
+  # The system databases' files are written whatever the traffic: their
+  # weight is writes a second, and they are read a twelfth as often.
+  # Bytes and seconds come with the operations: so many for each one, and
+  # nothing when there was none. Storage that is slow makes every operation
+  # take longer, and now and then stalls a write to the user database for
+  # many seconds (errors 833 and the slow checkpoints of the ERRORLOG).
+  sqlserver.database.operations:
+    entity: file
+    model: rate
+    base: 17
+    per: calls
+    load: 1
+    noise: 0.05
+    weights: &file_operations
+      file_type: {ROWS: 0.035, LOG: 0.045}
+      direction: {write: 1, read: 0.08}
+      logical_filename:
+        master: 0.0003
+        mastlog: 0.0005
+        tempdev: 0.0015
+        tempdev2: 0.0015
+        tempdev3: 0.0015
+        tempdev4: 0.0015
+        tempdev5: 0.0015
+        tempdev6: 0.0015
+        tempdev7: 0.0015
+        tempdev8: 0.0015
+        templog: 0.02
+        modeldev: 0.00001
+        modellog: 0.00001
+        MSDBData: 0.004
+        MSDBLog: 0.02
+    cases:
+      - &data_reads
+        when: {file_type: ROWS, direction: read}
+        base: 0.272                 # 17 x 0.016
+        role: saturation
+        surge: 6.1
+      - &system_files               # after the others: it overrides them for the system databases
+        when: {sqlserver.database.name: [master, model, msdb, tempdb], file_type: [ROWS, LOG]}
+        per: none
+        load: 0
+        base: 1
+        role: none
+        surge: 0
+  sqlserver.database.io:
+    entity: file
+    model: rate
+    twin: sqlserver.database.operations
+    base: 17
+    per: calls
+    load: 1
+    noise: 0.05
+    weights: *file_operations
+    cases:
+      - {<<: *data_reads, each: 16384, sigma: 0.25}
+      - {when: {file_type: LOG, direction: read}, each: 16384, sigma: 0.25}
+      - {when: {file_type: ROWS, direction: write}, each: 16384, sigma: 0.25}
+      - {when: {file_type: LOG, direction: write}, each: 2048, sigma: 0.35}
+      - {when: {logical_filename: templog, direction: write}, each: 8192, sigma: 0.35}
+      - *system_files
+  sqlserver.database.latency:           # 1.1 ms a data write, 0.75 ms a log flush, 1.2 ms a read
+    entity: file
+    model: rate
+    twin: sqlserver.database.operations
+    base: 17
+    per: calls
+    load: 1
+    noise: 0.05
+    role: latency
+    weights: *file_operations
+    cases:
+      - {when: {file_type: ROWS, direction: read}, base: 0.272, role: saturation, surge: 24, each: 0.0012, sigma: 0.6}
+      - {when: {file_type: LOG, direction: read}, each: 0.0012, sigma: 0.6}
+      - {when: {file_type: ROWS, direction: write}, each: 0.0011, sigma: 0.6, surge: 2600}
+      - {when: {file_type: LOG, direction: write}, each: 0.00075, sigma: 0.6, surge: 900}
+      - when: {sqlserver.database.name: [master, model, msdb, tempdb], file_type: [ROWS, LOG]}
+        per: none
+        load: 0
+        base: 1
+        role: latency
+        surge: 0
+
+  # ---- Wait statistics: seconds waited for every statement, by wait type, in
+  # the receiver's categories. They agree with the numbers above: the lock waits
+  # with sqlserver.lock.wait_time.total (waits of two seconds, and a queue's
+  # 3.3 seconds a second), the latch waits with
+  # sqlserver.latch.wait_time.total, WRITELOG with the log flushes and their
+  # stalls, HADR_SYNC_COMMIT with sqlserver.transaction.delay, PAGEIOLATCH
+  # with the data-file reads, RESOURCE_SEMAPHORE with the memory grants
+  # pending and SOS_SCHEDULER_YIELD with the tasks waiting for a processor.
+  sqlserver.os.wait.duration:
+    entity: master
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    role: latency
+    rows:
+      - {wait.category: CPU, wait.type: SOS_SCHEDULER_YIELD}
+      - {wait.category: Network IO, wait.type: ASYNC_NETWORK_IO}
+      - {wait.category: Buffer IO, wait.type: PAGEIOLATCH_SH}
+      - {wait.category: Buffer IO, wait.type: PAGEIOLATCH_EX}
+      - {wait.category: Tran Log IO, wait.type: WRITELOG}
+      - {wait.category: Replication, wait.type: HADR_SYNC_COMMIT}
+      - {wait.category: Lock, wait.type: LCK_M_S}
+      - {wait.category: Lock, wait.type: LCK_M_X}
+      - {wait.category: Lock, wait.type: LCK_M_U}
+      - {wait.category: Buffer Latch, wait.type: PAGELATCH_EX}
+      - {wait.category: Buffer Latch, wait.type: PAGELATCH_SH}
+      - {wait.category: Latch, wait.type: LATCH_EX}
+      - {wait.category: Parallelism, wait.type: CXPACKET}
+      - {wait.category: Other Disk IO, wait.type: BACKUPIO}
+      - {wait.category: Other Disk IO, wait.type: ASYNC_IO_COMPLETION}
+      - {wait.category: Other Disk IO, wait.type: IO_COMPLETION}
+      - {wait.category: Memory, wait.type: CMEMTHREAD}
+      - {wait.category: Memory, wait.type: RESOURCE_SEMAPHORE}
+      - {wait.category: Preemptive, wait.type: PREEMPTIVE_OS_FLUSHFILEBUFFERS}
+    weights:
+      wait.type:
+        SOS_SCHEDULER_YIELD: 0.0001
+        ASYNC_NETWORK_IO: 0.0004
+        PAGEIOLATCH_SH: 0.00002
+        PAGEIOLATCH_EX: 0.000001
+        WRITELOG: 0.000036
+        HADR_SYNC_COMMIT: 0.000048
+        PAGELATCH_EX: 0.00012
+        PAGELATCH_SH: 0.00006
+        LATCH_EX: 0.0003
+        CXPACKET: 0.0004
+        BACKUPIO: 0.0006
+        ASYNC_IO_COMPLETION: 0.0003
+        IO_COMPLETION: 0.00005
+        CMEMTHREAD: 0.00001
+        RESOURCE_SEMAPHORE: 0
+        PREEMPTIVE_OS_FLUSHFILEBUFFERS: 0.0002
+    cases:
+      # Lock waits come one at a time, two seconds each, and like the memory
+      # grants they are not the services': so many a second, not a statement.
+      - {when: {wait.type: LCK_M_U}, per: none, load: 0, base: 0.00046, each: 2, sigma: 0.4, role: saturation, surge: 1.73}
+      - {when: {wait.type: LCK_M_X}, per: none, load: 0, base: 0.00013, each: 2, sigma: 0.4, role: saturation, surge: 0.25}
+      - {when: {wait.type: LCK_M_S}, per: none, load: 0, base: 0.00007, each: 2, sigma: 0.4, role: saturation, surge: 0.08}
+      - {when: {wait.type: RESOURCE_SEMAPHORE}, per: none, load: 0, role: saturation, surge: 1.2}
+      - {when: {wait.type: SOS_SCHEDULER_YIELD}, role: saturation, surge: 2.8}
+      - {when: {wait.type: PAGELATCH_EX}, role: saturation, surge: 0.25}
+      - {when: {wait.type: PAGELATCH_SH}, role: saturation, surge: 0.125}
+      - {when: {wait.type: PAGEIOLATCH_SH}, role: saturation, surge: 0.002}
+      - {when: {wait.type: WRITELOG}, surge: 0.04}
+      - {when: {wait.type: [CXPACKET, CMEMTHREAD]}, role: none}
+
+# The ERRORLOG (/var/opt/mssql/log/errorlog): date, time to the hundredth of a
+# second, the source in a column of twelve characters, the message. What the
+# server writes in one go is one record here, so that it stays together: the
+# two lines of an error ("Error: n, Severity: n, State: n." and its text), a
+# deadlock report and the error its victim gets. Login auditing is set to
+# both failed and successful logins, which makes the logins the routine bulk
+# of the file; trace flag 1222 writes the deadlock reports, and errors 1205
+# and 1222 have been set to be logged (sp_altermessage).
+logs:
+  # ---- routine. The two login lines add up to sqlserver.login.rate.
+  - rate: 0.02                  # the services' pools, from their pods
+    load: 0.5
+    severity: info
+    body: "{time:date} {time:hms}.{int:10:99} Logon       Login succeeded for user '{client}'. Connection made using SQL Server authentication. [CLIENT: {addr}]"
+    attrs: {log.file.name: errorlog}
+    from_topology: {client: client, addr: client_address}
+    rows:
+      - {client: accounts-app, addr: 10.244.3.21}
+  - rate: 0.007                 # crm-sync, which connects for every run
+    load: 0.5
+    severity: info
+    body: "{time:date} {time:hms}.{int:10:99} Logon       Login succeeded for user 'crm_sync'. Connection made using SQL Server authentication. [CLIENT: 10.0.14.37]"
+    attrs: {log.file.name: errorlog}
+  # A log backup of each user database every 15 minutes. The rows are what
+  # agrees: so many 8 KiB pages in so many seconds is so many MB a second.
+  # Each begins at the LSN where the one before it ended.
+  - rate: 0.00111
+    load: 0
+    severity: info
+    entity: userdb
+    body: |-
+      {time:date} {time:hms}.{cs=int:10:99} Backup      Log was backed up. Database: {sqlserver.database.name}, creation date(time): 2024/03/11(09:26:41), first LSN: 4101:{seq:300}16:1, last LSN: 4101:{seq:301}16:1, number of dump devices: 1, device information: (FILE=1, TYPE=DISK: {'/var/opt/mssql/backup/{sqlserver.database.name}_log_{time:unix}.trn'}). This is an informational message only. No user action is required.
+      {time:date} {time:hms}.{cs} Backup      BACKUP LOG successfully processed {pages} pages in {secs} seconds ({mbps} MB/sec).
+    attrs: {log.file.name: errorlog}
+    rows:
+      - {pages: "4", secs: "0.004", mbps: "7.812"}
+      - {pages: "5", secs: "0.005", mbps: "7.812"}
+      - {pages: "6", secs: "0.005", mbps: "9.375"}
+      - {pages: "7", secs: "0.006", mbps: "9.115"}
+      - {pages: "8", secs: "0.007", mbps: "8.929"}
+      - {pages: "9", secs: "0.006", mbps: "11.719"}
+      - {pages: "10", secs: "0.007", mbps: "11.161"}
+      - {pages: "11", secs: "0.008", mbps: "10.742"}
+      - {pages: "12", secs: "0.007", mbps: "13.393"}
+      - {pages: "14", secs: "0.009", mbps: "12.153"}
+  - rate: 0.0000116             # and a full backup a day: 36.8 GB in five minutes
+    load: 0
+    severity: info
+    entity: userdb
+    body: |-
+      {time:date} {time:hms}.{cs=int:10:99} Backup      Database backed up. Database: {sqlserver.database.name}, creation date(time): 2024/03/11(09:26:41), pages dumped: {pp=int:482700:482739}9, first LSN: 4101:{blk=int:300:899}{int:10:40}:37, last LSN: 4101:{blk}{int:50:90}:1, number of dump devices: 1, device information: (FILE=1, TYPE=DISK: {'/var/opt/mssql/backup/{sqlserver.database.name}_full_{time:unix}.bak'}). This is an informational message only. No user action is required.
+      {time:date} {time:hms}.{cs} Backup      BACKUP DATABASE successfully processed {pp}1 pages in {secs} seconds ({mbps} MB/sec).
+    attrs: {log.file.name: errorlog}
+    rows:
+      - {secs: "291.482", mbps: "129.382"}
+      - {secs: "296.118", mbps: "127.356"}
+      - {secs: "301.907", mbps: "124.914"}
+      - {secs: "305.336", mbps: "123.512"}
+      - {secs: "309.744", mbps: "121.754"}
+      - {secs: "314.052", mbps: "120.084"}
+      - {secs: "318.207", mbps: "118.516"}
+      - {secs: "323.619", mbps: "116.534"}
+  # The snapshot's first LSN is just below its split point, in the log file
+  # the backups' LSNs name (0x1005 is 4101).
+  - rate: 0.0000116             # the nightly integrity check of the user database...
+    load: 0
+    severity: info
+    entity: userdb
+    body: "{time:date} {time:hms}.{int:10:99} spid{int:72:79}      DBCC CHECKDB ({sqlserver.database.name}) executed by sa found 0 errors and repaired 0 errors. Elapsed time: 0 hours {int:11:14} minutes {int:0:59} seconds.  Internal database snapshot has split point LSN = 00001005:0000{b=hex:3}{pick:8|9|a|b|c|d|e|f}:0001 and first LSN = 00001005:0000{b}{pick:0|1|2|3|4|5|6|7}:0001."
+    attrs: {log.file.name: errorlog}
+  - rate: 0.000035              # ...and of the system databases
+    load: 0
+    severity: info
+    body: "{time:date} {time:hms}.{int:10:99} spid{int:72:79}      DBCC CHECKDB ({pick:master|model|msdb}) executed by sa found 0 errors and repaired 0 errors. Elapsed time: 0 hours 0 minutes {int:0:3} seconds.  Internal database snapshot has split point LSN = 000002{v=hex:2}:00000{c=pick:1|2|3}{b=hex:1}{pick:8|9|a|b|c|d|e|f}:0001 and first LSN = 000002{v}:00000{c}{b}{pick:0|1|2|3|4|5|6|7}:0001."
+    attrs: {log.file.name: errorlog}
+  - rate: 0.0000116             # the plan cache, emptied by a maintenance step
+    load: 0
+    severity: info
+    body: |-
+      {time:date} {time:hms}.{cs=int:10:99} spid{sp=int:72:79}      SQL Server has encountered 1 occurrence(s) of cachestore flush for the 'Object Plans' cachestore (part of plan cache) due to some database maintenance or reconfigure operations.
+      {time:date} {time:hms}.{cs} spid{sp}      SQL Server has encountered 1 occurrence(s) of cachestore flush for the 'SQL Plans' cachestore (part of plan cache) due to some database maintenance or reconfigure operations.
+      {time:date} {time:hms}.{cs} spid{sp}      SQL Server has encountered 1 occurrence(s) of cachestore flush for the 'Bound Trees' cachestore (part of plan cache) due to some database maintenance or reconfigure operations.
+    attrs: {log.file.name: errorlog}
+  - rate: 0.00005               # a monitoring script that runs sp_configure
+    load: 0
+    severity: info
+    body: "{time:date} {time:hms}.{int:10:99} spid{int:72:79}      Configuration option 'show advanced options' changed from 1 to 1. Run the RECONFIGURE statement to install."
+    attrs: {log.file.name: errorlog}
+
+  # ---- when calls fail (errors). A line for each kind of failure, as often
+  # as its counter: a healthy server has a handful a day, and an incident
+  # adds so many for every call it fails (the surge).
+  # A deadlock: the report (trace flag 1222) and the victim's error. It is
+  # the one the plan of the address query invites: the services' SELECT holds
+  # the key of IX_Addresses_UserId and wants the row, crm-sync's DELETE holds
+  # the row and wants the index key. The SELECT is the cheaper to roll back.
+  # The statements are the default topology's, like the plans below; the
+  # victim's application and address are whoever really calls. The report is
+  # written at .80 to .99 of its second and the waits are so many seconds and
+  # 700 to 779 ms, so that both began just after the batches did, within ten
+  # milliseconds of each other.
+  - rate: 0.00003               # as sqlserver.deadlock.rate
+    per: calls
+    severity: error
+    role: errors
+    surge: 0.25
+    body: |-
+      {time:date} {time:hms}.{cs=int:80:99} spid{dm=int:14:29}s     deadlock-list
+      {time:date} {time:hms}.{cs} spid{dm}s      deadlock victim=process2{pv=hex:8}
+      {time:date} {time:hms}.{cs} spid{dm}s       process-list
+      {time:date} {time:hms}.{cs} spid{dm}s        process id=process2{pv} taskpriority=0 logused=0 waitresource=KEY: 5:72057594043432960 ({hex:12}) waittime={ws=int:1:4}7{wm=int:0:7}{int:0:9} ownerId={xv=int:41000000:43000000} transactionname=SELECT lasttranstarted={time:-ws:date}T{time:-ws:hms}.{bf=pick:003|007|010|013|017} XDES=0x2{hex:8} lockMode=S schedulerid={int:1:8} kpid={int:1200:9800} status=suspended spid={vic=pick:52|53|54|55|56|58|59|60} sbid=0 ecid=0 priority=0 trancount=0 lastbatchstarted={time:-ws:date}T{time:-ws:hms}.{bf} lastbatchcompleted={time:-ws:date}T{time:-ws:hms}.{pick:000|003} lastattention=1900-01-01T00:00:00.563 clientapp={client} hostname={addr} hostpid=1 loginname={client} isolationlevel=read committed (2) xactid={xv} currentdb=5 currentdbname=Accounts lockTimeout=4294967295 clientoption1=671088672 clientoption2=128056
+      {time:date} {time:hms}.{cs} spid{dm}s         executionStack
+      {time:date} {time:hms}.{cs} spid{dm}s          frame procname=adhoc line=1 stmtstart=18 sqlhandle=0x02000000a4c123b1612dd272d1371c17149d439536b3216fdaeeb97500000000000000000000000000000000
+      {time:date} {time:hms}.{cs} spid{dm}s     SELECT Id, Line1, City, PostalCode, Country FROM dbo.Addresses WHERE UserId = @p0 AND IsDefault = 1
+      {time:date} {time:hms}.{cs} spid{dm}s         inputbuf
+      {time:date} {time:hms}.{cs} spid{dm}s     (@p0 int)SELECT Id, Line1, City, PostalCode, Country FROM dbo.Addresses WHERE UserId = @p0 AND IsDefault = 1
+      {time:date} {time:hms}.{cs} spid{dm}s        process id=process2{po=hex:8} taskpriority=0 logused={int:280:460} waitresource=KEY: 5:72057594043498496 ({hex:12}) waittime={ws}7{wm}{int:0:9} ownerId={xo=int:41000000:43000000} transactionname=user_transaction lasttranstarted={time:-ws:date}T{time:-ws:hms}.000 XDES=0x2{hex:8} lockMode=X schedulerid={int:1:8} kpid={int:1200:9800} status=suspended spid={pick:64|65|66|67|68|69|70} sbid=0 ecid=0 priority=0 trancount=2 lastbatchstarted={time:-ws:date}T{time:-ws:hms}.{pick:003|007} lastbatchcompleted={time:-ws:date}T{time:-ws:hms}.{pick:000|003} lastattention=1900-01-01T00:00:00.563 clientapp=crm-sync hostname=crm-sync-01 hostpid={int:2100:31000} loginname=crm_sync isolationlevel=read committed (2) xactid={xo} currentdb=5 currentdbname=Accounts lockTimeout=4294967295 clientoption1=671088672 clientoption2=128056
+      {time:date} {time:hms}.{cs} spid{dm}s         executionStack
+      {time:date} {time:hms}.{cs} spid{dm}s          frame procname=adhoc line=1 stmtstart=18 sqlhandle=0x02000000729fae923d5a4fd12aabfe228f219e9cb0eb53f16947ccf200000000000000000000000000000000
+      {time:date} {time:hms}.{cs} spid{dm}s     DELETE FROM dbo.Addresses WHERE Id = @p0
+      {time:date} {time:hms}.{cs} spid{dm}s         inputbuf
+      {time:date} {time:hms}.{cs} spid{dm}s     (@p0 int)DELETE FROM dbo.Addresses WHERE Id = @p0
+      {time:date} {time:hms}.{cs} spid{dm}s       resource-list
+      {time:date} {time:hms}.{cs} spid{dm}s        keylock hobtid=72057594043432960 dbid=5 objectname=Accounts.dbo.Addresses indexname=PK_Addresses id=lock2{hex:8} mode=X associatedObjectId=72057594043432960
+      {time:date} {time:hms}.{cs} spid{dm}s         owner-list
+      {time:date} {time:hms}.{cs} spid{dm}s          owner id=process2{po} mode=X
+      {time:date} {time:hms}.{cs} spid{dm}s         waiter-list
+      {time:date} {time:hms}.{cs} spid{dm}s          waiter id=process2{pv} mode=S requestType=wait
+      {time:date} {time:hms}.{cs} spid{dm}s        keylock hobtid=72057594043498496 dbid=5 objectname=Accounts.dbo.Addresses indexname=IX_Addresses_UserId id=lock2{hex:8} mode=S associatedObjectId=72057594043498496
+      {time:date} {time:hms}.{cs} spid{dm}s         owner-list
+      {time:date} {time:hms}.{cs} spid{dm}s          owner id=process2{pv} mode=S
+      {time:date} {time:hms}.{cs} spid{dm}s         waiter-list
+      {time:date} {time:hms}.{cs} spid{dm}s          waiter id=process2{po} mode=X requestType=wait
+      {time:date} {time:hms}.{cs} spid{vic}      Error: 1205, Severity: 13, State: 51.
+      {time:date} {time:hms}.{cs} spid{vic}      Transaction (Process ID {vic}) was deadlocked on lock resources with another process and has been chosen as the deadlock victim. Rerun the transaction.
+    attrs: {log.file.name: errorlog}
+    from_topology: {client: client, addr: client_address}
+    rows:
+      - {client: accounts-app, addr: 10.244.3.21}
+  - rate: 0.00006               # as sqlserver.error.rate, kill_connection: a pooled session that could not be reset
+    per: calls
+    severity: error
+    role: errors
+    surge: 0.2
+    body: |-
+      {time:date} {time:hms}.{cs=int:10:99} spid{sp=pick:52|53|54|55|56|58|59|60}      Error: 18056, Severity: 20, State: 29.
+      {time:date} {time:hms}.{cs} spid{sp}      The client was unable to reuse a session with SPID {sp}, which had been reset for connection pooling. The failure ID is 29. This error may have been caused by an earlier operation failing. Check the error logs for failed operations immediately before this error message.
+    attrs: {log.file.name: errorlog}
+  - rate: 0.00009               # a pod that came up with a stale password
+    per: calls
+    load: 0.5
+    severity: error
+    role: errors
+    surge: 0.15
+    body: |-
+      {time:date} {time:hms}.{cs=int:10:99} Logon       Error: 18456, Severity: 14, State: 8.
+      {time:date} {time:hms}.{cs} Logon       Login failed for user '{client}'. Reason: Password did not match that for the login provided. [CLIENT: {addr}]
+    attrs: {log.file.name: errorlog}
+    from_topology: {client: client, addr: client_address}
+    rows:
+      - {client: accounts-app, addr: 10.244.3.21}
+  - rate: 0                     # the secondary replica drops out
+    surge: 0.02
+    severity: warn
+    role: errors
+    body: "{time:date} {time:hms}.{int:10:99} spid{int:30:48}s     A connection timeout has occurred on a previously established connection to availability replica 'sqlserver-1' with id [6F2A4C1D-93B7-4E58-A0C6-5D1B8E7F2A39].  Either a networking or a firewall issue exists or the availability replica has transitioned to the resolving role."
+    attrs: {log.file.name: errorlog}
+
+  # ---- when the server is saturated
+  - rate: 0.000036              # as sqlserver.lock.timeout.rate, nonzero: a job that gave up after its LOCK_TIMEOUT
+    load: 0.3
+    surge: 0.0031
+    severity: error
+    role: saturation
+    body: |-
+      {time:date} {time:hms}.{cs=int:10:99} spid{sp=int:72:79}      Error: 1222, Severity: 16, State: 51.
+      {time:date} {time:hms}.{cs} spid{sp}      Lock request time out period exceeded.
+    attrs: {log.file.name: errorlog}
+  - rate: 0                     # a query that waited too long for its memory grant (sqlserver.memory.grants.pending.count)
+    surge: 0.006
+    severity: error
+    role: saturation
+    body: |-
+      {time:date} {time:hms}.{cs=int:10:99} spid{sp=int:72:79}      Error: 8645, Severity: 17, State: 1.
+      {time:date} {time:hms}.{cs} spid{sp}      A timeout occurred while waiting for memory resources to execute the query in resource pool 'default' (2). Rerun the query.
+    attrs: {log.file.name: errorlog}
+
+  # ---- when storage is slow (latency): writes to the user database's data
+  # file that stall, the seconds of sqlserver.database.latency.
+  - rate: 0
+    surge: 0.003
+    severity: warn
+    role: latency
+    entity: userdb
+    body: "{time:date} {time:hms}.{int:10:99} spid{int:10:24}s     SQL Server has encountered {int:1:3} occurrence(s) of I/O requests taking longer than 15 seconds to complete on file [/var/opt/mssql/data/{sqlserver.database.name}.mdf] in database id 5.  The OS file handle is 0x0000000000000A5C.  The offset of the latest long I/O is: 0x00000{pick:0|1|2|3|4|5|6|7|8}{hex:4}0000.  The duration of the long I/O is: {int:15200:41000} ms."
+    attrs: {log.file.name: errorlog}
+  # A checkpoint that took longer than the recovery interval: there are only
+  # a few dirty pages to write, and each write takes tens of seconds. The
+  # rows are what agrees: writes in so many seconds is so many a second (and
+  # 0.00 MB a second), and the average latency is the time over the writes.
+  - rate: 0
+    surge: 0.004
+    severity: warn
+    role: latency
+    body: |-
+      {time:date} {time:hms}.{cs=int:10:99} spid{sp=int:10:24}s     FlushCache: cleaned up {bufs} bufs with {writes} writes in {secs}{int:100:999} ms (avoided {int:0:2} new dirty bufs) for db 5:0
+      {time:date} {time:hms}.{cs} spid{sp}s                 average writes per second:   {wps} writes/sec
+      {time:date} {time:hms}.{cs} spid{sp}s                 average throughput:   0.00 MB/sec, I/O saturation: {int:2:9}, context switches {int:6:40}
+      {time:date} {time:hms}.{cs} spid{sp}s                 last target outstanding: {int:2:6}, avgWriteLatency {lat}
+    attrs: {log.file.name: errorlog}
+    rows:
+      - {bufs: "3", writes: "2", secs: "6{int:1:9}", wps: "0.03", lat: "3{int:1000:3999}"}
+      - {bufs: "5", writes: "3", secs: "7{int:0:9}", wps: "0.04", lat: "2{int:4000:5999}"}
+      - {bufs: "8", writes: "4", secs: "8{int:0:9}", wps: "0.05", lat: "2{int:1000:2999}"}
+      - {bufs: "12", writes: "6", secs: "9{int:0:9}", wps: "0.06", lat: "1{int:5000:6999}"}
+
+events:
+  # What the receiver finds in sys.dm_exec_requests when it looks, every ten
+  # seconds. On a healthy server that is next to nothing, seventeen
+  # samples a day: the services' statements take a few milliseconds, and a
+  # worker of crm-sync is seldom caught waiting for another. A saturated
+  # server has a queue, and every look shows it: the workers of crm-sync
+  # that wait for a row of dbo.Users, each behind session 57 or behind the
+  # worker in front of it (64, 65), and session 57 itself, which the
+  # receiver reports as IDLE_BLOCKER: asleep with a transaction open, and
+  # what it ran last. A look has as many blocked sessions as
+  # sqlserver.processes.blocked counts, and the blocker once. crm-sync opens
+  # a connection for every run, so its sessions are young.
+  # A row of `state` replaces what the topology gave where the session is not
+  # one of the services'. Times agree with the durations beside them: a
+  # request began its elapsed time ago, a wait began its wait time ago, a
+  # session logged in its duration ago (the blocker's last request began
+  # when it logged in, and it has held its locks longer than anyone has
+  # waited for them). The hashes of the services' statements are the
+  # statement's own (the plan hash repeats the query hash), so the samples,
+  # the top queries and the plans name the same statements. They are written
+  # as the receiver writes them: the text 0x483E47F64ED0F240, hex-encoded.
+  # The pods' host names are not known here, so a pod's address stands for
+  # its client.address.
+  db.server.query_sample:
+    rate: 0.0002                # seventeen a day, whatever the traffic
+    load: 0
+    role: saturation
+    surge: 0.63                 # five in a look at saturation 0.8
+    from_topology:
+      db.query.text: obfuscated
+      db.namespace: namespace
+      sqlserver.query_hash: id_hexed
+      sqlserver.query_plan_hash: id_hexed
+      sqlserver.command: operation
+      sqlserver.client.app.name: client
+      user.name: client
+      client.address: client_address
+      network.peer.address: client_address
+    rows:
+      - {db.query.text: "SELECT Id, Email, DisplayName, Tier, CreatedAt FROM dbo.Users WHERE Id = @p0", db.namespace: Accounts, sqlserver.query_hash: "307834383345343746363445443046323430", sqlserver.query_plan_hash: "307834383345343746363445443046323430", sqlserver.command: SELECT, sqlserver.client.app.name: user-service, user.name: user-service, client.address: 10.244.1.7, network.peer.address: 10.244.1.7}
+      - {db.query.text: "SELECT Id, Line1, City, PostalCode, Country FROM dbo.Addresses WHERE UserId = @p0 AND IsDefault = ?", db.namespace: Accounts, sqlserver.query_hash: "307846333136373742454434383938343030", sqlserver.query_plan_hash: "307846333136373742454434383938343030", sqlserver.command: SELECT, sqlserver.client.app.name: user-service, user.name: user-service, client.address: 10.244.0.6, network.peer.address: 10.244.0.6}
+    sets:
+      state:
+        # ---- one of the services' statements in mid-flight (3 rows in 20)
+        - &running
+          sqlserver.session_id: "{pick:52|53|54|55|56|58|59|60}"
+          sqlserver.session_status: running
+          sqlserver.request_status: running
+          sqlserver.blocking_session_id: "0"
+          sqlserver.wait_type: ""
+          sqlserver.wait_time: "0"
+          sqlserver.wait_resource: ""
+          sqlserver.wait.start_time: ""
+          sqlserver.total_elapsed_time: "{el=float:0.002:0.03:3}"
+          sqlserver.query_start: "{time:-el:date}T{time:-el:clock}+00:00"
+          sqlserver.cpu_time: "{pick:0|0|0.001}"
+          sqlserver.open_transaction_count: "0"
+          sqlserver.transaction_id: "{int:41000000:43000000}"
+          sqlserver.logical_reads: "{int:2:7}"
+          sqlserver.reads: "0"
+          sqlserver.writes: "0"
+          sqlserver.row_count: "{pick:0|1|1}"
+          sqlserver.session.duration: "{dur=int:1:290}"
+          sqlserver.session.start_time: "{time:-dur:date}T{time:-dur:hms}.{int:10:99}{pick:0|3|7}+00:00"
+          sqlserver.procedure_id: "0"
+          sqlserver.procedure_name: ""
+        - <<: *running              # waiting for a processor
+          sqlserver.request_status: runnable
+          sqlserver.logical_reads: "{int:0:4}"
+          sqlserver.row_count: "0"
+        - <<: *running              # a page that was not in memory
+          sqlserver.request_status: suspended
+          sqlserver.wait_type: PAGEIOLATCH_SH
+          sqlserver.wait_time: "{pw=float:0.001:0.012:3}"
+          sqlserver.wait_resource: "5:1:{int:120000:4600000}"
+          sqlserver.wait.start_time: "{time:-pw:date}T{time:-pw:hms}+00:00"
+          sqlserver.total_elapsed_time: "{pel=float:0.013:0.03:3}"
+          sqlserver.query_start: "{time:-pel:date}T{time:-pel:clock}+00:00"
+          sqlserver.cpu_time: "0"
+          sqlserver.logical_reads: "{int:3:9}"
+          sqlserver.reads: "{int:1:3}"
+          sqlserver.row_count: "0"
+        # ---- a worker of crm-sync that waits for a row session 57 has
+        # locked (12 rows in 20: 8 behind 57 itself, 3 behind worker 64 and 1
+        # behind worker 65, which wait for the same row as they do)
+        - &blocked
+          sqlserver.session_id: "{pick:64|65|66|67|68|69|70}"
+          sqlserver.session_status: running
+          sqlserver.request_status: suspended
+          sqlserver.command: UPDATE
+          db.query.text: "UPDATE dbo.Users SET Tier = @p1 WHERE Id = @p0"
+          sqlserver.query_hash: "307835443043314237453932413446333638"
+          sqlserver.query_plan_hash: "307835443043314237453932413446333638"
+          sqlserver.client.app.name: crm-sync
+          user.name: crm_sync
+          client.address: crm-sync-01
+          network.peer.address: 10.0.14.37
+          sqlserver.blocking_session_id: "57"
+          sqlserver.blocking.start_time: "{time:-w:date}T{time:-w:clock}+00:00"
+          sqlserver.wait_type: LCK_M_U
+          sqlserver.wait_time: "{w=float:0.3:10:3}"
+          sqlserver.wait_resource: "KEY: 5:72057594043367424 ({pick:8194443284a0|61a06abd401c|98ec012aa510})"
+          sqlserver.wait.resource.type: KEY
+          sqlserver.wait.resource.id: "72057594043367424"
+          sqlserver.wait.start_time: "{time:-w:date}T{time:-w:hms}+00:00"
+          sqlserver.total_elapsed_time: "{w}"
+          sqlserver.query_start: "{time:-w:date}T{time:-w:clock}+00:00"
+          sqlserver.cpu_time: "0"
+          sqlserver.open_transaction_count: "1"
+          sqlserver.transaction_id: "{int:41000000:43000000}"
+          sqlserver.logical_reads: "{int:2:4}"
+          sqlserver.reads: "0"
+          sqlserver.writes: "0"
+          sqlserver.row_count: "0"
+          sqlserver.session.duration: "{cdur=int:14:1700}"
+          sqlserver.session.start_time: "{time:-cdur:date}T{time:-cdur:hms}.{int:10:99}{pick:0|3|7}+00:00"
+          sqlserver.procedure_id: "0"
+          sqlserver.procedure_name: ""
+        - *blocked
+        - *blocked
+        - *blocked
+        - *blocked
+        - *blocked
+        - *blocked
+        - *blocked
+        # ---- and the tier refresh, the stored procedure SQL Server Agent
+        # runs every minute on the server itself, as the jobs' owner: its
+        # UPDATE has read the logins and wants rows of the same users (1 row
+        # in 20). Agent connects over the loopback, a session for each step.
+        - <<: *blocked
+          sqlserver.session_id: "71"
+          db.query.text: "WITH active AS ( SELECT DISTINCT UserId FROM dbo.LoginHistory WHERE OccurredAt >= @Since AND Succeeded = ? ) recent AS ( SELECT lh.UserId, COUNT ( * ) AS Logins FROM dbo.LoginHistory AS lh JOIN active AS a ON a.UserId = lh.UserId WHERE lh.OccurredAt >= DATEADD ( day, ? SYSUTCDATETIME ( ) ) AND lh.Succeeded = ? GROUP BY lh.UserId ) UPDATE u SET u.Tier = CASE WHEN r.Logins >= ? THEN ? WHEN r.Logins >= ? THEN ? ELSE ? END FROM dbo.Users AS u JOIN recent AS r ON r.UserId = u.Id WHERE u.Tier <> CASE WHEN r.Logins >= ? THEN ? WHEN r.Logins >= ? THEN ? ELSE ? END"
+          sqlserver.query_hash: "307839423431453037433335443241384636"
+          sqlserver.query_plan_hash: "307843374632304139453631423444353833"
+          sqlserver.client.app.name: "SQLAgent - TSQL JobStep (Job 0x4C7E1F0A93B2D645A1F08E22C6D9B317 : Step 1)"
+          user.name: sa
+          client.address: "{instance}"
+          network.peer.address: 127.0.0.1
+          # It ran for a few milliseconds before it had to wait.
+          sqlserver.blocking.start_time: "{time:-jw:date}T{time:-jw:clock}+00:00"
+          sqlserver.wait_time: "{jw=float:0.3:10:2}{int:1:4}"
+          sqlserver.wait.start_time: "{time:-jw:date}T{time:-jw:hms}+00:00"
+          sqlserver.total_elapsed_time: "{jw}{int:5:9}"
+          sqlserver.query_start: "{time:-jw:date}T{time:-jw:clock}+00:00"
+          sqlserver.cpu_time: "0.00{int:1:2}"
+          sqlserver.logical_reads: "{int:240:900}"
+          sqlserver.session.duration: "{jdur=int:11:14}"
+          sqlserver.session.start_time: "{time:-jdur:date}T{time:-jdur:hms}.{int:10:99}{pick:0|3|7}+00:00"
+          sqlserver.procedure_id: "1650104919"
+          sqlserver.procedure_name: "[dbo].[usp_RefreshUserTiers]"
+        - &behind64
+          <<: *blocked
+          sqlserver.session_id: "{pick:65|66|67|68|69|70}"
+          sqlserver.blocking_session_id: "64"
+        - *behind64
+        - *behind64
+        - <<: *blocked
+          sqlserver.session_id: "{pick:66|67|68|69|70}"
+          sqlserver.blocking_session_id: "65"
+        # ---- session 57: no request, a transaction open, locks held (4 rows
+        # in 20: the one the receiver adds to each look that finds a queue)
+        - &idle_blocker
+          sqlserver.session_id: "57"
+          sqlserver.session_status: sleeping
+          sqlserver.request_status: ""
+          sqlserver.command: IDLE_BLOCKER
+          db.query.text: "UPDATE dbo.Users SET Tier = @p1 WHERE Id = @p0"
+          sqlserver.query_hash: ""
+          sqlserver.query_plan_hash: ""
+          sqlserver.client.app.name: crm-sync
+          user.name: crm_sync
+          client.address: crm-sync-01
+          network.peer.address: 10.0.14.37
+          sqlserver.blocking_session_id: "0"
+          sqlserver.wait_type: ""
+          sqlserver.wait_time: "0"
+          sqlserver.wait_resource: ""
+          sqlserver.wait.start_time: ""
+          sqlserver.total_elapsed_time: "0"
+          sqlserver.query_start: "{time:-bdur:date}T{time:-bdur:clock}+00:00"
+          sqlserver.cpu_time: "{pick:0.001|0.002}"
+          sqlserver.open_transaction_count: "1"
+          sqlserver.transaction_id: "0"
+          sqlserver.logical_reads: "{int:4:9}"
+          sqlserver.reads: "0"
+          sqlserver.writes: "{int:1:2}"
+          sqlserver.row_count: "0"
+          sqlserver.session.duration: "{bdur=int:14:34}"
+          sqlserver.session.start_time: "{time:-bdur:date}T{time:-bdur:hms}.000+00:00"
+          sqlserver.procedure_id: ""
+          sqlserver.procedure_name: ""
+        - *idle_blocker
+        - *idle_blocker
+        - *idle_blocker
+    attrs:
+      db.system.name: [microsoft.sql_server]
+      client.port: ["{cport=int:32768:60999}"]
+      network.peer.port: ["{cport}"]
+      sqlserver.transaction_isolation_level: [2]
+      sqlserver.lock_timeout: [-0.001]
+      sqlserver.deadlock_priority: [0]
+      sqlserver.percent_complete: [0]
+      sqlserver.estimated_completion_time: [0]
+      sqlserver.context_info: [""]
+
+  # What each statement did since the last collection, a minute ago, from
+  # sys.dm_exec_query_stats, on the receiver's timer: every statement the
+  # services run, once a minute, with the executions the traces have of it
+  # in that minute, the rows they returned and the time they took. A run is
+  # a seek of the clustered index: three or four page reads and little
+  # CPU. The executions follow the traffic; the elapsed time follows it too,
+  # and an incident that slows the server (the CPU time does not: a slow
+  # run waits). A minute that had more executions than usual had as many
+  # more rows.
+  db.server.top_query:
+    every: 1m
+    at: 45s
+    per: row
+    from_topology:
+      db.query.text: obfuscated
+      db.namespace: namespace
+      sqlserver.query_hash: id_hexed
+      sqlserver.query_plan_hash: id_hexed
+    cases:
+      - values:
+          sqlserver.execution_count: "{count:{calls_per_minute}:0.2:0}"
+          sqlserver.total_rows: "{count:{rows_per_minute}:0.2:0}"
+          sqlserver.total_logical_reads: "{count:{calls_per_minute*3.6}:0.24:0}"
+          sqlserver.total_logical_writes: "0"
+          sqlserver.total_elapsed_time: "{spent:{seconds_per_minute*0.8}:0.25:6}"
+          sqlserver.total_worker_time: "{count:{seconds_per_minute*0.05}:0.23:6}"
+      # A change also reads the page it changes and writes it, and the log.
+      - when: {operation: [INSERT, UPDATE, DELETE, MERGE]}
+        values:
+          sqlserver.total_logical_reads: "{count:{calls_per_minute*5.2}:0.24:0}"
+          sqlserver.total_logical_writes: "{count:{calls_per_minute*1.1}:0.24:0}"
+    rows:
+      - db.query.text: "SELECT Id, Email, DisplayName, Tier, CreatedAt FROM dbo.Users WHERE Id = @p0"
+        db.namespace: Accounts
+        sqlserver.query_hash: "307834383345343746363445443046323430"
+        sqlserver.query_plan_hash: "307834383345343746363445443046323430"
+        sqlserver.execution_count: "{count:26:0.2:0}"
+        sqlserver.total_rows: "{count:26:0.2:0}"
+        sqlserver.total_logical_reads: "{count:94:0.24:0}"
+        sqlserver.total_logical_writes: "0"
+        sqlserver.total_elapsed_time: "{spent:0.062:0.25:6}"
+        sqlserver.total_worker_time: "{count:0.0039:0.23:6}"
+      - db.query.text: "SELECT Id, Line1, City, PostalCode, Country FROM dbo.Addresses WHERE UserId = @p0 AND IsDefault = ?"
+        db.namespace: Accounts
+        sqlserver.query_hash: "307846333136373742454434383938343030"
+        sqlserver.query_plan_hash: "307846333136373742454434383938343030"
+        sqlserver.execution_count: "{count:13:0.2:0}"
+        sqlserver.total_rows: "{count:13:0.2:0}"
+        sqlserver.total_logical_reads: "{count:47:0.24:0}"
+        sqlserver.total_logical_writes: "0"
+        sqlserver.total_elapsed_time: "{spent:0.031:0.25:6}"
+        sqlserver.total_worker_time: "{count:0.002:0.23:6}"
+    attrs:
+      db.system.name: [microsoft.sql_server]
+      sqlserver.total_physical_reads: [0, 0, 0, 0, 0, 0, 1, 2]
+      sqlserver.total_grant_kb: [0]
+      sqlserver.procedure_execution_count: [0]
+      sqlserver.procedure_id: ["0"]
+      sqlserver.procedure_name: [""]
+      sqlserver.query_plan: []      # sent as db.server.query_plan instead
+      # Last started one to six seconds before the collection. The times are
+      # datetimes, which SQL Server keeps to a three-hundredth of a second
+      # and the receiver writes with seven decimals. The plans are the
+      # day's (statistics are updated at midnight): the day the last run
+      # began.
+      sqlserver.query.last_started: ["{time:-ago:date}T{time:-ago:hms}.{int:0:9}{int:0:9}{pick:0|3|7}0000+00:00"]
+      sqlserver.query.plan.creation_time: ["{time:-ago:date}T00:00:04.1570000+00:00"]
+    keep:
+      ago: "{int:1:6}"
+
+  # The plan of each top query, as the receiver sends it with the top
+  # queries: the showplan XML with its literals replaced. A plan is the
+  # plan of its statement: for the two statements known here the one SQL
+  # Server makes for them, and for any other a seek of the statement's table
+  # by its clustered key.
+  db.server.query_plan:
+    every: 1m
+    at: 45s
+    per: row
+    from_topology:
+      db.namespace: namespace
+      sqlserver.query_hash: id_hexed
+      sqlserver.query_plan_hash: id_hexed
+    cases:
+      - values:
+          sqlserver.query_plan: '<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.564" Build="16.0.4195.2"><BatchSequence xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Batch xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Statements xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><StmtSimple xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" StatementId="1" StatementCompId="1" StatementType="{operation}" RetrievedFromCache="true" StatementSubTreeCost="0.0032831" StatementEstRows="1" SecurityPolicyApplied="false" StatementOptmLevel="TRIVIAL" QueryHash="0x{id_caps}" QueryPlanHash="0x{id_caps}" CardinalityEstimationModelVersion="160"><StatementSetOptions xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" QUOTED_IDENTIFIER="true" ARITHABORT="false" CONCAT_NULL_YIELDS_NULL="true" ANSI_NULLS="true" ANSI_PADDING="true" ANSI_WARNINGS="true" NUMERIC_ROUNDABORT="false"></StatementSetOptions><QueryPlan xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" CachedPlanSize="16" CompileTime="0" CompileCPU="0" CompileMemory="136"><MemoryGrantInfo xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" SerialRequiredMemory="0" SerialDesiredMemory="0" GrantedMemory="0" MaxUsedMemory="0"></MemoryGrantInfo><OptimizerHardwareDependentProperties xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" EstimatedAvailableMemoryGrant="419430" EstimatedPagesCached="838860" EstimatedAvailableDegreeOfParallelism="4" MaxCompileMemory="13421336"></OptimizerHardwareDependentProperties><RelOp xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" NodeId="0" PhysicalOp="Clustered Index Seek" LogicalOp="Clustered Index Seek" EstimateRows="1" EstimatedRowsRead="1" EstimateIO="0.003125" EstimateCPU="0.0001581" AvgRowSize="96" EstimatedTotalSubtreeCost="0.0032831" TableCardinality="412000" Parallel="0" EstimateRebinds="0" EstimateRewinds="0" EstimatedExecutionMode="Row"><OutputList xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[{namespace}]" Schema="[dbo]" Table="[{collection}]" Column="Id"></ColumnReference></OutputList><IndexScan xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Ordered="1" ScanDirection="FORWARD" ForcedIndex="0" ForceSeek="0" ForceScan="0" NoExpandHint="0" Storage="RowStore"><DefinedValues xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[{namespace}]" Schema="[dbo]" Table="[{collection}]" Column="Id"></ColumnReference></DefinedValue></DefinedValues><Object xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[{namespace}]" Schema="[dbo]" Table="[{collection}]" Index="[PK_{collection}]" IndexKind="Clustered" Storage="RowStore"></Object><SeekPredicates xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><SeekPredicateNew xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><SeekKeys xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Prefix xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ScanType="EQ"><RangeColumns xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[{namespace}]" Schema="[dbo]" Table="[{collection}]" Column="Id"></ColumnReference></RangeColumns><RangeExpressions xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ScalarOperator xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ScalarString="@p0"><Identifier xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Column="@p0"></ColumnReference></Identifier></ScalarOperator></RangeExpressions></Prefix></SeekKeys></SeekPredicateNew></SeekPredicates></IndexScan></RelOp><ParameterList xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Column="@p0" ParameterDataType="int" ParameterCompiledValue="( ? )"></ColumnReference></ParameterList></QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>'
+      - when: {statement: "SELECT Id, Email, DisplayName, Tier, CreatedAt FROM dbo.Users WHERE Id = @p0"}
+        values:
+          sqlserver.query_plan: &users_plan '<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.564" Build="16.0.4195.2"><BatchSequence xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Batch xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Statements xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><StmtSimple xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" StatementText="( @p0 int ) SELECT Id, Email, DisplayName, Tier, CreatedAt FROM dbo.Users WHERE Id = @p0" StatementId="1" StatementCompId="1" StatementType="SELECT" RetrievedFromCache="true" StatementSubTreeCost="0.0032831" StatementEstRows="1" SecurityPolicyApplied="false" StatementOptmLevel="TRIVIAL" QueryHash="0x483E47F64ED0F240" QueryPlanHash="0x483E47F64ED0F240" CardinalityEstimationModelVersion="160"><StatementSetOptions xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" QUOTED_IDENTIFIER="true" ARITHABORT="false" CONCAT_NULL_YIELDS_NULL="true" ANSI_NULLS="true" ANSI_PADDING="true" ANSI_WARNINGS="true" NUMERIC_ROUNDABORT="false"></StatementSetOptions><QueryPlan xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" CachedPlanSize="16" CompileTime="0" CompileCPU="0" CompileMemory="136"><MemoryGrantInfo xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" SerialRequiredMemory="0" SerialDesiredMemory="0" GrantedMemory="0" MaxUsedMemory="0"></MemoryGrantInfo><OptimizerHardwareDependentProperties xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" EstimatedAvailableMemoryGrant="419430" EstimatedPagesCached="838860" EstimatedAvailableDegreeOfParallelism="4" MaxCompileMemory="13421336"></OptimizerHardwareDependentProperties><RelOp xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" NodeId="0" PhysicalOp="Clustered Index Seek" LogicalOp="Clustered Index Seek" EstimateRows="1" EstimatedRowsRead="1" EstimateIO="0.003125" EstimateCPU="0.0001581" AvgRowSize="211" EstimatedTotalSubtreeCost="0.0032831" TableCardinality="1.62e+06" Parallel="0" EstimateRebinds="0" EstimateRewinds="0" EstimatedExecutionMode="Row"><OutputList xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="Id"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="Email"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="DisplayName"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="Tier"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="CreatedAt"></ColumnReference></OutputList><IndexScan xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Ordered="1" ScanDirection="FORWARD" ForcedIndex="0" ForceSeek="0" ForceScan="0" NoExpandHint="0" Storage="RowStore"><DefinedValues xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="Id"></ColumnReference></DefinedValue><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="Email"></ColumnReference></DefinedValue><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="DisplayName"></ColumnReference></DefinedValue><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="Tier"></ColumnReference></DefinedValue><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="CreatedAt"></ColumnReference></DefinedValue></DefinedValues><Object xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Index="[PK_Users]" IndexKind="Clustered" Storage="RowStore"></Object><SeekPredicates xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><SeekPredicateNew xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><SeekKeys xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Prefix xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ScanType="EQ"><RangeColumns xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Users]" Column="Id"></ColumnReference></RangeColumns><RangeExpressions xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ScalarOperator xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ScalarString="@p0"><Identifier xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Column="@p0"></ColumnReference></Identifier></ScalarOperator></RangeExpressions></Prefix></SeekKeys></SeekPredicateNew></SeekPredicates></IndexScan></RelOp><ParameterList xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Column="@p0" ParameterDataType="int" ParameterCompiledValue="( ? )"></ColumnReference></ParameterList></QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>'
+      - when: {statement: "SELECT Id, Line1, City, PostalCode, Country FROM dbo.Addresses WHERE UserId = @p0 AND IsDefault = 1"}
+        values:
+          sqlserver.query_plan: &addresses_plan '<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.564" Build="16.0.4195.2"><BatchSequence xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Batch xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Statements xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><StmtSimple xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" StatementText="( @p0 int ) SELECT Id, Line1, City, PostalCode, Country FROM dbo.Addresses WHERE UserId = @p0 AND IsDefault = ?" StatementId="1" StatementCompId="1" StatementType="SELECT" RetrievedFromCache="true" StatementSubTreeCost="0.00755846" StatementEstRows="1" SecurityPolicyApplied="false" StatementOptmLevel="FULL" QueryHash="0xF31677BED4898400" QueryPlanHash="0xF31677BED4898400" StatementOptmEarlyAbortReason="GoodEnoughPlanFound" CardinalityEstimationModelVersion="160"><StatementSetOptions xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" QUOTED_IDENTIFIER="true" ARITHABORT="false" CONCAT_NULL_YIELDS_NULL="true" ANSI_NULLS="true" ANSI_PADDING="true" ANSI_WARNINGS="true" NUMERIC_ROUNDABORT="false"></StatementSetOptions><QueryPlan xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" CachedPlanSize="32" CompileTime="2" CompileCPU="2" CompileMemory="288"><MemoryGrantInfo xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" SerialRequiredMemory="0" SerialDesiredMemory="0" GrantedMemory="0" MaxUsedMemory="0"></MemoryGrantInfo><OptimizerHardwareDependentProperties xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" EstimatedAvailableMemoryGrant="419430" EstimatedPagesCached="838860" EstimatedAvailableDegreeOfParallelism="4" MaxCompileMemory="13421336"></OptimizerHardwareDependentProperties><RelOp xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" NodeId="0" PhysicalOp="Nested Loops" LogicalOp="Inner Join" EstimateRows="1" EstimateIO="0" EstimateCPU="5.52195e-06" AvgRowSize="151" EstimatedTotalSubtreeCost="0.00755846" Parallel="0" EstimateRebinds="0" EstimateRewinds="0" EstimatedExecutionMode="Row"><OutputList xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Id"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Line1"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="City"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="PostalCode"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Country"></ColumnReference></OutputList><NestedLoops xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Optimized="0"><OuterReferences xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Id"></ColumnReference></OuterReferences><RelOp xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" NodeId="1" PhysicalOp="Index Seek" LogicalOp="Index Seek" EstimateRows="1.32104" EstimatedRowsRead="1.32104" EstimateIO="0.003125" EstimateCPU="0.000158453" AvgRowSize="15" EstimatedTotalSubtreeCost="0.00328345" TableCardinality="2.14e+06" Parallel="0" EstimateRebinds="0" EstimateRewinds="0" EstimatedExecutionMode="Row"><OutputList xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Id"></ColumnReference></OutputList><IndexScan xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Ordered="1" ScanDirection="FORWARD" ForcedIndex="0" ForceSeek="0" ForceScan="0" NoExpandHint="0" Storage="RowStore"><DefinedValues xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Id"></ColumnReference></DefinedValue></DefinedValues><Object xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Index="[IX_Addresses_UserId]" IndexKind="NonClustered" Storage="RowStore"></Object><SeekPredicates xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><SeekPredicateNew xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><SeekKeys xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Prefix xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ScanType="EQ"><RangeColumns xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="UserId"></ColumnReference></RangeColumns><RangeExpressions xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ScalarOperator xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ScalarString="@p0"><Identifier xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Column="@p0"></ColumnReference></Identifier></ScalarOperator></RangeExpressions></Prefix></SeekKeys></SeekPredicateNew></SeekPredicates></IndexScan></RelOp><RelOp xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" NodeId="3" PhysicalOp="Clustered Index Seek" LogicalOp="Clustered Index Seek" EstimateRows="1" EstimateIO="0.003125" EstimateCPU="0.0001581" AvgRowSize="147" EstimatedTotalSubtreeCost="0.00426949" TableCardinality="2.14e+06" Parallel="0" EstimateRebinds="0.321036" EstimateRewinds="0" EstimatedExecutionMode="Row"><OutputList xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Line1"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="City"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="PostalCode"></ColumnReference><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Country"></ColumnReference></OutputList><IndexScan xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Lookup="1" Ordered="1" ScanDirection="FORWARD" ForcedIndex="0" ForceSeek="0" ForceScan="0" NoExpandHint="0" Storage="RowStore"><DefinedValues xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Line1"></ColumnReference></DefinedValue><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="City"></ColumnReference></DefinedValue><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="PostalCode"></ColumnReference></DefinedValue><DefinedValue xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Country"></ColumnReference></DefinedValue></DefinedValues><Object xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Index="[PK_Addresses]" TableReferenceId="-1" IndexKind="Clustered" Storage="RowStore"></Object><SeekPredicates xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><SeekPredicateNew xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><SeekKeys xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Prefix xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ScanType="EQ"><RangeColumns xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Id"></ColumnReference></RangeColumns><RangeExpressions xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ScalarOperator xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ScalarString="Accounts.dbo.Addresses.Id"><Identifier xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="Id"></ColumnReference></Identifier></ScalarOperator></RangeExpressions></Prefix></SeekKeys></SeekPredicateNew></SeekPredicates><Predicate xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ScalarOperator xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ScalarString="Accounts.dbo.Addresses.IsDefault = ( ? )"><Compare xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" CompareOp="EQ"><ScalarOperator xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Identifier xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Database="[Accounts]" Schema="[dbo]" Table="[Addresses]" Column="IsDefault"></ColumnReference></Identifier></ScalarOperator><ScalarOperator xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><Const xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" ConstValue="( ? )"></Const></ScalarOperator></Compare></ScalarOperator></Predicate></IndexScan></RelOp></NestedLoops></RelOp><ParameterList xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><ColumnReference xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Column="@p0" ParameterDataType="int" ParameterCompiledValue="( ? )"></ColumnReference></ParameterList></QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>'
+    rows:
+      - db.namespace: Accounts
+        sqlserver.query_hash: "307834383345343746363445443046323430"
+        sqlserver.query_plan_hash: "307834383345343746363445443046323430"
+        sqlserver.query_plan: *users_plan
+      - db.namespace: Accounts
+        sqlserver.query_hash: "307846333136373742454434383938343030"
+        sqlserver.query_plan_hash: "307846333136373742454434383938343030"
+        sqlserver.query_plan: *addresses_plan
+    attrs:
+      db.system.name: [microsoft.sql_server]
+
+  # The stored procedures the SQL Server Agent jobs run, as the receiver
+  # reports them at its collection after a run: a tier refresh every minute,
+  # on the minute; a purge every five minutes, at half past the minute; an
+  # archive run every hour, at ten past. Each is reported once for a run,
+  # with that run's figures; the longest and shortest durations are the
+  # procedure's since it was compiled. They are small jobs (their reads and
+  # writes are part of the page and log rates above). The tier refresh works
+  # on the users who logged in lately, so it has more to do when the
+  # services are busy, and it is slower while an incident slows the server;
+  # its longest run is one that waited for crm-sync.
+  db.server.top_procedure#tiers:
+    every: 1m
+    at: 45s
+    from_topology: {db.namespace: namespace}
+    rows:
+      - {db.namespace: Accounts}
+    keep:
+      ago: "{int:45:45}"
+    attrs:
+      db.system.name: [microsoft.sql_server]
+      sqlserver.procedure_id: ["1650104919"]
+      sqlserver.procedure_name: ["[dbo].[usp_RefreshUserTiers]"]
+      sqlserver.schema.name: [dbo]
+      sqlserver.procedure_execution_count: [1]
+      sqlserver.total_elapsed_time: ["{spent:0.12:0.4:6}"]
+      sqlserver.total_worker_time: ["{count:0.028:0.3:6}"]
+      sqlserver.total_logical_reads: ["{count:1300:0.35:0}"]
+      sqlserver.total_logical_writes: ["{count:5:0.5:0}"]
+      sqlserver.total_physical_reads: [0, 0, 1, 2, 3]
+      sqlserver.procedure.max_duration: [9.914702]
+      sqlserver.procedure.min_duration: [0.011842]
+      sqlserver.procedure.tempdb.spilled_pages: [0]
+      sqlserver.procedure.last_execution_time: ["{time:-ago:date}T{time:-ago:hms}.{int:0:3}{int:0:9}{pick:0|3|7}0000+00:00"]
+  db.server.top_procedure#purge:
+    every: 5m
+    at: 45s
+    from_topology: {db.namespace: namespace}
+    rows:
+      - {db.namespace: Accounts}
+    keep:
+      ago: "{int:15:15}"
+    attrs:
+      db.system.name: [microsoft.sql_server]
+      sqlserver.procedure_id: ["1298103665"]
+      sqlserver.procedure_name: ["[dbo].[usp_PurgeExpiredRefreshTokens]"]
+      sqlserver.schema.name: [dbo]
+      sqlserver.procedure_execution_count: [1]
+      sqlserver.total_elapsed_time: ["{float:0.006:0.09:6}"]
+      sqlserver.total_worker_time: ["{float:0.002:0.006:6}"]
+      sqlserver.total_logical_reads: ["{int:20:160}"]
+      sqlserver.total_logical_writes: ["{int:4:40}"]
+      sqlserver.total_physical_reads: [0, 0, 0, 0, 1]
+      sqlserver.procedure.max_duration: [0.391207]
+      sqlserver.procedure.min_duration: [0.003118]
+      sqlserver.procedure.tempdb.spilled_pages: [0]
+      sqlserver.procedure.last_execution_time: ["{time:-ago:date}T{time:-ago:hms}.{int:0:3}{int:0:9}{pick:0|3|7}0000+00:00"]
+  db.server.top_procedure#archive:
+    every: 1h
+    at: 10m45s
+    from_topology: {db.namespace: namespace}
+    rows:
+      - {db.namespace: Accounts}
+    keep:
+      ago: "{int:45:45}"
+    attrs:
+      db.system.name: [microsoft.sql_server]
+      sqlserver.procedure_id: ["1442104178"]
+      sqlserver.procedure_name: ["[dbo].[usp_ArchiveLoginHistory]"]
+      sqlserver.schema.name: [dbo]
+      sqlserver.procedure_execution_count: [1]
+      sqlserver.total_elapsed_time: ["{float:0.03:0.2:6}"]
+      sqlserver.total_worker_time: ["{float:0.008:0.03:6}"]
+      sqlserver.total_logical_reads: ["{int:150:420}"]
+      sqlserver.total_logical_writes: ["{int:40:130}"]
+      sqlserver.total_physical_reads: ["{int:2:9}"]
+      sqlserver.procedure.max_duration: [1.286417]
+      sqlserver.procedure.min_duration: [0.021233]
+      sqlserver.procedure.tempdb.spilled_pages: [0]
+      sqlserver.procedure.last_execution_time: ["{time:-ago:date}T{time:-ago:hms}.{int:0:3}{int:0:9}{pick:0|3|7}0000+00:00"]
+
+  # Their source, which the receiver sends along with each of them.
+  db.server.procedure_definition#tiers:
+    every: 1m
+    at: 45s
+    from_topology: {db.namespace: namespace}
+    rows:
+      - {db.namespace: Accounts}
+    sets:
+      procedure:
+        - sqlserver.procedure_id: "1650104919"
+          sqlserver.procedure_name: "[dbo].[usp_RefreshUserTiers]"
+          sqlserver.procedure.definition: |-
+            CREATE PROCEDURE [dbo].[usp_RefreshUserTiers]
+                @WindowMinutes int = 60
+            AS
+            BEGIN
+                SET NOCOUNT ON;
+
+                DECLARE @Since datetime2(3) = DATEADD(minute, -@WindowMinutes, SYSUTCDATETIME());
+
+                WITH active AS (
+                    SELECT DISTINCT UserId
+                    FROM dbo.LoginHistory
+                    WHERE OccurredAt >= @Since AND Succeeded = 1
+                ),
+                recent AS (
+                    SELECT lh.UserId, COUNT(*) AS Logins
+                    FROM dbo.LoginHistory AS lh
+                    JOIN active AS a ON a.UserId = lh.UserId
+                    WHERE lh.OccurredAt >= DATEADD(day, -90, SYSUTCDATETIME()) AND lh.Succeeded = 1
+                    GROUP BY lh.UserId
+                )
+                UPDATE u
+                SET u.Tier = CASE WHEN r.Logins >= 40 THEN 'gold' WHEN r.Logins >= 10 THEN 'silver' ELSE 'standard' END
+                FROM dbo.Users AS u
+                JOIN recent AS r ON r.UserId = u.Id
+                WHERE u.Tier <> CASE WHEN r.Logins >= 40 THEN 'gold' WHEN r.Logins >= 10 THEN 'silver' ELSE 'standard' END;
+            END
+    attrs:
+      db.system.name: [microsoft.sql_server]
+  db.server.procedure_definition#purge:
+    every: 5m
+    at: 45s
+    from_topology: {db.namespace: namespace}
+    rows:
+      - {db.namespace: Accounts}
+    sets:
+      procedure:
+        - sqlserver.procedure_id: "1298103665"
+          sqlserver.procedure_name: "[dbo].[usp_PurgeExpiredRefreshTokens]"
+          sqlserver.procedure.definition: |-
+            CREATE PROCEDURE [dbo].[usp_PurgeExpiredRefreshTokens]
+                @BatchSize int = 5000
+            AS
+            BEGIN
+                SET NOCOUNT ON;
+                SET LOCK_TIMEOUT 500;
+
+                DELETE TOP (@BatchSize)
+                FROM dbo.RefreshTokens
+                WHERE ExpiresAt < DATEADD(day, -1, SYSUTCDATETIME());
+
+                RETURN @@ROWCOUNT;
+            END
+    attrs:
+      db.system.name: [microsoft.sql_server]
+  db.server.procedure_definition#archive:
+    every: 1h
+    at: 10m45s
+    from_topology: {db.namespace: namespace}
+    rows:
+      - {db.namespace: Accounts}
+    sets:
+      procedure:
+        - sqlserver.procedure_id: "1442104178"
+          sqlserver.procedure_name: "[dbo].[usp_ArchiveLoginHistory]"
+          sqlserver.procedure.definition: |-
+            CREATE PROCEDURE [dbo].[usp_ArchiveLoginHistory]
+                @RetainDays int = 1095,
+                @BatchSize int = 5000
+            AS
+            BEGIN
+                SET NOCOUNT ON;
+                SET LOCK_TIMEOUT 500;
+
+                DECLARE @Cutoff datetime2(3) = DATEADD(day, -@RetainDays, SYSUTCDATETIME());
+
+                DELETE TOP (@BatchSize) lh
+                OUTPUT deleted.Id, deleted.UserId, deleted.OccurredAt, deleted.IpAddress, deleted.UserAgent, deleted.Succeeded
+                  INTO archive.LoginHistory (Id, UserId, OccurredAt, IpAddress, UserAgent, Succeeded)
+                FROM dbo.LoginHistory AS lh
+                WHERE lh.OccurredAt < @Cutoff;
+
+                RETURN @@ROWCOUNT;
+            END
+    attrs:
+      db.system.name: [microsoft.sql_server]

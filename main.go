@@ -9,6 +9,7 @@ import (
 	"clickcannon/internal/metricgen"
 	"clickcannon/internal/metrics"
 	otelexport "clickcannon/internal/otel"
+	"clickcannon/internal/otelsim"
 	"clickcannon/internal/user"
 	"context"
 	"errors"
@@ -21,6 +22,13 @@ import (
 )
 
 func main() {
+	// "clickcannon otelsim <command>" works on an otelsim spec: writing the
+	// default one, checking one, showing what it would generate. A run is
+	// started the usual way, with --config.
+	if len(os.Args) > 1 && os.Args[1] == "otelsim" {
+		os.Exit(otelsim.CLI(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	runID, cfgFileName, cfg, log, closeLogFile := app.Setup()
 	if closeLogFile != nil {
 		defer closeLogFile()
@@ -38,6 +46,14 @@ func main() {
 	runName := cfgFileName
 	if cfg.App.Name != "" {
 		runName = cfg.App.Name
+	}
+
+	// An otelsim run generates every signal itself and gives each table its
+	// own queue and sink workers, so it does not use the single block
+	// pipeline set up below.
+	if cfg.OTelSim.Enabled {
+		runOTelSim(runID, runName, cfg, log)
+		return
 	}
 
 	targetBytesPerSecond := cfg.Disk.MiBytesPerSecondLimit * 1024 * 1024

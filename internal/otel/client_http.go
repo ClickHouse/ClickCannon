@@ -13,18 +13,20 @@ import (
 	"time"
 
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 )
 
 // httpClient is an OTLP/HTTP (protobuf) export client.
 type httpClient struct {
-	http      *http.Client
-	logsURL   string
-	tracesURL string
-	headers   map[string]string
-	gzip      bool
-	timeout   time.Duration
+	http       *http.Client
+	logsURL    string
+	tracesURL  string
+	metricsURL string
+	headers    map[string]string
+	gzip       bool
+	timeout    time.Duration
 }
 
 func dialHTTP(cfg *Config) (*httpClient, error) {
@@ -39,12 +41,13 @@ func dialHTTP(cfg *Config) (*httpClient, error) {
 	}
 
 	return &httpClient{
-		http:      &http.Client{Transport: transport},
-		logsURL:   signalURL(base, "/v1/logs"),
-		tracesURL: signalURL(base, "/v1/traces"),
-		headers:   cfg.Headers,
-		gzip:      cfg.Compression == "gzip",
-		timeout:   cfg.Timeout,
+		http:       &http.Client{Transport: transport},
+		logsURL:    signalURL(base, "/v1/logs"),
+		tracesURL:  signalURL(base, "/v1/traces"),
+		metricsURL: signalURL(base, "/v1/metrics"),
+		headers:    cfg.Headers,
+		gzip:       cfg.Compression == "gzip",
+		timeout:    cfg.Timeout,
 	}, nil
 }
 
@@ -54,6 +57,10 @@ func (c *httpClient) exportLogs(ctx context.Context, req *collogspb.ExportLogsSe
 
 func (c *httpClient) exportTraces(ctx context.Context, req *coltracepb.ExportTraceServiceRequest) error {
 	return c.post(ctx, c.tracesURL, req)
+}
+
+func (c *httpClient) exportMetrics(ctx context.Context, req *colmetricspb.ExportMetricsServiceRequest) error {
+	return c.post(ctx, c.metricsURL, req)
 }
 
 // post returns non-2xx responses as errors so the worker's retry/backoff loop treats them like gRPC failures.

@@ -3,6 +3,7 @@ package insert
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/ClickHouse/ch-go"
 )
@@ -16,6 +17,10 @@ type Config struct {
 	// After this limit is reached, the current block will finish sending and then end the INSERT, therefore it's not
 	// an exact limit.
 	BatchSize int `yaml:"batch_size"`
+	// The longest an INSERT stays open. A slow source can take a long time to reach batch_size, and rows are
+	// only visible in ClickHouse once their INSERT ends; with this set, an INSERT also ends once it has been
+	// open this long. Zero (the default) leaves batch_size and the idle timeout as the only limits.
+	BatchMaxAge time.Duration `yaml:"batch_max_age"`
 	// How many batches a worker sends before retiring and reconnecting. The ch-go encoder accumulates
 	// buffer allocations over time; retiring workers periodically bounds this memory growth.
 	// Workers are staggered across the retirement window using their ID so they don't all restart at once.
@@ -73,6 +78,10 @@ func (c *Config) Validate() error {
 
 	if c.BatchSize < 1 {
 		return errors.New("must set batch_size to a value greater than zero")
+	}
+
+	if c.BatchMaxAge < 0 {
+		return errors.New("batch_max_age must be >= 0")
 	}
 
 	if c.WorkerRetirementBatches < 0 {

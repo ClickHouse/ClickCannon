@@ -1,0 +1,124 @@
+# Kestrel, the web server inside every ASP.NET Core service, as its own meter
+# (Microsoft.AspNetCore.Server.Kestrel) reports it.
+#
+# The .NET services of the default world are gRPC servers: one plaintext
+# HTTP/2 endpoint on the service's port (`{port}`, the one in their request
+# log: "HTTP/2 POST http://cart-service:9090/..."), with
+# Limits.MaxConcurrentConnections set to 100. They are called by the pods of
+# a few other services, each of which keeps one connection open to every pod
+# and multiplexes its calls over it. A pod therefore holds a handful of
+# long-lived connections whatever the traffic and nothing waits in a queue;
+# with no TLS and no WebSockets the other instruments stay at zero.
+#
+# Kestrel is quiet at Information level and above: connections come and go at
+# Debug. The request log of an ASP.NET Core service ("Request starting ...",
+# "Request finished ...") is written by the services with their traces.
+unit: kestrel
+
+dimensions:
+  network.transport: [tcp]
+  network.type: [ipv4]
+  # Kestrel reports the local end of the connection. In a pod that is the
+  # pod's own IP address, which an overlay cannot name: the service's address
+  # stands in for it.
+  server.address: ["{address}"]
+  server.port: ["{port}"]
+  network.protocol.name: [http]
+  network.protocol.version: ["2"]
+  # Only set on connections that negotiated TLS: "1.3", or "1.2" from older
+  # clients.
+  tls.protocol.version: []
+
+metrics:
+  # ---- connections
+  # One HTTP/2 connection from each pod that calls the service (three
+  # api-gateway and two checkout-service pods in the default world). gRPC
+  # channels are persistent, so the number does not follow the traffic. When
+  # the thread pool is starved, connections the clients have given up on are
+  # not cleaned up while new ones keep arriving, until the limit of 100.
+  kestrel.active_connections: {model: level, base: 5, load: 0.05, noise: 0.03, max: 100, role: saturation}
+
+  # How a connection ended is its error.type, and most have none: the client
+  # was redeployed or closed its channel, a dozen times a day, after hours
+  # (0.00015 a second lasting nine hours on average is five open). Kestrel
+  # closes an HTTP/2 connection that had no stream for 130 seconds
+  # (keep_alive_timeout), which is what happens to checkout-service's
+  # connections in the small hours, more often on user-service, which gets a
+  # third of cart-service's calls. A connection over the limit is turned away
+  # before it speaks HTTP, so it has no protocol; it is also what
+  # kestrel.rejected_connections counts, which the histogram follows so that
+  # the two count the same connections. (The rows of a follower share one
+  # random stream. The noise on the keep-alive row is what keeps its closes
+  # out of the minutes of the others.)
+  kestrel.connection.duration:
+    twin: kestrel.rejected_connections
+    base: 0.00015
+    load: 0
+    noise: 0
+    median: 14400
+    sigma: 1.3
+    role: none
+    rows:
+      - {network.protocol.name: http, network.protocol.version: "2", error.type: ~}
+      - {network.protocol.name: http, network.protocol.version: "2", error.type: keep_alive_timeout}
+      - {network.protocol.name: ~, network.protocol.version: ~, error.type: max_concurrent_connections_exceeded}
+    cases:
+      - when: {error.type: keep_alive_timeout}
+        base: 0.0001
+        load: -2
+        noise: 0.3
+        median: 420
+        sigma: 0.35
+      - when: {error.type: keep_alive_timeout, service.name: user-service}
+        base: 0.00045
+      - when: {error.type: max_concurrent_connections_exceeded}
+        base: 0
+        surge: 0.5
+        role: saturation
+        median: 0.0004
+        sigma: 0.6
+
+  # Accepted but not yet picked up by a thread pool thread, and HTTP/2
+  # streams waiting to start: empty unless the pool is starved. The streams
+  # that wait are the requests that keep arriving, so there are fewer of
+  # them on the service that gets fewer requests.
+  kestrel.queued_connections: {model: level, base: 0, load: 0, noise: 0.25, surge: 14, role: saturation}
+  kestrel.queued_requests: {model: level, base: 0, load: 0, noise: 0.25, per: calls, surge: 60, role: saturation}
+  # Counted once the limit of 100 connections is reached.
+  kestrel.rejected_connections: {model: rate, base: 0, load: 0, noise: 0, surge: 0.5, role: saturation}
+
+  # ---- features this endpoint does not use
+  # No HTTPS endpoint (TLS ends in front of the pod, if anywhere), and no
+  # HTTP/1.1 connection that could be upgraded to a WebSocket. For an HTTPS
+  # endpoint give the handshake metrics a base and tls.protocol.version a
+  # value.
+  kestrel.active_tls_handshakes: {model: level, base: 0, load: 0, role: none}
+  kestrel.tls_handshake.duration: {base: 0, load: 0, role: none}
+  kestrel.upgraded_connections: {model: level, base: 0, load: 0, role: none}
+
+logs:
+  # The once-a-second heartbeat that checks timeouts ran late: now and then
+  # in a container held to one CPU, every ten seconds or so when the thread
+  # pool is starved.
+  - rate: 0.00003
+    load: 0.5
+    surge: 0.1
+    severity: warn
+    role: saturation
+    scope: Microsoft.AspNetCore.Server.Kestrel
+    body: 'As of "{time:month}/{time:day}/{time:year} {time:hms} +00:00", the heartbeat has been running for "00:00:0{hbs=pick:1|1|1|1|2}.{hbf=int:1000000:9999999}" which is longer than "00:00:01". This could be caused by thread pool starvation.'
+    attrs:
+      now: "{time:month}/{time:day}/{time:year} {time:hms} +00:00"
+      heartbeatDuration: "00:00:0{hbs}.{hbf}"
+      interval: "00:00:01"
+      "{OriginalFormat}": 'As of "{now}", the heartbeat has been running for "{heartbeatDuration}" which is longer than "{interval}". This could be caused by thread pool starvation.'
+  # One line for every connection turned away at the limit.
+  - rate: 0
+    surge: 0.5
+    severity: warn
+    role: saturation
+    scope: Microsoft.AspNetCore.Server.Kestrel.Connections
+    body: 'Connection id "{c1=pick:0HNK6QV|0HNK6R0|0HNK6R1}{c2=pick:0|3|7|B|F|K|P|T}{c3=pick:1|4|8|C|G|L|Q|U}{c4=pick:2|5|9|D|H|M|R|V}{c5=pick:0|2|4|6|8|A|C|E}{c6=pick:G|I|K|M|O|Q|S|U}{c7=pick:1|3|5|7|9|B|D|F}" rejected because the maximum number of concurrent connections has been reached.'
+    attrs:
+      ConnectionId: "{c1}{c2}{c3}{c4}{c5}{c6}{c7}"
+      "{OriginalFormat}": 'Connection id "{ConnectionId}" rejected because the maximum number of concurrent connections has been reached.'

@@ -1,0 +1,364 @@
+# Redis, as the collector's redis receiver reports it (one INFO per scrape),
+# plus the server's own log.
+#
+# The deployment: a Redis 7.4 Cluster of three shards, each a primary with one
+# replica (six known nodes, 16384 slots), run in containers (the server is
+# pid 1) with `maxmemory 100mb`, `maxmemory-policy allkeys-lru` and
+# `maxclients 256`. The services use it as a cache and session store:
+# sessions, product and listing cache entries with a TTL, carts as hashes,
+# recommendations. The three instances are the three primaries; each owns a
+# third of the slots and so sees a third of the traffic. Persistence is the
+# stock RDB save points plus an append-only file, with
+# `stop-writes-on-bgsave-error no` as a cache is run: a snapshot that fails
+# is logged and tried again, and the writes go on.
+#
+# The commands are the ones the simulated services send, so the command
+# statistics here line up with the db spans in the traces, and every rate
+# that traffic drives is per call (`per: calls`).
+#
+# While all is well the data takes 72% of maxmemory, nothing is evicted and
+# no connection is turned away. An incident that saturates a node
+# is memory pressure: the keyspace grows until used memory sits at maxmemory,
+# keys are evicted and then missed, fragmentation grows, the clients' pools
+# fill up to maxclients, and the snapshot cannot fork. One that slows it shows
+# in the command times and the AOF's fsync; one that makes calls fail, in the
+# replica's link. Nothing blocks, nobody uses pub/sub, and this is not a
+# Sentinel.
+unit: redis
+
+instances: 3
+
+resource:
+  # Resource attributes the receiver only sets when asked to; with three
+  # nodes scraped they are what tells the nodes apart.
+  server.address: "{address}"
+  server.port: "{port}"
+
+entities:
+  command:
+    point: true
+    attrs:
+      # Per-command statistics exist for every command the server has seen:
+      # what the services send, the health checks' PING and the collector's
+      # own INFO. They are spelt as the topology spells them, to match the
+      # db.operation.name of the spans (Redis itself prints them in lower
+      # case: cmdstat_get).
+      cmd:
+        topology: operations
+        default: [GET, SET, HGETALL, HSET, EXPIRE, DEL]
+        also: [PING, INFO]
+
+scopes:
+  - {prefix: redis.cmd., entity: command}
+
+dimensions:
+  db: ["0"]                       # a cluster has only database 0
+
+defaults:
+  role: none                      # only the metrics that say so react to incidents
+
+metrics:
+  # ---- commands
+  # The services' commands arrive at their topology rate (the 1.0167 makes up
+  # for the small share that PING and INFO, which the topology does not
+  # mention, are counted with). Those two come on a clock, whatever the
+  # traffic: a probe's PING every half minute and the collector's INFO once a
+  # minute.
+  redis.cmd.calls:
+    base: 1.0167
+    per: calls
+    load: 1
+    noise: 0
+    cases:
+      - {when: {cmd: PING}, per: none, base: 0.0333, load: 0}
+      - {when: {cmd: INFO}, per: none, base: 0.0167, load: 0}
+  # Microseconds of execution: the sum of what every call of the command
+  # took, in whole microseconds as Redis adds them up. Each call is an
+  # observation around the command's median (the p50 of redis.cmd.latency
+  # below; 1 us for a command not listed here), and a slow node makes every
+  # call longer, not the calls more.
+  redis.cmd.usec:
+    model: distribution
+    base: 1.0167
+    per: calls
+    load: 1
+    noise: 0
+    median: 1
+    sigma: 0.55
+    twin: redis.cmd.calls
+    role: latency
+    cases:
+      - {when: {cmd: GET}, median: 1.3}
+      - {when: {cmd: SET}, median: 3}
+      - {when: {cmd: HGETALL}, median: 5}
+      - {when: {cmd: HSET}, median: 3.5}
+      - {when: {cmd: EXPIRE}, median: 1.8}
+      - {when: {cmd: DEL}, median: 2.3}
+      - {when: {cmd: PING}, per: none, base: 0.0333, load: 0, median: 0.5}
+      - {when: {cmd: INFO}, per: none, base: 0.0167, load: 0, median: 90, sigma: 0.2}
+  # Execution time on the server, without the network: a few microseconds,
+  # reported in seconds. Redis keeps these percentiles from when it started,
+  # so they hardly move while all is well; here they show the node as it is
+  # now, so that a slow one stands out.
+  redis.cmd.latency:
+    model: level
+    base: 0.000001
+    load: 0
+    noise: 0.015
+    role: latency
+    weights:
+      cmd: {GET: 1.3, SET: 3, HGETALL: 5, HSET: 3.5, EXPIRE: 1.8, DEL: 2.3, PING: 0.5, INFO: 90}
+      percentile: {p50: 1, p99: 2.6, p99.9: 8}
+  # Every command counts: one per call, and the probe's and the collector's.
+  redis.commands.processed: {base: 1, per: calls, load: 1, plus: 0.05, noise: 0}
+  redis.commands: {model: level, base: 1, per: calls, load: 1, plus: 0.05, noise: 0.2, min: 0}
+
+  # ---- keyspace
+  # Three GETs or HGETALLs in four find their key: the product and listing
+  # caches miss as often as the services fall through to PostgreSQL. A key
+  # that was evicted is missed when it is next asked for.
+  redis.keyspace.hits: {base: 0.62, per: calls, load: 1, noise: 0}
+  redis.keyspace.misses: {base: 0.175, per: calls, load: 1, noise: 0, role: saturation}
+  # Every product cached with SET ... EX 300 expires five minutes later;
+  # sessions (two weeks) and abandoned carts (a day) add a little.
+  redis.keys.expired: {base: 0.096, per: calls, load: 1, noise: 0}
+  # Nothing is evicted while there is room. At maxmemory keys go as fast as
+  # the lookups that then miss them.
+  redis.keys.evicted: {model: rate, base: 0, surge: 0.7, per: calls, role: saturation}
+  # Nearly all keys are sessions, and all but a few carry a TTL. The keyspace
+  # moves with the memory it takes: 88 thousand keys are what maxmemory holds.
+  redis.db.keys: {model: level, base: 64100, max: 88440, spread: 0.03, load: 0.02, noise: 0.0008, role: saturation, twin: redis.memory.used}
+  redis.db.expires: {model: level, base: 63780, max: 88120, spread: 0.03, load: 0.02, noise: 0.0008, role: saturation, twin: redis.memory.used}
+  redis.db.avg_ttl: {model: level, base: 570M, spread: 0.02, load: 0, noise: 0.015}    # ms: six and a half days
+  redis.tracking_total_keys: {model: constant, value: 0}
+
+  # ---- memory: 72% of maxmemory in use, and under memory pressure all of
+  # it. RSS is used times the fragmentation ratio, which grows from 1.18 to
+  # 1.37 as evictions leave holes. The peak is from the last time the cache
+  # was full, a little over the limit as Redis lets it get before it evicts.
+  redis.maxmemory: {model: constant, value: 104857600}
+  redis.memory.used: {model: level, base: 76M, max: 104857600, spread: 0.03, load: 0.02, noise: 0.002, role: saturation}
+  redis.memory.rss: {model: level, base: 89.68M, max: 143654912, spread: 0.03, load: 0.02, noise: 0.002, role: saturation, twin: redis.memory.used}
+  redis.memory.fragmentation_ratio: {model: level, base: 1.18, min: 1, max: 1.37, load: 0, noise: 0.002, role: saturation}
+  redis.memory.peak: {model: constant, value: 105128560, spread: 0.001}
+  redis.memory.used_memory_overhead: {model: level, base: 8.6M, spread: 0.03, load: 0.02, noise: 0.001}
+  redis.memory.used_memory_startup: {model: constant, value: 1565968, spread: 0.002}
+  redis.memory.lua: {model: constant, value: 31744}
+
+  # ---- clients and connections
+  # Nine client pods, each with a small pool to every primary. When the node
+  # is in trouble their calls time out and they open more (the surge is what
+  # they would open if they could), until maxclients turns them away: 256,
+  # less the ten links of the cluster bus and the replica's.
+  redis.clients.connected: {model: level, base: 21, spread: 0.05, load: 0.3, noise: 0.05, min: 9, max: 245, surge: 600, role: saturation}
+  redis.clients.blocked: {model: constant, value: 0}             # no blocking commands in use
+  redis.clients.max_input_buffer: {model: constant, value: 20480}
+  redis.clients.max_output_buffer: {model: constant, value: 0}
+  # Probes, and pools replacing idle connections; in trouble, a storm of new
+  # ones as calls time out and are retried, more than half of which are
+  # refused once the node is full.
+  redis.connections.received: {base: 0.045, load: 0.2, surge: 12, role: saturation}
+  redis.connections.rejected: {model: rate, base: 0, surge: 15, role: saturation}
+  # Bytes for every command: requests are small except SET (a 1.4 kB
+  # product); replies carry the cached values, and the replication stream to
+  # the replica is output too.
+  redis.net.input: {base: 1, per: calls, load: 1, plus: 0.05, noise: 0, each: 185, sigma: 2.4, twin: redis.commands.processed}
+  redis.net.output: {base: 1, per: calls, load: 1, plus: 0.05, noise: 0, each: 1320, sigma: 1.1, twin: redis.commands.processed}
+
+  # ---- CPU, in seconds of it a second by state: a millisecond of
+  # housekeeping whatever the traffic, and six microseconds for every call.
+  # The states overlap in Redis (user includes user_main_thread). Evicting
+  # and a crowd of connections cost the server CPU; its children are the
+  # snapshots, which do not get busier.
+  redis.cpu.time:
+    model: rate
+    base: 0.000006
+    per: calls
+    load: 1
+    plus: 0.001
+    noise: 0.02
+    role: saturation
+    weights: {state: {user: 0.85, sys: 1.15, user_main_thread: 0.75, sys_main_thread: 1, user_children: 1.1, sys_children: 0.2}}
+    cases:
+      - {when: {state: [user_children, sys_children]}, base: 0, role: none}
+
+  # ---- persistence
+  # Changes pile up until the next snapshot, five minutes after the last: one
+  # call in five is a write.
+  redis.rdb.changes_since_last_save: {model: age, period: 300, base: 0.205, per: calls}
+  redis.latest_fork: {model: level, base: 520, load: 0, noise: 0.06}       # us
+
+  # ---- replication: this node is a primary with one replica in step. While
+  # calls fail the replica's link drops now and then (see the log), and a
+  # scrape in that moment finds no replica.
+  redis.role: {model: constant, value: 1, attrs: {role: [primary]}}
+  redis.slaves.connected: {model: level, base: 1, load: 0, noise: 0, min: 0, surge: -1, role: errors}
+  # The offset advances by the write traffic (about 41 MB a day); the backlog
+  # holds the last megabyte of it, so its first byte follows a megabyte behind.
+  redis.replication.offset: {model: constant, value: 1364213000, spread: 0.01, growth: 0.03}
+  redis.replication.replica_offset: {model: constant, value: 1364213000, spread: 0.01, growth: 0.03}
+  redis.replication.backlog_first_byte_offset: {model: constant, value: 1363149000, spread: 0.01, growth: 0.03002342}
+
+  # ---- cluster
+  redis.mode: {model: constant, value: 1, attrs: {mode: [cluster]}}
+  redis.cluster.cluster_enabled: {model: constant, value: 1}
+  redis.cluster.state: {model: constant, value: 1, attrs: {cluster_state: [ok]}}
+  redis.cluster.known_nodes: {model: constant, value: 6}
+  redis.cluster.node.count: {model: constant, value: 3}           # masters
+  redis.cluster.slots_assigned: {model: constant, value: 16384}
+  redis.cluster.slots_ok: {model: constant, value: 16384}
+  redis.cluster.slots_pfail: {model: constant, value: 0}
+  redis.cluster.slots_fail: {model: constant, value: 0}
+  # Despite their names these two are epochs: the cluster's current epoch,
+  # and each master's own config epoch, which no two masters share.
+  redis.cluster.uptime: {model: constant, value: 6}
+  redis.cluster.node.uptime:
+    model: constant
+    value: 1
+    cases:
+      - {when: {i: 1}, value: 2}
+      - {when: {i: 2}, value: 3}
+  # Gossip: about one PING and one PONG a second each way, whatever the load.
+  redis.cluster.stats_messages_sent: {base: 2.04, load: 0}
+  redis.cluster.stats_messages_received: {base: 2.03, load: 0}
+  redis.cluster.links_buffer_limit_exceeded.count: {base: 0, load: 0}
+
+  # ---- unused features
+  redis.pubsub.*: {model: constant, value: 0}
+  redis.sentinel.*: {model: constant, value: 0}
+  redis.sentinel.tilt_since_seconds: {model: constant, value: -1}
+
+  redis.uptime: {model: uptime}
+
+logs:
+  # ---- an RDB snapshot every five minutes (save 300 100): the parent's
+  # lines, and two from the forked child.
+  - rate: 0.0033
+    load: 0
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * 100 changes in 300 seconds. Saving..."
+    attrs: {log.file.name: redis.log}
+  - rate: 0.0033
+    load: 0
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Background saving started by pid {int:300:32000}"
+    attrs: {log.file.name: redis.log}
+  - rate: 0.0033
+    load: 0
+    severity: info
+    body: "{int:300:32000}:C {time:day} {time:mon} {time:year} {time:clock} * DB saved on disk"
+    attrs: {log.file.name: redis.log}
+  - rate: 0.0033
+    load: 0
+    severity: info
+    body: "{int:300:32000}:C {time:day} {time:mon} {time:year} {time:clock} * Fork CoW for RDB: current {cow=pick:0|1|1|1|2} MB, peak {cow} MB, average {cow} MB"
+    attrs: {log.file.name: redis.log}
+  - rate: 0.0033
+    load: 0
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Background saving terminated with success"
+    attrs: {log.file.name: redis.log}
+
+  # ---- the append-only file doubles and is rewritten about every 30 hours
+  - rate: 0.0000093
+    load: 0
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Starting automatic rewriting of AOF on 100% growth"
+    attrs: {log.file.name: redis.log}
+  - rate: 0.0000093
+    load: 0
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Background append only file rewriting started by pid {int:300:32000}"
+    attrs: {log.file.name: redis.log}
+  - rate: 0.0000093
+    load: 0
+    severity: info
+    body: "{pid=int:300:32000}:C {time:day} {time:mon} {time:year} {time:clock} * Successfully created the temporary AOF base file temp-rewriteaof-bg-{pid}.aof"
+    attrs: {log.file.name: redis.log}
+  - rate: 0.0000093
+    load: 0
+    severity: info
+    body: "{int:300:32000}:C {time:day} {time:mon} {time:year} {time:clock} * Fork CoW for AOF rewrite: current {cow=pick:0|1|1|2} MB, peak {cow} MB, average {cow} MB"
+    attrs: {log.file.name: redis.log}
+  - rate: 0.0000093
+    load: 0
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Background AOF rewrite terminated with success"
+    attrs: {log.file.name: redis.log}
+  - rate: 0.0000093
+    load: 0
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Background AOF rewrite finished successfully"
+    attrs: {log.file.name: redis.log}
+
+  # ---- the disk is busy while the AOF wants its fsync: a few times a day
+  # when a snapshot is being written, twice a minute while the node is slow
+  - rate: 0.00005
+    surge: 0.05
+    load: 0
+    role: latency
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Asynchronous AOF fsync is taking too long (disk is busy?). Writing the AOF buffer without waiting for fsync to complete, this may slow down Redis."
+    attrs: {log.file.name: redis.log}
+
+  # ---- memory pressure: there is no memory left to fork the snapshot's
+  # child, and Redis tries again every few seconds for as long as that lasts
+  - rate: 0
+    surge: 0.16
+    role: saturation
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * 100 changes in 300 seconds. Saving..."
+    attrs: {log.file.name: redis.log}
+  - rate: 0
+    surge: 0.16
+    role: saturation
+    severity: warn
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} # Can't save in background: fork: Cannot allocate memory"
+    attrs: {log.file.name: redis.log}
+
+  # ---- calls fail: the replica's link drops as the clients' connections do,
+  # and it catches up from the backlog. Each primary has its own replica.
+  - rate: 0
+    surge: 0.08
+    role: errors
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Connection with replica 10.0.1{i}.57:6379 lost."
+    attrs: {log.file.name: redis.log}
+  - rate: 0
+    surge: 0.08
+    role: errors
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Replica 10.0.1{i}.57:6379 asks for synchronization"
+    attrs: {log.file.name: redis.log}
+  - rate: 0
+    surge: 0.08
+    role: errors
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Partial resynchronization request from 10.0.1{i}.57:6379 accepted. Sending {int:14:60000} bytes of backlog starting from offset {int:1345000000:1420000000}."
+    attrs: {log.file.name: redis.log}
+  # ...or it has fallen out of the backlog and needs the whole dataset, during
+  # which it answers its clients with LOADING.
+  - rate: 0
+    surge: 0.015
+    role: errors
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Full resync requested by replica 10.0.1{i}.57:6379"
+    attrs: {log.file.name: redis.log}
+  - rate: 0
+    surge: 0.015
+    role: errors
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Starting BGSAVE for SYNC with target: replicas sockets"
+    attrs: {log.file.name: redis.log}
+  - rate: 0
+    surge: 0.015
+    role: errors
+    severity: info
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} * Synchronization with replica 10.0.1{i}.57:6379 succeeded"
+    attrs: {log.file.name: redis.log}
+  - rate: 0
+    surge: 0.006
+    role: errors
+    severity: warn
+    body: "1:M {time:day} {time:mon} {time:year} {time:clock} # Diskless rdb transfer, write error sending DB to replica: Connection reset by peer"
+    attrs: {log.file.name: redis.log}

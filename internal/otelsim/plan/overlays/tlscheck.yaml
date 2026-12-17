@@ -1,0 +1,27 @@
+# The collector's tlscheck receiver: once a minute it reads the certificate
+# each of the shop's public names presents and reports the time until it
+# expires.
+#
+# All three names are served by the same load balancer with one certificate
+# from AWS Certificate Manager, which issues them for 198 days (the other
+# names are among its subject alternative names): 131 days left when the run
+# starts, a second less every second. httpcheck reports the same certificate
+# for the URL it checks.
+unit: tlscheck
+
+entities:
+  target:
+    attrs:
+      tlscheck.target: ["shop.example.com:443", "www.shop.example.com:443", "api.shop.example.com:443"]
+
+defaults:
+  entity: target
+
+metrics:
+  tlscheck.time_left:
+    model: constant
+    value: 11344373
+    growth: -0.007616110647983807
+    attrs:
+      tlscheck.x509.issuer: ["CN=Amazon RSA 2048 M02,O=Amazon,C=US"]
+      tlscheck.x509.cn: [shop.example.com]

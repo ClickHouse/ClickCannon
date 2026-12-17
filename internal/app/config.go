@@ -7,6 +7,7 @@ import (
 	"clickcannon/internal/metricgen"
 	"clickcannon/internal/metrics"
 	"clickcannon/internal/otel"
+	"clickcannon/internal/otelsim"
 	"clickcannon/internal/user"
 	"errors"
 	"flag"
@@ -42,6 +43,7 @@ type Config struct {
 	Generate  generate.Config  `yaml:"generate"`
 	Insert    insert.Config    `yaml:"insert"`
 	OTel      otel.Config      `yaml:"otel"`
+	OTelSim   otelsim.Config   `yaml:"otelsim"`
 	MetricGen metricgen.Config `yaml:"metric_gen"`
 	Metrics   metrics.Config   `yaml:"metrics"`
 	User      user.Config      `yaml:"user"`
@@ -80,8 +82,9 @@ func (c Config) IsLogsData() bool {
 func (c *Config) Validate() error {
 	// data_type drives the block pipeline (disk/generate -> insert/otel). The
 	// metric_gen and user modes don't touch blocks, so a run using only those
-	// may omit it.
-	blockModesEnabled := c.Disk.Enabled || c.Generate.Enabled || c.Insert.Enabled || c.OTel.Enabled
+	// may omit it. So may an otelsim run, which generates every signal and
+	// sends each to its own table.
+	blockModesEnabled := (c.Disk.Enabled || c.Generate.Enabled || c.Insert.Enabled || c.OTel.Enabled) && !c.OTelSim.Enabled
 	if c.App.DataType == "" {
 		if blockModesEnabled {
 			return errors.New("app: data_type must be set (one of: logs, traces, profiles) when disk/generate/insert/otel modes are enabled")
@@ -94,7 +97,11 @@ func (c *Config) Validate() error {
 		return errors.New("disk and generate cannot both be enabled; use one or the other")
 	}
 
-	if c.App.DataType == ConfigDataTypeProfiles && c.OTel.Enabled {
+	if c.OTelSim.Enabled && (c.Disk.Enabled || c.Generate.Enabled) {
+		return errors.New("otelsim is a data source of its own; it cannot be enabled together with disk or generate")
+	}
+
+	if c.App.DataType == ConfigDataTypeProfiles && c.OTel.Enabled && !c.OTelSim.Enabled {
 		return errors.New("otel export does not support data_type: profiles")
 	}
 
@@ -121,7 +128,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("insert: %w", err)
 	}
 
-	if c.Insert.Enabled && c.GetInsertTable() == "" {
+	// An otelsim run names its tables in its own section.
+	if c.Insert.Enabled && !c.OTelSim.Enabled && c.GetInsertTable() == "" {
 		switch c.App.DataType {
 		case ConfigDataTypeLogs:
 			return errors.New("insert: clickhouse: must set logs_table")
@@ -134,6 +142,10 @@ func (c *Config) Validate() error {
 
 	if err := c.OTel.Validate(); err != nil {
 		return fmt.Errorf("otel: %w", err)
+	}
+
+	if err := c.OTelSim.Validate(); err != nil {
+		return fmt.Errorf("otelsim: %w", err)
 	}
 
 	if err := c.MetricGen.Validate(); err != nil {

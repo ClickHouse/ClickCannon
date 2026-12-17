@@ -1,0 +1,192 @@
+# The collector's httpcheck receiver, run in the cluster: a GET every minute
+# of the shop's public health endpoint (through the load balancer, over TLS)
+# and of two services' own health endpoints inside the cluster.
+#
+# All is well: every check answers 200. The receiver reports the status once
+# per class, 1 on the class the answer fell in (with its status code) and 0
+# on the other four (with status code 0). When an incident makes the shop
+# fail, the requests themselves fail (a connection closed or refused): no
+# class is 1 any more, and the error is 1 with Go's error text.
+unit: httpcheck
+
+dimensions:
+  http.url:
+    - https://shop.example.com/healthz
+    - http://frontend.shop.svc.cluster.local:8080/healthz
+    - http://api-gateway.shop.svc.cluster.local:8080/healthz
+  http.method: [GET]
+  network.transport: [tcp]
+
+metrics:
+  # 0 on four classes; on 2xx 1, and 0 once an incident adds more than one
+  # failure in twelve, which is when httpcheck.error (below) becomes 1. (A
+  # ratio, because a whole-number ratio is rounded to the nearest: a check
+  # does not fail in one metric and succeed in the other.)
+  httpcheck.status:
+    value: 0
+    rows:
+      - {http.status_class: 1xx, http.status_code: 0}
+      - {http.status_class: 2xx, http.status_code: 200}
+      - {http.status_class: 3xx, http.status_code: 0}
+      - {http.status_class: 4xx, http.status_code: 0}
+      - {http.status_class: 5xx, http.status_code: 0}
+    cases:
+      - when: {http.status_class: 2xx}
+        model: ratio
+        base: 1
+        max: 1
+        load: 0
+        noise: 0
+        surge: -6
+        role: errors
+
+  # ---- How long a check takes ----------------------------------------------
+  # The whole check, in whole milliseconds, from just before the request to
+  # the body being read: 21 ms for the public endpoint (the TLS handshake,
+  # then the trip out through the load balancer and back), 3 to 4 ms and 2 to
+  # 3 ms inside the cluster. A slow endpoint shows here and nowhere else: the
+  # wait for the answer is in none of the phases below.
+  httpcheck.duration:
+    model: level
+    base: 1
+    load: 0.1
+    noise: 0.08
+    min: 1
+    role: latency
+    weights:
+      http.url:
+        "https://shop.example.com/healthz": 21
+        "http://frontend.shop.svc.cluster.local:8080/healthz": 3.7
+        "http://api-gateway.shop.svc.cluster.local:8080/healthz": 2.4
+  # Its phases, in nanoseconds, as the receiver's client trace times them.
+  # Every check opens a new connection (the servers close an idle one before
+  # the next minute), so each has a DNS lookup and a TCP connect; only the
+  # public endpoint has a TLS handshake.
+  httpcheck.dns.lookup.duration:
+    model: level
+    twin: httpcheck.duration
+    base: 1
+    load: 0
+    noise: 0.08
+    role: none
+    weights:
+      http.url:
+        "https://shop.example.com/healthz": 1900000
+        "http://frontend.shop.svc.cluster.local:8080/healthz": 920000
+        "http://api-gateway.shop.svc.cluster.local:8080/healthz": 890000
+  httpcheck.client.connection.duration:
+    model: level
+    base: 1
+    load: 0
+    noise: 0.06
+    role: none
+    weights:
+      http.url:
+        "https://shop.example.com/healthz": 1200000
+        "http://frontend.shop.svc.cluster.local:8080/healthz": 280000
+        "http://api-gateway.shop.svc.cluster.local:8080/healthz": 260000
+  httpcheck.tls.handshake.duration:
+    model: level
+    twin: httpcheck.duration
+    base: 1
+    load: 0
+    noise: 0.08
+    role: none
+    weights:
+      http.url:
+        "https://shop.example.com/healthz": 8500000
+        "http://frontend.shop.svc.cluster.local:8080/healthz": 0
+        "http://api-gateway.shop.svc.cluster.local:8080/healthz": 0
+  # "Sending the request" is timed from the start of the check to the request
+  # being written, so it contains the lookup, the connect and the handshake:
+  # their sum and a little more. (It shares one random stream with the lookup,
+  # the handshake and the whole check, so that none exceeds what contains it.)
+  httpcheck.client.request.duration:
+    model: level
+    twin: httpcheck.duration
+    base: 1
+    load: 0
+    noise: 0.08
+    role: none
+    weights:
+      http.url:
+        "https://shop.example.com/healthz": 11950000
+        "http://frontend.shop.svc.cluster.local:8080/healthz": 1340000
+        "http://api-gateway.shop.svc.cluster.local:8080/healthz": 1290000
+  # "Receiving the response" is timed from the first byte of the answer to
+  # its headers being parsed: some tens of microseconds.
+  httpcheck.response.duration:
+    model: level
+    base: 1
+    load: 0
+    noise: 0.2
+    role: none
+    weights:
+      http.url:
+        "https://shop.example.com/healthz": 62000
+        "http://frontend.shop.svc.cluster.local:8080/healthz": 41000
+        "http://api-gateway.shop.svc.cluster.local:8080/healthz": 38000
+
+  # ---- What came back ------------------------------------------------------
+  # The frontend answers {"status":"ok"} (the public endpoint is the same
+  # handler behind the load balancer), the gateway a bare "ok".
+  httpcheck.response.size:
+    model: constant
+    value: 1
+    weights:
+      http.url:
+        "https://shop.example.com/healthz": 15
+        "http://frontend.shop.svc.cluster.local:8080/healthz": 15
+        "http://api-gateway.shop.svc.cluster.local:8080/healthz": 2
+  # The public check also validates the body: it contains "ok", and the JSON
+  # path $.status is "ok". Each validation that passes counts one; there is
+  # nothing to validate while the request fails.
+  httpcheck.validation.passed:
+    model: ratio
+    base: 1
+    max: 1
+    load: 0
+    noise: 0
+    surge: -6
+    role: errors
+    rows:
+      - {http.url: "https://shop.example.com/healthz", validation.type: contains}
+      - {http.url: "https://shop.example.com/healthz", validation.type: json_path}
+  httpcheck.validation.failed:
+    model: constant
+    value: 0
+    rows:
+      - {http.url: "https://shop.example.com/healthz", validation.type: contains}
+      - {http.url: "https://shop.example.com/healthz", validation.type: json_path}
+
+  # The load balancer's certificate, from AWS Certificate Manager (which
+  # issues them for 198 days): 131 days left when the run starts, a second
+  # less every second. (tlscheck reports the same certificate.)
+  httpcheck.tls.cert_remaining:
+    model: constant
+    value: 11344373
+    growth: -0.007616110647983807
+    rows:
+      - http.url: "https://shop.example.com/healthz"
+        http.tls.issuer: "CN=Amazon RSA 2048 M02,O=Amazon,C=US"
+        http.tls.cn: shop.example.com
+        http.tls.san: '["shop.example.com","www.shop.example.com","api.shop.example.com"]'
+
+  # 1 while the request itself fails, with Go's error text: the public
+  # endpoint closes the connection without an answer, the services' addresses
+  # refuse it.
+  httpcheck.error:
+    model: ratio
+    base: 0
+    max: 1
+    load: 0
+    noise: 0
+    surge: 6
+    role: errors
+    rows:
+      - http.url: "https://shop.example.com/healthz"
+        error.message: 'Get "https://shop.example.com/healthz": EOF'
+      - http.url: "http://frontend.shop.svc.cluster.local:8080/healthz"
+        error.message: 'Get "http://frontend.shop.svc.cluster.local:8080/healthz": dial tcp 172.20.114.37:8080: connect: connection refused'
+      - http.url: "http://api-gateway.shop.svc.cluster.local:8080/healthz"
+        error.message: 'Get "http://api-gateway.shop.svc.cluster.local:8080/healthz": dial tcp 172.20.87.142:8080: connect: connection refused'

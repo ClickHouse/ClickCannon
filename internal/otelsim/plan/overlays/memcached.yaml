@@ -1,0 +1,122 @@
+# Memcached, as the collector's memcached receiver reports it (one `stats`
+# per scrape), plus the little the server itself writes.
+#
+# The deployment: one memcached 1.6 node started with `-m 1024 -c 1024 -t 4 -v`
+# and used as a look-aside cache with a few counters. It has run for weeks,
+# so the cache is as good as full: items take 82% of the 1 GiB limit (the
+# rest is slab overhead and the room some slab classes still have), nineteen
+# GETs in twenty hit, and a trickle of old items is evicted to make room for
+# new ones.
+#
+# Every rate is per call the services make (`per: calls`); a call is one
+# command. Of a hundred commands eighty are get, seven and a half set, four
+# incr, one touch, and the rest delete, which `stats` does not count here.
+#
+# An incident that saturates the node is a cache too small for what is asked
+# of it: the last room fills, items are evicted and then missed, the hit
+# ratio falls, and connections pile up until the limit turns new ones away.
+# One that makes calls fail shows as clients going away in the middle of a
+# reply.
+unit: memcached
+
+defaults:
+  role: none                      # only the metrics that say so react to incidents
+
+metrics:
+  # ---- commands, and how the lookups went
+  memcached.commands:
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    weights: {command: {get: 0.8, set: 0.075, touch: 0.01, flush: 0}}      # nobody runs flush_all
+  # get hits and misses add up to the get commands. decr is not used. What
+  # was evicted is asked for again, and missed.
+  memcached.operations:
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    weights:
+      operation: {get: 0.8, increment: 0.04, decrement: 0}
+      type: {hit: 0.94, miss: 0.06}
+    cases:
+      - {when: {type: miss}, role: saturation}
+  # hits / (hits + misses). Under pressure it falls as far as the misses above
+  # make it. The receiver reports 0 for an operation that has never run.
+  memcached.operation_hit_ratio:
+    model: ratio
+    base: 94
+    max: 100
+    load: 0
+    noise: 0.0004
+    surge: -18
+    role: saturation
+    cases:
+      - {when: {operation: decrement}, model: constant, value: 0, surge: 0, role: none}
+  # A trickle while there is room in most slab classes; under pressure as
+  # many as the lookups that then miss.
+  memcached.evictions: {base: 0.002, per: calls, load: 1, surge: 0.18, role: saturation}
+
+  # ---- what is stored: 468 thousand items of 1.9 kB on average
+  memcached.bytes: {model: ratio, base: 884M, max: 1073741824, load: 0, noise: 0.0003, role: saturation}
+  memcached.current_items: {model: ratio, base: 468k, max: 568448, load: 0, noise: 0.0003, role: saturation, twin: memcached.bytes}
+
+  # ---- connections: a couple per client pod, kept open; the collector opens
+  # a new one for every scrape. When the node is in trouble the clients' calls
+  # time out and they open more (the surge is what they would open if they
+  # could), up to the limit. That (-c 1024) is on every descriptor the
+  # process has open, some twenty of which are the server's own, so the count
+  # stops near a thousand. A connection over the limit is told "ERROR Too
+  # many open connections" and closed, and is not counted as accepted; the
+  # total grows with the ones that get in as others give up.
+  memcached.connections.current: {model: level, base: 26, load: 0.2, noise: 0.04, min: 2, max: 1000, surge: 3000, role: saturation}
+  memcached.connections.total: {base: 0.05, load: 0.1, surge: 50, role: saturation}
+  memcached.threads: {model: constant, value: 4}
+
+  # ---- network, in bytes for every command: a get is 35 bytes in and, on a
+  # hit, the 1.8 kB value out; a set carries the value in
+  memcached.network:
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    each: 1390
+    sigma: 0.6
+    cases:
+      - {when: {direction: received}, each: 170, sigma: 2.9}
+
+  # ---- CPU, in seconds of it a second: a good millisecond for the server's
+  # own threads (LRU maintainer, crawler, clock) whatever the traffic, and 30
+  # microseconds for every command, two thirds of it all in the kernel.
+  # Evicting and a crowd of connections cost more.
+  memcached.cpu.usage:
+    model: rate
+    base: 0.00003
+    per: calls
+    load: 1
+    plus: 0.0012
+    noise: 0.03
+    role: saturation
+    weights: {state: {system: 0.65, user: 0.35}}
+
+logs:
+  # With -v memcached is silent while all is well, and has nothing to say
+  # about being full either: it is the client that is told. What it writes is
+  # a reply it could not deliver because the client had gone away: a few a
+  # day, and many while calls fail...
+  - rate: 0.000004
+    surge: 0.1
+    per: calls
+    role: errors
+    severity: warn
+    body: "Failed to write, and not due to blocking: {pick:Connection reset by peer|Connection reset by peer|Broken pipe}"
+    attrs: {log.file.name: memcached.log}
+  # ...or while clients give up on a node that is saturated.
+  - rate: 0
+    surge: 0.03
+    per: calls
+    role: saturation
+    severity: warn
+    body: "Failed to write, and not due to blocking: {pick:Connection reset by peer|Connection reset by peer|Broken pipe}"
+    attrs: {log.file.name: memcached.log}

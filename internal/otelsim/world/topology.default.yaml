@@ -1,0 +1,336 @@
+# The default otelsim topology: an online shop.
+#
+# Fourteen services in five languages call each other over HTTP and gRPC, use
+# seven kinds of database, two message brokers and two LLM providers. Every
+# user request enters at the frontend and becomes one trace.
+#
+# Copy this file, change it, and point the spec's `topology:` at your copy to
+# simulate a different system. See docs/otelsim/README.md for the format.
+#
+#   weight       share of user traffic (entry operations only)
+#   latency      the operation's own processing time (median); time spent in
+#                the steps below is added on top
+#   errors       the operation's own failure ratio
+#   probability  how often a step runs (default 1); count repeats it
+#   logs         extra log lines; {placeholders} are filled per request
+
+services:
+  - name: frontend
+    namespace: shop
+    language: nodejs
+    replicas: 2
+    version: 3.14.2
+    operations:
+      - name: GET /
+        weight: 18
+        latency: 3ms
+        logs: ["rendered home page for session {session_id}"]
+        steps:
+          - call: api-gateway/GET /api/products
+          - {call: api-gateway/GET /api/recommendations, probability: 0.7}
+      - name: GET /products/{id}
+        weight: 26
+        latency: 3ms
+        steps:
+          - call: api-gateway/GET /api/products/{id}
+          - {call: api-gateway/GET /api/recommendations, probability: 0.5}
+      - name: GET /search
+        weight: 12
+        latency: 2ms
+        steps:
+          - call: api-gateway/GET /api/search
+      - name: GET /cart
+        weight: 9
+        latency: 2ms
+        steps:
+          - call: api-gateway/GET /api/cart
+      - name: POST /cart/items
+        weight: 10
+        latency: 2ms
+        steps:
+          - call: api-gateway/POST /api/cart/items
+      - name: POST /checkout
+        weight: 4
+        latency: 4ms
+        logs: ["checkout submitted for cart {cart_id}"]
+        steps:
+          - call: api-gateway/POST /api/checkout
+      - name: GET /orders/{id}
+        weight: 5
+        latency: 2ms
+        steps:
+          - call: api-gateway/GET /api/orders/{id}
+      - name: GET /account
+        weight: 4
+        latency: 2ms
+        steps:
+          - call: api-gateway/GET /api/users/me
+      - name: POST /assistant/chat
+        weight: 3
+        latency: 3ms
+        steps:
+          - call: api-gateway/POST /api/assistant/chat
+
+  - name: api-gateway
+    namespace: shop
+    language: go
+    replicas: 3
+    version: 1.42.0
+    operations:
+      - name: GET /api/products
+        latency: 800us
+        steps:
+          - call: catalog-service/shop.catalog.v1.CatalogService/ListProducts
+      - name: GET /api/products/{id}
+        latency: 700us
+        steps:
+          - call: catalog-service/shop.catalog.v1.CatalogService/GetProduct
+      - name: GET /api/recommendations
+        latency: 700us
+        steps:
+          - call: recommendation-service/shop.recommendation.v1.RecommendationService/ListRecommendations
+      - name: GET /api/search
+        latency: 700us
+        steps:
+          - call: search-service/GET /search
+      - name: GET /api/cart
+        latency: 900us
+        steps:
+          - {internal: authenticate, latency: 200us, steps: [{db: {system: redis, operation: GET, statement: "GET session:?", latency: 500us}}]}
+          - call: cart-service/shop.cart.v1.CartService/GetCart
+      - name: POST /api/cart/items
+        latency: 900us
+        logs: ["added sku {sku} to cart {cart_id}"]
+        steps:
+          - {internal: authenticate, latency: 200us, steps: [{db: {system: redis, operation: GET, statement: "GET session:?", latency: 500us}}]}
+          - call: cart-service/shop.cart.v1.CartService/AddItem
+      - name: POST /api/checkout
+        latency: 1200us
+        errors: 0.001
+        steps:
+          - {internal: authenticate, latency: 200us, steps: [{db: {system: redis, operation: GET, statement: "GET session:?", latency: 500us}}]}
+          - call: checkout-service/POST /checkout
+      - name: GET /api/orders/{id}
+        latency: 800us
+        steps:
+          - call: order-service/GET /orders/{id}
+      - name: GET /api/users/me
+        latency: 800us
+        steps:
+          - {internal: authenticate, latency: 200us, steps: [{db: {system: redis, operation: GET, statement: "GET session:?", latency: 500us}}]}
+          - call: user-service/shop.user.v1.UserService/GetUser
+          - {call: order-service/GET /orders, probability: 0.6}
+      - name: POST /api/assistant/chat
+        latency: 900us
+        steps:
+          - call: assistant-service/POST /chat
+
+  - name: catalog-service
+    namespace: shop
+    language: go
+    replicas: 2
+    version: 2.8.1
+    operations:
+      - name: shop.catalog.v1.CatalogService/ListProducts
+        latency: 900us
+        steps:
+          - db: {system: redis, operation: GET, statement: "GET catalog:list:?", latency: 600us}
+          - db: {system: postgresql, namespace: catalog, collection: products, operation: SELECT, statement: "SELECT id, name, price_cents, currency, stock FROM products WHERE category_id = $1 ORDER BY rank LIMIT $2", latency: 4ms, rows: 24}
+            probability: 0.35
+      - name: shop.catalog.v1.CatalogService/GetProduct
+        latency: 500us
+        errors: 0.0005
+        steps:
+          - db: {system: redis, operation: GET, statement: "GET catalog:product:?", latency: 500us}
+          - db: {system: postgresql, namespace: catalog, collection: products, operation: SELECT, statement: "SELECT id, name, description, price_cents, currency, stock FROM products WHERE id = $1", latency: 2ms, rows: 1}
+            probability: 0.25
+          - db: {system: redis, operation: SET, statement: "SET catalog:product:? ? EX 300", latency: 500us}
+            probability: 0.25
+
+  - name: cart-service
+    namespace: shop
+    language: dotnet
+    replicas: 2
+    version: 1.19.0
+    operations:
+      - name: shop.cart.v1.CartService/GetCart
+        latency: 700us
+        steps:
+          - db: {system: redis, operation: HGETALL, statement: "HGETALL cart:?", latency: 700us}
+          - {call: catalog-service/shop.catalog.v1.CatalogService/GetProduct, count: 2}
+      - name: shop.cart.v1.CartService/AddItem
+        latency: 800us
+        logs: ["cart {cart_id} now has {n} items"]
+        steps:
+          - call: catalog-service/shop.catalog.v1.CatalogService/GetProduct
+          - db: {system: redis, operation: HSET, statement: "HSET cart:? ? ?", latency: 700us}
+          - db: {system: redis, operation: EXPIRE, statement: "EXPIRE cart:? 86400", latency: 400us}
+      - name: shop.cart.v1.CartService/EmptyCart
+        latency: 500us
+        steps:
+          - db: {system: redis, operation: DEL, statement: "DEL cart:?", latency: 500us}
+
+  - name: checkout-service
+    namespace: shop
+    language: java
+    replicas: 2
+    version: 4.6.3
+    operations:
+      - name: POST /checkout
+        latency: 6ms
+        errors: 0.002
+        logs:
+          - "starting checkout for user {user_id}, cart {cart_id}"
+          - "order {order_id} placed: {n} items, total {amount} EUR"
+        steps:
+          - call: cart-service/shop.cart.v1.CartService/GetCart
+          - call: user-service/shop.user.v1.UserService/GetUser
+          - call: inventory-service/shop.inventory.v1.InventoryService/Reserve
+          - call: fraud-service/shop.fraud.v1.FraudService/Score
+          - call: payment-service/POST /payments
+          - publish: {system: kafka, destination: orders}
+          - call: cart-service/shop.cart.v1.CartService/EmptyCart
+
+  - name: inventory-service
+    namespace: shop
+    language: java
+    replicas: 2
+    version: 2.2.7
+    operations:
+      - name: shop.inventory.v1.InventoryService/Reserve
+        latency: 2ms
+        errors: 0.004
+        logs: ["reserved {n} units of {sku} for order {order_id}"]
+        steps:
+          - db: {system: postgresql, namespace: inventory, collection: stock_levels, operation: SELECT, statement: "SELECT sku, available, reserved FROM stock_levels WHERE sku = ANY($1) FOR UPDATE", latency: 5ms, rows: 3}
+          - db: {system: postgresql, namespace: inventory, collection: stock_levels, operation: UPDATE, statement: "UPDATE stock_levels SET reserved = reserved + $1 WHERE sku = $2", latency: 4ms, rows: 1}
+            count: 2
+          - db: {system: postgresql, namespace: inventory, collection: reservations, operation: INSERT, statement: "INSERT INTO reservations (order_id, sku, quantity, expires_at) VALUES ($1, $2, $3, $4)", latency: 3ms, rows: 1}
+
+  - name: fraud-service
+    namespace: shop
+    language: java
+    replicas: 1
+    version: 1.9.4
+    operations:
+      - name: shop.fraud.v1.FraudService/Score
+        latency: 9ms
+        errors: 0.001
+        logs: ["risk score {score} for order {order_id}"]
+        steps:
+          - db: {system: oracle.db, namespace: RISK, collection: CUSTOMER_PROFILE, operation: SELECT, statement: "SELECT risk_tier, chargeback_count, account_age_days FROM customer_profile WHERE customer_id = :1", latency: 6ms, rows: 1}
+          - db: {system: oracle.db, namespace: RISK, collection: RISK_DECISION, operation: INSERT, statement: "INSERT INTO risk_decision (order_id, customer_id, score, decision, decided_at) VALUES (:1, :2, :3, :4, SYSTIMESTAMP)", latency: 5ms, rows: 1}
+
+  - name: payment-service
+    namespace: shop
+    language: nodejs
+    replicas: 2
+    version: 5.3.0
+    operations:
+      - name: POST /payments
+        latency: 4ms
+        errors: 0.003
+        logs: ["charging {amount} EUR for order {order_id}", "payment {payment_id} captured"]
+        steps:
+          - db: {system: mysql, namespace: payments, collection: payments, operation: INSERT, statement: "INSERT INTO payments (id, order_id, amount_cents, currency, status) VALUES (?, ?, ?, ?, 'pending')", latency: 3ms, rows: 1}
+          - http: {method: POST, url: "https://api.paylane.example/v1/charges", latency: 180ms, errors: 0.012}
+          - db: {system: mysql, namespace: payments, collection: payments, operation: UPDATE, statement: "UPDATE payments SET status = ?, provider_ref = ? WHERE id = ?", latency: 3ms, rows: 1}
+
+  - name: user-service
+    namespace: shop
+    language: dotnet
+    replicas: 2
+    version: 3.1.5
+    operations:
+      - name: shop.user.v1.UserService/GetUser
+        latency: 900us
+        errors: 0.0005
+        steps:
+          - db: {system: microsoft.sql_server, namespace: Accounts, collection: Users, operation: SELECT, statement: "SELECT Id, Email, DisplayName, Tier, CreatedAt FROM dbo.Users WHERE Id = @p0", latency: 3ms, rows: 1}
+          - db: {system: microsoft.sql_server, namespace: Accounts, collection: Addresses, operation: SELECT, statement: "SELECT Id, Line1, City, PostalCode, Country FROM dbo.Addresses WHERE UserId = @p0 AND IsDefault = 1", latency: 3ms, rows: 1}
+            probability: 0.5
+
+  - name: order-service
+    namespace: shop
+    language: python
+    replicas: 2
+    version: 2.11.2
+    operations:
+      - name: GET /orders/{id}
+        latency: 2ms
+        errors: 0.001
+        steps:
+          - db: {system: mongodb, namespace: orders, collection: orders, operation: find, latency: 3ms, rows: 1}
+      - name: GET /orders
+        latency: 2ms
+        steps:
+          - db: {system: mongodb, namespace: orders, collection: orders, operation: find, latency: 6ms, rows: 8}
+      - name: orders process
+        consume: {system: kafka, destination: orders, group: order-service}
+        latency: 5ms
+        errors: 0.002
+        logs: ["persisted order {order_id} for user {user_id}"]
+        steps:
+          - db: {system: mongodb, namespace: orders, collection: orders, operation: insert, latency: 4ms, rows: 1}
+          - publish: {system: rabbitmq, destination: order.notifications}
+
+  - name: notification-service
+    namespace: shop
+    language: python
+    replicas: 1
+    version: 1.6.0
+    operations:
+      - name: order.notifications process
+        consume: {system: rabbitmq, destination: order.notifications, group: notification-service}
+        latency: 4ms
+        errors: 0.004
+        logs: ["sent order confirmation email for order {order_id}"]
+        steps:
+          - http: {method: POST, url: "https://api.mailrelay.example/v3/send", latency: 120ms, errors: 0.008}
+
+  - name: search-service
+    namespace: shop
+    language: java
+    replicas: 2
+    version: 1.27.0
+    operations:
+      - name: GET /search
+        latency: 3ms
+        errors: 0.001
+        logs: ["search for '{query}' returned {n} hits"]
+        steps:
+          - db: {system: elasticsearch, namespace: shop, collection: products-v7, operation: search, statement: '{"query":{"multi_match":{"query":"?","fields":["name^3","description","brand"]}},"size":"?"}', latency: 14ms, rows: 20}
+
+  - name: recommendation-service
+    namespace: shop
+    language: python
+    replicas: 2
+    version: 0.38.1
+    operations:
+      - name: shop.recommendation.v1.RecommendationService/ListRecommendations
+        latency: 3ms
+        errors: 0.001
+        steps:
+          - db: {system: redis, operation: GET, statement: "GET recs:user:?", latency: 600us}
+          - genai: {operation: embeddings, provider: openai, model: text-embedding-3-small, input_tokens: 48, latency: 90ms, errors: 0.004}
+            probability: 0.3
+          - {call: catalog-service/shop.catalog.v1.CatalogService/ListProducts, probability: 0.3}
+
+  - name: assistant-service
+    namespace: shop
+    language: python
+    replicas: 1
+    version: 0.9.3
+    operations:
+      - name: POST /chat
+        latency: 5ms
+        errors: 0.002
+        logs: ["assistant answered conversation {conversation_id} with {n} tool calls"]
+        steps:
+          - genai: {operation: invoke_agent, agent: shop-assistant, provider: anthropic, model: claude-sonnet-4-5}
+            steps:
+              - genai: {operation: chat, provider: anthropic, model: claude-sonnet-4-5, input_tokens: 1450, output_tokens: 85, latency: 900ms, errors: 0.006, finish: tool_use}
+              - genai: {operation: execute_tool, tool: search_products}
+                steps:
+                  - call: search-service/GET /search
+              - genai: {operation: chat, provider: anthropic, model: claude-sonnet-4-5, input_tokens: 2300, output_tokens: 340, latency: 2600ms, errors: 0.006}

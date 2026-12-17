@@ -1,0 +1,2566 @@
+# otelsim spec: what to simulate and which telemetry to emit.
+#
+# Generated from the catalog below. Every unit and every metric is listed;
+# switch one off by changing its `true` to `false`. After a spec sync, run
+#   clickcannon otelsim upgrade <this file>
+# to add anything new upstream without losing your choices.
+#
+#   semconv            v1.46.0 (open-telemetry/semantic-conventions)
+#   genai              v0.1.0 (open-telemetry/semantic-conventions-genai)
+#   collector-contrib  v0.167.0 (open-telemetry/opentelemetry-collector-contrib)
+
+version: 1
+
+# A seed makes the run reproducible: the same spec, seed and time window
+# always produce the same telemetry. Left out, ClickCannon's app.seed is used.
+# seed: my-seed
+
+time:
+  # History to generate before going live, as fast as the sink accepts it.
+  # "24h", "7d", or "0" for none.
+  backfill: 24h
+  # Keep generating in real time once the backfill is done.
+  live: true
+  # How often every metric is reported.
+  interval: 1m
+  # End of the backfill window (RFC 3339). Left out, it is the moment the run
+  # starts. Set it, with a seed, to regenerate exactly the same data.
+  # end: "2026-01-01T00:00:00Z"
+
+# Whole signals. Logs include the events listed under each unit.
+signals:
+  metrics: true
+  traces: true
+  logs: true
+
+# The user traffic that drives everything. Each request is one trace, and
+# every load-following metric rises and falls with it.
+load:
+  rps: 5          # mean user requests per second
+  diurnal: 0.5    # day/night swing: 0 is flat, 0.5 is half to one and a half times the mean
+  weekly: 0.25    # how much quieter weekends are
+  peak_hour: 14  # hour of the day (UTC) when traffic peaks
+  noise: 0.12     # slow random drift around the daily curve
+
+# The simulated environment. Pods, hosts and infrastructure instances are
+# spread across the nodes; the same names appear in every signal.
+world:
+  cluster: prod-eu-west-1
+  environment: production
+  cloud:
+    provider: aws   # aws | gcp | azure
+    region: eu-west-1
+  nodes: 4
+
+# The services and how they call each other. Left out, the built-in online
+# shop is used; `clickcannon otelsim init --topology <file>` writes it out as
+# a starting point for your own.
+# topology: topology.yaml
+
+# A directory of your own overlays: files that say how one unit's metrics
+# and logs behave, each replacing the built-in overlay of its unit. See
+# docs/otelsim/overlays.md.
+# overlays: overlays
+
+limits:
+  # Most attribute combinations one metric reports for one entity.
+  series_per_metric: 48
+  # A run whose plan has more time series than this stops before writing.
+  max_series: 2000000
+
+# Incidents disturb part of the system for a while, in every signal at once:
+# spans slow down and fail, error logs appear, latency histograms shift and
+# saturation metrics climb. `start` counts from the end of the backfill
+# window ("-5h" is five hours before the run goes live) or is an RFC 3339
+# time; `every` repeats the incident. A target is a unit id, a service name,
+# an external dependency, or "*". Delete the list for an uneventful run.
+incidents:
+  - name: "postgresql slow queries"
+    start: "-5h"
+    duration: 25m
+    target: postgresql
+    latency: 6      # times slower
+    errors: 0.03    # added failure ratio
+    saturation: 0.85 # 0 to 1
+  - name: "payment provider outage"
+    start: "-90m"
+    duration: 12m
+    target: api.paylane.example
+    latency: 3      # times slower
+    errors: 0.45    # added failure ratio
+  - name: "redis memory pressure"
+    start: "-7h"
+    duration: 10m
+    every: 8h
+    target: redis
+    latency: 2.5      # times slower
+    saturation: 0.8 # 0 to 1
+  - name: "sqlserver blocking and deadlocks"
+    start: "-3h"
+    duration: 20m
+    every: 6h
+    target: sqlserver
+    latency: 2      # times slower
+    errors: 0.04    # added failure ratio
+    saturation: 0.8 # 0 to 1
+  - name: "oracle row lock contention"
+    start: "-4h"
+    duration: 15m
+    every: 8h
+    target: oracledb
+    latency: 4      # times slower
+    errors: 0.03    # added failure ratio
+    saturation: 0.85 # 0 to 1
+
+# What happens to a unit, metric or event that is not listed below (for
+# example one added by a later spec sync). To run only a few units, set
+# `units: false` here and `enabled: true` on the ones you want.
+defaults:
+  units: true
+  metrics: true
+
+# Units. `enabled` switches a whole unit; each metric and event can also be
+# switched on its own. `instances` (not shown) sets how many independent
+# instances of an infrastructure unit to simulate, and `interval` overrides
+# time.interval for one unit.
+#
+# Everything is on, with one exception: a metric whose name ends in @v1 is
+# the newer form of the metric before the @ (other attributes, sometimes
+# another unit of measure). Upstream reports it only behind a feature gate,
+# so it is listed switched off. Switched on, the metric is reported in both
+# forms under the one name, as a collector with the gate enabled does.
+units:
+
+  # ==========================================================================
+  # application
+  # ==========================================================================
+
+  # Azure SDK clients: 2 metrics, 1 events, 2 span definitions. From semconv/azure.
+  azure:
+    enabled: true
+    metrics:
+      azure.cosmosdb.client.active_instance.count: true
+      azure.cosmosdb.client.operation.request_charge: true
+    events:
+      azure.resource.log: true
+
+  # Database clients: 11 metrics, 1 events, 14 span definitions. From semconv/db.
+  db:
+    enabled: true
+    metrics:
+      db.client.connection.count: true
+      db.client.connection.create_time: true
+      db.client.connection.idle.max: true
+      db.client.connection.idle.min: true
+      db.client.connection.limit: true
+      db.client.connection.pending_requests: true
+      db.client.connection.timeouts: true
+      db.client.connection.use_time: true
+      db.client.connection.wait_time: true
+      db.client.operation.duration: true
+      db.client.response.returned_rows: true
+    events:
+      db.client.operation.exception: true
+
+  # DNS lookups: 1 metric. From semconv/dns.
+  dns:
+    enabled: true
+    metrics:
+      dns.lookup.duration: true
+
+  # Functions as a service: 9 metrics, 1 events, 5 span definitions. From semconv/faas.
+  faas:
+    enabled: true
+    metrics:
+      faas.coldstarts: true
+      faas.cpu_usage: true
+      faas.errors: true
+      faas.init_duration: true
+      faas.invocations: true
+      faas.invoke_duration: true
+      faas.mem_usage: true
+      faas.net_io: true
+      faas.timeouts: true
+    events:
+      faas.invocation.exception: true
+
+  # Generative AI clients: 22 metrics, 11 events, 21 span definitions. From genai/gen_ai.
+  gen_ai:
+    enabled: true
+    metrics:
+      gen_ai.client.embeddings.duration: true
+      gen_ai.client.embeddings.operation.input_tokens: true
+      gen_ai.client.inference.duration: true
+      gen_ai.client.inference.operation.input_tokens: true
+      gen_ai.client.inference.operation.output_tokens: true
+      gen_ai.client.inference.time_per_output_chunk: true
+      gen_ai.client.inference.time_to_first_chunk: true
+      gen_ai.client.inference.usage.cache_read.input_tokens: true
+      gen_ai.client.inference.usage.cache_write.input_tokens: true
+      gen_ai.client.inference.usage.input_tokens: true
+      gen_ai.client.inference.usage.output_tokens: true
+      gen_ai.client.inference.usage.reasoning.output_tokens: true
+      gen_ai.client.invoke_agent.duration: true
+      gen_ai.client.operation.duration: true
+      gen_ai.execute_tool.duration: true
+      gen_ai.invoke_agent.duration: true
+      gen_ai.invoke_agent.inference_calls: true
+      gen_ai.invoke_agent.tool_calls: true
+      gen_ai.retrieval.duration: true
+      gen_ai.server.request.duration: true
+      gen_ai.server.time_per_output_token: true
+      gen_ai.server.time_to_first_token: true
+    events:
+      gen_ai.client.embeddings.exception: true
+      gen_ai.client.fetch_response.exception: true
+      gen_ai.client.inference.exception: true
+      gen_ai.client.inference.operation.details: true
+      gen_ai.client.invoke_agent.exception: true
+      gen_ai.client.operation.exception: true
+      gen_ai.client.realtime_session.ended: true
+      gen_ai.client.realtime_session.started: true
+      gen_ai.evaluation.result: true
+      gen_ai.execute_tool.exception: true
+      gen_ai.invoke_agent.exception: true
+
+  # HTTP clients and servers: 10 metrics, 2 events, 3 span definitions. From semconv/http, genai/http.
+  http:
+    enabled: true
+    metrics:
+      http.client.active_requests: true
+      http.client.connection.duration: true
+      http.client.open_connections: true
+      http.client.request.body.size: true
+      http.client.request.duration: true
+      http.client.response.body.size: true
+      http.server.active_requests: true
+      http.server.request.body.size: true
+      http.server.request.duration: true
+      http.server.response.body.size: true
+    events:
+      http.client.request.exception: true
+      http.server.request.exception: true
+
+  # Model Context Protocol: 4 metrics, 2 span definitions. From genai/mcp.
+  mcp:
+    enabled: true
+    metrics:
+      mcp.client.operation.duration: true
+      mcp.client.session.duration: true
+      mcp.server.operation.duration: true
+      mcp.server.session.duration: true
+
+  # Messaging clients: 4 metrics, 5 events, 41 span definitions. From semconv/messaging.
+  messaging:
+    enabled: true
+    metrics:
+      messaging.client.consumed.messages: true
+      messaging.client.operation.duration: true
+      messaging.client.sent.messages: true
+      messaging.process.duration: true
+    events:
+      messaging.create.exception: true
+      messaging.process.exception: true
+      messaging.receive.exception: true
+      messaging.send.exception: true
+      messaging.settle.exception: true
+
+  # RPC clients and servers (gRPC and others): 2 metrics, 2 events, 11 span definitions. From semconv/rpc, genai/rpc.
+  rpc:
+    enabled: true
+    metrics:
+      rpc.client.call.duration: true
+      rpc.server.call.duration: true
+    events:
+      rpc.client.call.exception: true
+      rpc.server.call.exception: true
+
+  # ==========================================================================
+  # runtime
+  # ==========================================================================
+
+  # ASP.NET Core: 29 metrics. From semconv/aspnetcore.
+  aspnetcore:
+    enabled: true
+    metrics:
+      aspnetcore.authentication.authenticate.duration: true
+      aspnetcore.authentication.challenges: true
+      aspnetcore.authentication.forbids: true
+      aspnetcore.authentication.sign_ins: true
+      aspnetcore.authentication.sign_outs: true
+      aspnetcore.authorization.attempts: true
+      aspnetcore.diagnostics.exceptions: true
+      aspnetcore.identity.sign_in.authenticate.duration: true
+      aspnetcore.identity.sign_in.check_password_attempts: true
+      aspnetcore.identity.sign_in.sign_ins: true
+      aspnetcore.identity.sign_in.sign_outs: true
+      aspnetcore.identity.sign_in.two_factor_clients_forgotten: true
+      aspnetcore.identity.sign_in.two_factor_clients_remembered: true
+      aspnetcore.identity.user.check_password_attempts: true
+      aspnetcore.identity.user.create.duration: true
+      aspnetcore.identity.user.delete.duration: true
+      aspnetcore.identity.user.generated_tokens: true
+      aspnetcore.identity.user.update.duration: true
+      aspnetcore.identity.user.verify_token_attempts: true
+      aspnetcore.memory_pool.allocated: true
+      aspnetcore.memory_pool.evicted: true
+      aspnetcore.memory_pool.pooled: true
+      aspnetcore.memory_pool.rented: true
+      aspnetcore.rate_limiting.active_request_leases: true
+      aspnetcore.rate_limiting.queued_requests: true
+      aspnetcore.rate_limiting.request.time_in_queue: true
+      aspnetcore.rate_limiting.request_lease.duration: true
+      aspnetcore.rate_limiting.requests: true
+      aspnetcore.routing.match_attempts: true
+
+  # CPython runtime: 3 metrics. From semconv/cpython.
+  cpython:
+    enabled: true
+    metrics:
+      cpython.gc.collected_objects: true
+      cpython.gc.collections: true
+      cpython.gc.uncollectable_objects: true
+
+  # .NET runtime: 19 metrics, 5 span definitions. From semconv/dotnet.
+  dotnet:
+    enabled: true
+    metrics:
+      dotnet.assembly.count: true
+      dotnet.exceptions: true
+      dotnet.gc.collections: true
+      dotnet.gc.heap.total_allocated: true
+      dotnet.gc.last_collection.heap.fragmentation.size: true
+      dotnet.gc.last_collection.heap.size: true
+      dotnet.gc.last_collection.memory.committed_size: true
+      dotnet.gc.pause.time: true
+      dotnet.jit.compilation.time: true
+      dotnet.jit.compiled_il.size: true
+      dotnet.jit.compiled_methods: true
+      dotnet.monitor.lock_contentions: true
+      dotnet.process.cpu.count: true
+      dotnet.process.cpu.time: true
+      dotnet.process.memory.working_set: true
+      dotnet.thread_pool.queue.length: true
+      dotnet.thread_pool.thread.count: true
+      dotnet.thread_pool.work_item.count: true
+      dotnet.timer.count: true
+
+  # Go runtime: 13 metrics. From semconv/go.
+  go:
+    enabled: true
+    metrics:
+      go.config.gogc: true
+      go.cpu.time: true
+      go.goroutine.count: true
+      go.memory.allocated: true
+      go.memory.allocations: true
+      go.memory.gc.cycles: true
+      go.memory.gc.goal: true
+      go.memory.gc.pause.duration: true
+      go.memory.limit: true
+      go.memory.used: true
+      go.mutex.wait.time: true
+      go.processor.limit: true
+      go.schedule.duration: true
+
+  # Java Virtual Machine: 27 metrics. From semconv/jvm.
+  jvm:
+    enabled: true
+    metrics:
+      jvm.buffer.count: true
+      jvm.buffer.memory.limit: true
+      jvm.buffer.memory.used: true
+      jvm.class.count: true
+      jvm.class.loaded: true
+      jvm.class.unloaded: true
+      jvm.cpu.count: true
+      jvm.cpu.recent_utilization: true
+      jvm.cpu.time: true
+      jvm.executor.queue.capacity: true
+      jvm.executor.queue.size: true
+      jvm.executor.task.completed: true
+      jvm.executor.task.rejected: true
+      jvm.executor.thread.core: true
+      jvm.executor.thread.count: true
+      jvm.executor.thread.limit: true
+      jvm.file_descriptor.count: true
+      jvm.file_descriptor.limit: true
+      jvm.gc.duration: true
+      jvm.memory.committed: true
+      jvm.memory.init: true
+      jvm.memory.limit: true
+      jvm.memory.used: true
+      jvm.memory.used_after_last_gc: true
+      jvm.system.cpu.load_1m: true
+      jvm.system.cpu.utilization: true
+      jvm.thread.count: true
+
+  # Kestrel web server: 8 metrics. From semconv/kestrel.
+  kestrel:
+    enabled: true
+    metrics:
+      kestrel.active_connections: true
+      kestrel.active_tls_handshakes: true
+      kestrel.connection.duration: true
+      kestrel.queued_connections: true
+      kestrel.queued_requests: true
+      kestrel.rejected_connections: true
+      kestrel.tls_handshake.duration: true
+      kestrel.upgraded_connections: true
+
+  # Node.js runtime: 9 metrics. From semconv/nodejs.
+  nodejs:
+    enabled: true
+    metrics:
+      nodejs.eventloop.delay.max: true
+      nodejs.eventloop.delay.mean: true
+      nodejs.eventloop.delay.min: true
+      nodejs.eventloop.delay.p50: true
+      nodejs.eventloop.delay.p90: true
+      nodejs.eventloop.delay.p99: true
+      nodejs.eventloop.delay.stddev: true
+      nodejs.eventloop.time: true
+      nodejs.eventloop.utilization: true
+
+  # SignalR: 2 metrics. From semconv/signalr.
+  signalr:
+    enabled: true
+    metrics:
+      signalr.server.active_connections: true
+      signalr.server.connection.duration: true
+
+  # V8 JavaScript engine: 6 metrics. From semconv/v8js.
+  v8js:
+    enabled: true
+    metrics:
+      v8js.gc.duration: true
+      v8js.memory.heap.space.available_size: true
+      v8js.memory.heap.space.physical_size: true
+      v8js.memory.heap.space.size: true
+      v8js.memory.heap.used: true
+      v8js.resource.active: true
+
+  # ==========================================================================
+  # database
+  # ==========================================================================
+
+  # Aerospike: 14 metrics. From receiver/aerospike.
+  aerospike:
+    enabled: true
+    metrics:
+      aerospike.namespace.disk.available: true
+      aerospike.namespace.geojson.region_query_cells: true
+      aerospike.namespace.geojson.region_query_false_positive: true
+      aerospike.namespace.geojson.region_query_points: true
+      aerospike.namespace.geojson.region_query_requests: true
+      aerospike.namespace.memory.free: true
+      aerospike.namespace.memory.usage: true
+      aerospike.namespace.query.count: true
+      aerospike.namespace.scan.count: true
+      aerospike.namespace.transaction.count: true
+      aerospike.node.connection.count: true
+      aerospike.node.connection.open: true
+      aerospike.node.memory.free: true
+      aerospike.node.query.tracked: true
+
+  # CouchDB: 8 metrics. From receiver/couchdb.
+  couchdb:
+    enabled: true
+    metrics:
+      couchdb.average_request_time: true
+      couchdb.database.open: true
+      couchdb.database.operations: true
+      couchdb.file_descriptor.open: true
+      couchdb.httpd.bulk_requests: true
+      couchdb.httpd.requests: true
+      couchdb.httpd.responses: true
+      couchdb.httpd.views: true
+
+  # Elasticsearch: 92 metrics. From receiver/elasticsearch.
+  elasticsearch:
+    enabled: true
+    metrics:
+      elasticsearch.breaker.memory.estimated: true
+      elasticsearch.breaker.memory.limit: true
+      elasticsearch.breaker.tripped: true
+      elasticsearch.cluster.data_nodes: true
+      elasticsearch.cluster.health: true
+      elasticsearch.cluster.in_flight_fetch: true
+      elasticsearch.cluster.indices.cache.evictions: true
+      elasticsearch.cluster.nodes: true
+      elasticsearch.cluster.pending_tasks: true
+      elasticsearch.cluster.published_states.differences: true
+      elasticsearch.cluster.published_states.full: true
+      elasticsearch.cluster.shards: true
+      elasticsearch.cluster.state_queue: true
+      elasticsearch.cluster.state_update.count: true
+      elasticsearch.cluster.state_update.time: true
+      elasticsearch.index.cache.evictions: true
+      elasticsearch.index.cache.memory.usage: true
+      elasticsearch.index.cache.size: true
+      elasticsearch.index.documents: true
+      elasticsearch.index.operations.completed: true
+      elasticsearch.index.operations.merge.current: true
+      elasticsearch.index.operations.merge.docs_count: true
+      elasticsearch.index.operations.merge.size: true
+      elasticsearch.index.operations.time: true
+      elasticsearch.index.segments.count: true
+      elasticsearch.index.segments.memory: true
+      elasticsearch.index.segments.size: true
+      elasticsearch.index.shards.size: true
+      elasticsearch.index.translog.operations: true
+      elasticsearch.index.translog.size: true
+      elasticsearch.indexing_pressure.memory.limit: true
+      elasticsearch.indexing_pressure.memory.total.primary_rejections: true
+      elasticsearch.indexing_pressure.memory.total.replica_rejections: true
+      elasticsearch.memory.indexing_pressure: true
+      elasticsearch.node.cache.count: true
+      elasticsearch.node.cache.evictions: true
+      elasticsearch.node.cache.memory.usage: true
+      elasticsearch.node.cache.size: true
+      elasticsearch.node.cluster.connections: true
+      elasticsearch.node.cluster.io: true
+      elasticsearch.node.disk.io.read: true
+      elasticsearch.node.disk.io.write: true
+      elasticsearch.node.documents: true
+      elasticsearch.node.fs.disk.available: true
+      elasticsearch.node.fs.disk.free: true
+      elasticsearch.node.fs.disk.total: true
+      elasticsearch.node.http.connections: true
+      elasticsearch.node.ingest.documents: true
+      elasticsearch.node.ingest.documents.current: true
+      elasticsearch.node.ingest.operations.failed: true
+      elasticsearch.node.open_files: true
+      elasticsearch.node.operations.completed: true
+      elasticsearch.node.operations.current: true
+      elasticsearch.node.operations.get.completed: true
+      elasticsearch.node.operations.get.time: true
+      elasticsearch.node.operations.time: true
+      elasticsearch.node.pipeline.ingest.documents.current: true
+      elasticsearch.node.pipeline.ingest.documents.preprocessed: true
+      elasticsearch.node.pipeline.ingest.operations.failed: true
+      elasticsearch.node.script.cache_evictions: true
+      elasticsearch.node.script.compilation_limit_triggered: true
+      elasticsearch.node.script.compilations: true
+      elasticsearch.node.segments.memory: true
+      elasticsearch.node.shards.data_set.size: true
+      elasticsearch.node.shards.reserved.size: true
+      elasticsearch.node.shards.size: true
+      elasticsearch.node.thread_pool.tasks.finished: true
+      elasticsearch.node.thread_pool.tasks.queued: true
+      elasticsearch.node.thread_pool.threads: true
+      elasticsearch.node.translog.operations: true
+      elasticsearch.node.translog.size: true
+      elasticsearch.node.translog.uncommitted.size: true
+      elasticsearch.os.cpu.load_avg.15m: true
+      elasticsearch.os.cpu.load_avg.1m: true
+      elasticsearch.os.cpu.load_avg.5m: true
+      elasticsearch.os.cpu.usage: true
+      elasticsearch.os.memory: true
+      elasticsearch.process.cpu.time: true
+      elasticsearch.process.cpu.usage: true
+      elasticsearch.process.memory.virtual: true
+      jvm.classes.loaded: true
+      jvm.gc.collections.count: true
+      jvm.gc.collections.elapsed: true
+      jvm.memory.heap.committed: true
+      jvm.memory.heap.max: true
+      jvm.memory.heap.used: true
+      jvm.memory.heap.utilization: true
+      jvm.memory.nonheap.committed: true
+      jvm.memory.nonheap.used: true
+      jvm.memory.pool.max: true
+      jvm.memory.pool.used: true
+      jvm.threads.count: true
+
+  # Memcached: 11 metrics. From receiver/memcached.
+  memcached:
+    enabled: true
+    metrics:
+      memcached.bytes: true
+      memcached.commands: true
+      memcached.connections.current: true
+      memcached.connections.total: true
+      memcached.cpu.usage: true
+      memcached.current_items: true
+      memcached.evictions: true
+      memcached.network: true
+      memcached.operation_hit_ratio: true
+      memcached.operations: true
+      memcached.threads: true
+
+  # MongoDB: 67 metrics, 2 events. From receiver/mongodb.
+  mongodb:
+    enabled: true
+    metrics:
+      mongodb.active.reads: true
+      mongodb.active.writes: true
+      mongodb.assert.count: true
+      mongodb.cache.operations: true
+      mongodb.collection.count: true
+      mongodb.commands.rate: true
+      mongodb.connection.count: true
+      mongodb.cursor.count: true
+      mongodb.cursor.timeout.count: true
+      mongodb.data.size: true
+      mongodb.database.count: true
+      mongodb.deletes.rate: true
+      mongodb.document.operation.count: true
+      mongodb.extent.count: true
+      mongodb.flushes.rate: true
+      mongodb.getmores.rate: true
+      mongodb.global_lock.queue.count: true
+      mongodb.global_lock.time: true
+      mongodb.health: true
+      mongodb.index.access.count: true
+      mongodb.index.count: true
+      mongodb.index.size: true
+      mongodb.inserts.rate: true
+      mongodb.lock.acquire.count: true
+      mongodb.lock.acquire.time: true
+      mongodb.lock.acquire.wait_count: true
+      mongodb.lock.deadlock.count: true
+      mongodb.memory.usage: true
+      mongodb.network.io.receive: true
+      mongodb.network.io.transmit: true
+      mongodb.network.request.count: true
+      mongodb.object.count: true
+      mongodb.operation.count: true
+      mongodb.operation.latency.count: true
+      mongodb.operation.latency.time: true
+      mongodb.operation.repl.count: true
+      mongodb.operation.time: true
+      mongodb.oplog.limit: true
+      mongodb.oplog.usage: true
+      mongodb.oplog.window: true
+      mongodb.page_faults: true
+      mongodb.queries.rate: true
+      mongodb.query_executor.collection_scan.count: true
+      mongodb.query_executor.collection_scan.non_tailable.count: true
+      mongodb.query_executor.document.scanned.count: true
+      mongodb.query_executor.index_key.scanned.count: true
+      mongodb.repl_commands_per_sec: true
+      mongodb.repl_deletes_per_sec: true
+      mongodb.repl_getmores_per_sec: true
+      mongodb.repl_inserts_per_sec: true
+      mongodb.repl_queries_per_sec: true
+      mongodb.repl_updates_per_sec: true
+      mongodb.replica.status: true
+      mongodb.replica_set.headroom: true
+      mongodb.replica_set.lag: true
+      mongodb.replica_set.member.count: true
+      mongodb.session.count: true
+      mongodb.storage.size: true
+      mongodb.updates.rate: true
+      mongodb.uptime: true
+      mongodb.write_concern.wait.time: true
+      mongodb.wt.concurrent_transaction.ticket.in_use: true
+      mongodb.wt.fsync.count: true
+      mongodb.wt.log.operation.count: true
+      mongodb.wt.log.sync.time: true
+      mongodb.wt.log.write: true
+      mongodb.wtcache.bytes.read: true
+    events:
+      db.server.query_sample: true
+      db.server.top_query: true
+
+  # MongoDB Atlas: 65 metrics. From receiver/mongodbatlas.
+  mongodbatlas:
+    enabled: true
+    metrics:
+      mongodbatlas.db.counts: true
+      mongodbatlas.db.size: true
+      mongodbatlas.disk.partition.iops.average: true
+      mongodbatlas.disk.partition.iops.max: true
+      mongodbatlas.disk.partition.latency.average: true
+      mongodbatlas.disk.partition.latency.max: true
+      mongodbatlas.disk.partition.queue.depth: true
+      mongodbatlas.disk.partition.space.average: true
+      mongodbatlas.disk.partition.space.max: true
+      mongodbatlas.disk.partition.throughput: true
+      mongodbatlas.disk.partition.usage.average: true
+      mongodbatlas.disk.partition.usage.max: true
+      mongodbatlas.disk.partition.utilization.average: true
+      mongodbatlas.disk.partition.utilization.max: true
+      mongodbatlas.process.asserts: true
+      mongodbatlas.process.background_flush: true
+      mongodbatlas.process.cache.io: true
+      mongodbatlas.process.cache.ratio: true
+      mongodbatlas.process.cache.size: true
+      mongodbatlas.process.connections: true
+      mongodbatlas.process.cpu.children.normalized.usage.average: true
+      mongodbatlas.process.cpu.children.normalized.usage.max: true
+      mongodbatlas.process.cpu.children.usage.average: true
+      mongodbatlas.process.cpu.children.usage.max: true
+      mongodbatlas.process.cpu.normalized.usage.average: true
+      mongodbatlas.process.cpu.normalized.usage.max: true
+      mongodbatlas.process.cpu.usage.average: true
+      mongodbatlas.process.cpu.usage.max: true
+      mongodbatlas.process.cursors: true
+      mongodbatlas.process.db.document.rate: true
+      mongodbatlas.process.db.operations.rate: true
+      mongodbatlas.process.db.operations.time: true
+      mongodbatlas.process.db.query_executor.scanned: true
+      mongodbatlas.process.db.query_targeting.scanned_per_returned: true
+      mongodbatlas.process.db.storage: true
+      mongodbatlas.process.global_lock: true
+      mongodbatlas.process.index.btree_miss_ratio: true
+      mongodbatlas.process.index.counters: true
+      mongodbatlas.process.journaling.commits: true
+      mongodbatlas.process.journaling.data_files: true
+      mongodbatlas.process.journaling.written: true
+      mongodbatlas.process.memory.usage: true
+      mongodbatlas.process.network.io: true
+      mongodbatlas.process.network.requests: true
+      mongodbatlas.process.oplog.rate: true
+      mongodbatlas.process.oplog.time: true
+      mongodbatlas.process.page_faults: true
+      mongodbatlas.process.restarts: true
+      mongodbatlas.process.tickets: true
+      mongodbatlas.system.cpu.normalized.usage.average: true
+      mongodbatlas.system.cpu.normalized.usage.max: true
+      mongodbatlas.system.cpu.usage.average: true
+      mongodbatlas.system.cpu.usage.max: true
+      mongodbatlas.system.fts.cpu.normalized.usage: true
+      mongodbatlas.system.fts.cpu.usage: true
+      mongodbatlas.system.fts.disk.used: true
+      mongodbatlas.system.fts.memory.usage: true
+      mongodbatlas.system.memory.usage.average: true
+      mongodbatlas.system.memory.usage.max: true
+      mongodbatlas.system.network.io.average: true
+      mongodbatlas.system.network.io.max: true
+      mongodbatlas.system.paging.io.average: true
+      mongodbatlas.system.paging.io.max: true
+      mongodbatlas.system.paging.usage.average: true
+      mongodbatlas.system.paging.usage.max: true
+
+  # MySQL: 74 metrics, 3 events. From receiver/mysql.
+  mysql:
+    enabled: true
+    metrics:
+      mysql.buffer_pool.data_pages: true
+      mysql.buffer_pool.limit: true
+      mysql.buffer_pool.operations: true
+      mysql.buffer_pool.page_flushes: true
+      mysql.buffer_pool.pages: true
+      mysql.buffer_pool.usage: true
+      mysql.client.network.io: true
+      mysql.commands: true
+      mysql.connection.count: true
+      mysql.connection.errors: true
+      mysql.double_writes: true
+      mysql.file.open: true
+      mysql.handlers: true
+      mysql.index.io.wait.count: true
+      mysql.index.io.wait.time: true
+      mysql.innodb.data_file.io: true
+      mysql.innodb.history_list.length: true
+      mysql.innodb.operation.pending: true
+      mysql.innodb.redo_log.checkpoint.age: true
+      mysql.innodb.redo_log.lsn.checkpoint: true
+      mysql.innodb.redo_log.lsn.current: true
+      mysql.innodb.row_lock.wait.count: true
+      mysql.innodb.row_lock.wait.duration.avg: true
+      mysql.innodb.row_lock.wait.duration.max: true
+      mysql.innodb.transaction.active.count: true
+      mysql.innodb.transaction.active.duration.max: true
+      mysql.joins: true
+      mysql.locks: true
+      mysql.log_operations: true
+      mysql.max_used_connections: true
+      mysql.myisam.key_cache.block.unused: true
+      mysql.myisam.key_cache.block.used.max: true
+      mysql.myisam.key_cache.disk.operation: true
+      mysql.myisam.key_cache.request: true
+      mysql.mysqlx_connections: true
+      mysql.mysqlx_worker_threads: true
+      mysql.opened_resources: true
+      mysql.operations: true
+      mysql.page_operations: true
+      mysql.page_size: true
+      mysql.prepared_statements: true
+      mysql.query.client.count: true
+      mysql.query.count: true
+      mysql.query.execution.time: true
+      mysql.query.slow.count: true
+      mysql.replica.sql_delay: true
+      mysql.replica.temp_table.open: true
+      mysql.replica.thread.running: true
+      mysql.replica.time_behind_source: true
+      mysql.row_locks: true
+      mysql.row_operations: true
+      mysql.server.healthy: true
+      mysql.session.active.count: true
+      mysql.sorts: true
+      mysql.statement_event.count: true
+      mysql.statement_event.wait.time: true
+      mysql.table.auto_increment.limit: true
+      mysql.table.auto_increment.usage: true
+      mysql.table.auto_increment.utilization: true
+      mysql.table.average_row_length: true
+      mysql.table.io.wait.count: true
+      mysql.table.io.wait.time: true
+      mysql.table.lock_wait.read.count: true
+      mysql.table.lock_wait.read.time: true
+      mysql.table.lock_wait.write.count: true
+      mysql.table.lock_wait.write.time: true
+      mysql.table.open: true
+      mysql.table.rows: true
+      mysql.table.size: true
+      mysql.table_open_cache: true
+      mysql.thread.slow_launch: true
+      mysql.threads: true
+      mysql.tmp_resources: true
+      mysql.uptime: true
+    events:
+      db.server.query_plan: true
+      db.server.query_sample: true
+      db.server.top_query: true
+
+  # Oracle Database: 135 metrics, 6 events. From receiver/oracledb.
+  oracledb:
+    enabled: true
+    metrics:
+      oracledb.asm.disk.errors: true
+      oracledb.asm.disk_group.capacity: true
+      oracledb.asm.disk_group.free: true
+      oracledb.asm.disk_group.offline_disks: true
+      oracledb.asm.disk_group.usable_free: true
+      oracledb.buffer.inspected: true
+      oracledb.buffer.requests: true
+      oracledb.buffer_cache.block.changes: true
+      oracledb.buffer_cache.block.changes.rate: true
+      oracledb.buffer_cache.block.gets: true
+      oracledb.buffer_cache.utilization: true
+      oracledb.call.count: true
+      oracledb.call.recursive.cpu.time: true
+      oracledb.checkpoint.buffers: true
+      oracledb.checkpoint.completed: true
+      oracledb.consistent_gets: true
+      oracledb.cpu.usage.rate: true
+      oracledb.cpu_time: true
+      oracledb.cursor.cache.hits: true
+      oracledb.cursor.cache.size: true
+      oracledb.cursor.cache.utilization: true
+      oracledb.cursor.open: true
+      oracledb.cursor.open.rate: true
+      oracledb.data_dictionary.hit_ratio: true
+      oracledb.database.cpu.utilization: true
+      oracledb.database.wait.utilization: true
+      oracledb.db.time: true
+      oracledb.db_block_gets: true
+      oracledb.ddl_statements_parallelized: true
+      oracledb.dml_locks.limit: true
+      oracledb.dml_locks.usage: true
+      oracledb.dml_statements_parallelized: true
+      oracledb.enqueue.deadlocks.rate: true
+      oracledb.enqueue.operations: true
+      oracledb.enqueue.timeouts.rate: true
+      oracledb.enqueue_deadlocks: true
+      oracledb.enqueue_locks.limit: true
+      oracledb.enqueue_locks.usage: true
+      oracledb.enqueue_resources.limit: true
+      oracledb.enqueue_resources.usage: true
+      oracledb.exchange_deadlocks: true
+      oracledb.execution.utilization: true
+      oracledb.executions: true
+      oracledb.executions.rate: true
+      oracledb.gc.current_block.time: true
+      oracledb.hard_parses: true
+      oracledb.hard_parses.rate: true
+      oracledb.host.cpu.usage.rate: true
+      oracledb.host.cpu.utilization: true
+      oracledb.io.requests.rate: true
+      oracledb.io.single_block.read.latency: true
+      oracledb.io.throughput.rate: true
+      oracledb.jvm.memory.committed: true
+      oracledb.jvm.memory.live: true
+      oracledb.jvm.memory.used: true
+      oracledb.library_cache.utilization: true
+      oracledb.lob.operations: true
+      oracledb.lock.time: true
+      oracledb.logical_reads: true
+      oracledb.logical_reads.rate: true
+      oracledb.logons: true
+      oracledb.logons.rate: true
+      oracledb.os.swaps: true
+      oracledb.parallel_operations_downgraded_1_to_25_pct: true
+      oracledb.parallel_operations_downgraded_25_to_50_pct: true
+      oracledb.parallel_operations_downgraded_50_to_75_pct: true
+      oracledb.parallel_operations_downgraded_75_to_99_pct: true
+      oracledb.parallel_operations_downgraded_to_serial: true
+      oracledb.parallel_operations_not_downgraded: true
+      oracledb.parse.cpu.time: true
+      oracledb.parse.elapsed.time: true
+      oracledb.parse.rate: true
+      oracledb.parse.utilization: true
+      oracledb.parse_calls: true
+      oracledb.pga.cache.utilization: true
+      oracledb.pga_memory: true
+      oracledb.physical_io.cache_writes: true
+      oracledb.physical_io.requests: true
+      oracledb.physical_io.requests.rate: true
+      oracledb.physical_io.transferred: true
+      oracledb.physical_io.transferred.rate: true
+      oracledb.physical_operations.rate: true
+      oracledb.physical_read_io_requests: true
+      oracledb.physical_reads: true
+      oracledb.physical_reads_direct: true
+      oracledb.physical_write_io_requests: true
+      oracledb.physical_writes: true
+      oracledb.physical_writes_direct: true
+      oracledb.processes.limit: true
+      oracledb.processes.usage: true
+      oracledb.queries_parallelized: true
+      oracledb.recovery.blocks: true
+      oracledb.recycle_bin.limit: true
+      oracledb.redo.blocks: true
+      oracledb.redo.operations: true
+      oracledb.redo.requests: true
+      oracledb.redo.retries: true
+      oracledb.redo.size: true
+      oracledb.redo.size.rate: true
+      oracledb.redo.time: true
+      oracledb.redo_allocation.utilization: true
+      oracledb.scan.count: true
+      oracledb.scan.table.rows: true
+      oracledb.session.average: true
+      oracledb.session.stored_procedure.memory: true
+      oracledb.session.wait.time: true
+      oracledb.session.waits: true
+      oracledb.sessions.limit: true
+      oracledb.sessions.usage: true
+      oracledb.sga.limit: true
+      oracledb.sga.usage: true
+      oracledb.shared_pool.utilization: true
+      oracledb.smon.posts: true
+      oracledb.sort.operations: true
+      oracledb.sort.ratio: true
+      oracledb.sort.rows: true
+      oracledb.sql_service.response.duration: true
+      oracledb.sqlnet.io.transferred: true
+      oracledb.storage.usage: true
+      oracledb.storage.utilization: true
+      oracledb.system.cpu.count: true
+      oracledb.system.memory.limit: true
+      oracledb.system.process.count: true
+      oracledb.tablespace.limit: true
+      oracledb.tablespace.status: true
+      oracledb.tablespace.utilization: true
+      oracledb.tablespace_size.limit: true
+      oracledb.tablespace_size.usage: true
+      oracledb.transaction.response.time: true
+      oracledb.transaction.rollbacks: true
+      oracledb.transactions.limit: true
+      oracledb.transactions.rate: true
+      oracledb.transactions.usage: true
+      oracledb.user_commits: true
+      oracledb.user_rollbacks: true
+    events:
+      db.server.procedure_definition: true
+      db.server.query_plan: true
+      db.server.query_sample: true
+      db.server.session.wait_sample: true
+      db.server.top_procedure: true
+      db.server.top_query: true
+
+  # PostgreSQL: 43 metrics, 3 events. From receiver/postgresql.
+  postgresql:
+    enabled: true
+    metrics:
+      postgresql.backends: true
+      postgresql.bgwriter.buffers.allocated: true
+      postgresql.bgwriter.buffers.writes: true
+      postgresql.bgwriter.checkpoint.count: true
+      postgresql.bgwriter.duration: true
+      postgresql.bgwriter.maxwritten: true
+      postgresql.blks_hit: true
+      postgresql.blks_read: true
+      postgresql.blocks_read: true
+      postgresql.commits: true
+      postgresql.connection.max: true
+      postgresql.database.count: true
+      postgresql.database.locks: true
+      postgresql.db_size: true
+      postgresql.deadlocks: true
+      postgresql.function.calls: true
+      postgresql.index.scans: true
+      postgresql.index.size: true
+      postgresql.operations: true
+      postgresql.query.conflicts: true
+      postgresql.query.execution.time: true
+      postgresql.replication.data_delay: true
+      postgresql.rollbacks: true
+      postgresql.rows: true
+      postgresql.sequential_scans: true
+      postgresql.table.count: true
+      postgresql.table.size: true
+      postgresql.table.vacuum.count: true
+      postgresql.temp.io: true
+      postgresql.temp_files: true
+      postgresql.tup_deleted: true
+      postgresql.tup_fetched: true
+      postgresql.tup_inserted: true
+      postgresql.tup_returned: true
+      postgresql.tup_updated: true
+      postgresql.vector.insert.duration: true
+      postgresql.vector.insert.rows: true
+      postgresql.vector.search.calls: true
+      postgresql.vector.search.duration: true
+      postgresql.vector.search.rows_returned: true
+      postgresql.wal.age: true
+      postgresql.wal.delay: true
+      postgresql.wal.lag: true
+    events:
+      db.server.query_plan: true
+      db.server.query_sample: true
+      db.server.top_query: true
+
+  # Redis: 61 metrics. From receiver/redis.
+  redis:
+    enabled: true
+    metrics:
+      redis.clients.blocked: true
+      redis.clients.connected: true
+      redis.clients.max_input_buffer: true
+      redis.clients.max_output_buffer: true
+      redis.cluster.cluster_enabled: true
+      redis.cluster.known_nodes: true
+      redis.cluster.links_buffer_limit_exceeded.count: true
+      redis.cluster.node.count: true
+      redis.cluster.node.uptime: true
+      redis.cluster.slots_assigned: true
+      redis.cluster.slots_fail: true
+      redis.cluster.slots_ok: true
+      redis.cluster.slots_pfail: true
+      redis.cluster.state: true
+      redis.cluster.stats_messages_received: true
+      redis.cluster.stats_messages_sent: true
+      redis.cluster.uptime: true
+      redis.cmd.calls: true
+      redis.cmd.latency: true
+      redis.cmd.usec: true
+      redis.commands: true
+      redis.commands.processed: true
+      redis.connections.received: true
+      redis.connections.rejected: true
+      redis.cpu.time: true
+      redis.db.avg_ttl: true
+      redis.db.expires: true
+      redis.db.keys: true
+      redis.keys.evicted: true
+      redis.keys.expired: true
+      redis.keyspace.hits: true
+      redis.keyspace.misses: true
+      redis.latest_fork: true
+      redis.maxmemory: true
+      redis.memory.fragmentation_ratio: true
+      redis.memory.lua: true
+      redis.memory.peak: true
+      redis.memory.rss: true
+      redis.memory.used: true
+      redis.memory.used_memory_overhead: true
+      redis.memory.used_memory_startup: true
+      redis.mode: true
+      redis.net.input: true
+      redis.net.output: true
+      redis.pubsub.channel.status: true
+      redis.pubsub.connection.count: true
+      redis.pubsub.pattern.status: true
+      redis.rdb.changes_since_last_save: true
+      redis.replication.backlog_first_byte_offset: true
+      redis.replication.offset: true
+      redis.replication.replica_offset: true
+      redis.role: true
+      redis.sentinel.masters: true
+      redis.sentinel.running_scripts: true
+      redis.sentinel.scripts_queue_length: true
+      redis.sentinel.simulate_failure_flags: true
+      redis.sentinel.tilt_since_seconds: true
+      redis.sentinel.total_tilt: true
+      redis.slaves.connected: true
+      redis.tracking_total_keys: true
+      redis.uptime: true
+
+  # Riak: 6 metrics. From receiver/riak.
+  riak:
+    enabled: true
+    metrics:
+      riak.memory.limit: true
+      riak.node.operation.count: true
+      riak.node.operation.time.mean: true
+      riak.node.read_repair.count: true
+      riak.vnode.index.operation.count: true
+      riak.vnode.operation.count: true
+
+  # SAP HANA: 45 metrics. From receiver/saphana.
+  saphana:
+    enabled: true
+    metrics:
+      saphana.alert.count: true
+      saphana.backup.latest: true
+      saphana.column.memory.used: true
+      saphana.component.memory.used: true
+      saphana.connection.count: true
+      saphana.cpu.used: true
+      saphana.disk.size.current: true
+      saphana.host.memory.current: true
+      saphana.host.swap.current: true
+      saphana.instance.code_size: true
+      saphana.instance.memory.current: true
+      saphana.instance.memory.shared.allocated: true
+      saphana.instance.memory.used.peak: true
+      saphana.license.expiration.time: true
+      saphana.license.limit: true
+      saphana.license.peak: true
+      saphana.network.request.average_time: true
+      saphana.network.request.count: true
+      saphana.network.request.finished.count: true
+      saphana.replication.average_time: true
+      saphana.replication.backlog.size: true
+      saphana.replication.backlog.time: true
+      saphana.row_store.memory.used: true
+      saphana.schema.memory.used.current: true
+      saphana.schema.memory.used.max: true
+      saphana.schema.operation.count: true
+      saphana.schema.record.compressed.count: true
+      saphana.schema.record.count: true
+      saphana.service.code_size: true
+      saphana.service.count: true
+      saphana.service.memory.compactors.allocated: true
+      saphana.service.memory.compactors.freeable: true
+      saphana.service.memory.effective_limit: true
+      saphana.service.memory.heap.current: true
+      saphana.service.memory.limit: true
+      saphana.service.memory.shared.current: true
+      saphana.service.memory.used: true
+      saphana.service.stack_size: true
+      saphana.service.thread.count: true
+      saphana.transaction.blocked: true
+      saphana.transaction.count: true
+      saphana.uptime: true
+      saphana.volume.operation.count: true
+      saphana.volume.operation.size: true
+      saphana.volume.operation.time: true
+
+  # Snowflake: 35 metrics. From receiver/snowflake.
+  snowflake:
+    enabled: true
+    metrics:
+      snowflake.billing.cloud_service.total: true
+      snowflake.billing.total_credit.total: true
+      snowflake.billing.virtual_warehouse.total: true
+      snowflake.billing.warehouse.cloud_service.total: true
+      snowflake.billing.warehouse.total_credit.total: true
+      snowflake.billing.warehouse.virtual_warehouse.total: true
+      snowflake.database.bytes_scanned.avg: true
+      snowflake.database.query.count: true
+      snowflake.logins.total: true
+      snowflake.pipe.credits_used.total: true
+      snowflake.query.blocked: true
+      snowflake.query.bytes_deleted.avg: true
+      snowflake.query.bytes_spilled.local.avg: true
+      snowflake.query.bytes_spilled.remote.avg: true
+      snowflake.query.bytes_written.avg: true
+      snowflake.query.compilation_time.avg: true
+      snowflake.query.data_scanned_cache.avg: true
+      snowflake.query.executed: true
+      snowflake.query.execution_time.avg: true
+      snowflake.query.partitions_scanned.avg: true
+      snowflake.query.queued_overload: true
+      snowflake.query.queued_provision: true
+      snowflake.queued_overload_time.avg: true
+      snowflake.queued_provisioning_time.avg: true
+      snowflake.queued_repair_time.avg: true
+      snowflake.rows_deleted.avg: true
+      snowflake.rows_inserted.avg: true
+      snowflake.rows_produced.avg: true
+      snowflake.rows_unloaded.avg: true
+      snowflake.rows_updated.avg: true
+      snowflake.session_id.count: true
+      snowflake.storage.failsafe_bytes.total: true
+      snowflake.storage.stage_bytes.total: true
+      snowflake.storage.storage_bytes.total: true
+      snowflake.total_elapsed_time.avg: true
+
+  # Microsoft SQL Server: 108 metrics, 5 events. From receiver/sqlserver.
+  sqlserver:
+    enabled: true
+    metrics:
+      sqlserver.access.scan.rate: true
+      sqlserver.attention.rate: true
+      sqlserver.availability_group.database_replica.queue.rate: true
+      sqlserver.availability_group.database_replica.queue.size: true
+      sqlserver.availability_group.database_replica.secondary_lag: true
+      sqlserver.batch.request.rate: true
+      sqlserver.batch.sql_compilation.rate: true
+      sqlserver.batch.sql_recompilation.rate: true
+      sqlserver.clr.execution.time: true
+      sqlserver.computer.uptime: true
+      sqlserver.connection.reset.rate: true
+      sqlserver.cpu.count: true
+      sqlserver.cpu.utilization: true
+      sqlserver.cursor.count: true
+      sqlserver.cursor.memory.usage: true
+      sqlserver.cursor.plan.count: true
+      sqlserver.cursor.request.rate: true
+      sqlserver.database.backup_or_restore.rate: true
+      sqlserver.database.count: true
+      sqlserver.database.execution.errors: true
+      sqlserver.database.file.size: true
+      sqlserver.database.full_scan.rate: true
+      sqlserver.database.io: true
+      sqlserver.database.latency: true
+      sqlserver.database.operations: true
+      sqlserver.database.tempdb.space: true
+      sqlserver.database.tempdb.version_store.cleanup.rate: true
+      sqlserver.database.tempdb.version_store.generation.rate: true
+      sqlserver.database.tempdb.version_store.size: true
+      sqlserver.database.transactions.active: true
+      sqlserver.deadlock.rate: true
+      sqlserver.disk.io: true
+      sqlserver.disk.operations: true
+      sqlserver.error.rate: true
+      sqlserver.extent.operation.rate: true
+      sqlserver.ghost_record.skipped.rate: true
+      sqlserver.host.memory.limit: true
+      sqlserver.host.memory.usage: true
+      sqlserver.index.fragmentation: true
+      sqlserver.index.page.count: true
+      sqlserver.index.page.utilization: true
+      sqlserver.index.record.count: true
+      sqlserver.index.search.rate: true
+      sqlserver.index.size: true
+      sqlserver.latch.superlatch.count: true
+      sqlserver.latch.superlatch.transition.rate: true
+      sqlserver.latch.wait.rate: true
+      sqlserver.latch.wait_time.avg: true
+      sqlserver.latch.wait_time.total: true
+      sqlserver.lock.block.count: true
+      sqlserver.lock.escalation.rate: true
+      sqlserver.lock.memory: true
+      sqlserver.lock.request.rate: true
+      sqlserver.lock.timeout.rate: true
+      sqlserver.lock.wait.count: true
+      sqlserver.lock.wait.rate: true
+      sqlserver.lock.wait_time.avg: true
+      sqlserver.lock.wait_time.total: true
+      sqlserver.login.rate: true
+      sqlserver.logout.rate: true
+      sqlserver.memory.area: true
+      sqlserver.memory.cache.object.count: true
+      sqlserver.memory.grants.pending.count: true
+      sqlserver.memory.page.count: true
+      sqlserver.memory.usage: true
+      sqlserver.os.wait.duration: true
+      sqlserver.page.allocation.rate: true
+      sqlserver.page.buffer_cache.free_list.stalls.rate: true
+      sqlserver.page.buffer_cache.hit_ratio: true
+      sqlserver.page.checkpoint.flush.rate: true
+      sqlserver.page.compression.rate: true
+      sqlserver.page.lazy_write.rate: true
+      sqlserver.page.life_expectancy: true
+      sqlserver.page.lookup.rate: true
+      sqlserver.page.operation.rate: true
+      sqlserver.page.read_ahead.rate: true
+      sqlserver.page.split.rate: true
+      sqlserver.parameterization.rate: true
+      sqlserver.plan.execution.rate: true
+      sqlserver.processes.blocked: true
+      sqlserver.recompilation.ratio: true
+      sqlserver.replica.data.rate: true
+      sqlserver.resource_pool.disk.operations: true
+      sqlserver.resource_pool.disk.throttled.read.rate: true
+      sqlserver.resource_pool.disk.throttled.write.rate: true
+      sqlserver.scan_point.revalidation.rate: true
+      sqlserver.stored_procedure.invocation.rate: true
+      sqlserver.table.count: true
+      sqlserver.task.count: true
+      sqlserver.task.rate: true
+      sqlserver.tempdb.allocation.waiters.count: true
+      sqlserver.tempdb.file.size: true
+      sqlserver.thread_pool.task.count: true
+      sqlserver.transaction.delay: true
+      sqlserver.transaction.longest_running_time: true
+      sqlserver.transaction.mirror_write.rate: true
+      sqlserver.transaction.rate: true
+      sqlserver.transaction.write.rate: true
+      sqlserver.transaction_log.flush.data.rate: true
+      sqlserver.transaction_log.flush.rate: true
+      sqlserver.transaction_log.flush.wait.rate: true
+      sqlserver.transaction_log.growth.count: true
+      sqlserver.transaction_log.shrink.count: true
+      sqlserver.transaction_log.usage: true
+      sqlserver.user.connection.count: true
+      sqlserver.worker.request.count: true
+      sqlserver.worker.thread.count: true
+      sqlserver.worktable.cache.hit_ratio: true
+    events:
+      db.server.procedure_definition: true
+      db.server.query_plan: true
+      db.server.query_sample: true
+      db.server.top_procedure: true
+      db.server.top_query: true
+
+  # ==========================================================================
+  # messaging
+  # ==========================================================================
+
+  # Apache Kafka: 16 metrics. From receiver/kafkametrics.
+  kafka:
+    enabled: true
+    metrics:
+      kafka.broker.log_retention_period: true
+      kafka.brokers: true
+      kafka.consumer_group.lag: true
+      kafka.consumer_group.lag_sum: true
+      kafka.consumer_group.members: true
+      kafka.consumer_group.offset: true
+      kafka.consumer_group.offset_sum: true
+      kafka.partition.current_offset: true
+      kafka.partition.oldest_offset: true
+      kafka.partition.replicas: true
+      kafka.partition.replicas_in_sync: true
+      kafka.topic.log_retention_period: true
+      kafka.topic.log_retention_size: true
+      kafka.topic.min_insync_replicas: true
+      kafka.topic.partitions: true
+      kafka.topic.replication_factor: true
+
+  # RabbitMQ: 82 metrics. From receiver/rabbitmq.
+  rabbitmq:
+    enabled: true
+    metrics:
+      rabbitmq.consumer.count: true
+      rabbitmq.exchange.messages.published_in: true
+      rabbitmq.exchange.messages.published_out: true
+      rabbitmq.message.acknowledged: true
+      rabbitmq.message.current: true
+      rabbitmq.message.delivered: true
+      rabbitmq.message.dropped: true
+      rabbitmq.message.published: true
+      rabbitmq.node.channel_closed: true
+      rabbitmq.node.channel_closed_details.rate: true
+      rabbitmq.node.channel_created: true
+      rabbitmq.node.channel_created_details.rate: true
+      rabbitmq.node.connection_closed: true
+      rabbitmq.node.connection_closed_details.rate: true
+      rabbitmq.node.connection_created: true
+      rabbitmq.node.connection_created_details.rate: true
+      rabbitmq.node.context_switches: true
+      rabbitmq.node.context_switches_details.rate: true
+      rabbitmq.node.disk_free: true
+      rabbitmq.node.disk_free_alarm: true
+      rabbitmq.node.disk_free_details.rate: true
+      rabbitmq.node.disk_free_limit: true
+      rabbitmq.node.fd_total: true
+      rabbitmq.node.fd_used: true
+      rabbitmq.node.fd_used_details.rate: true
+      rabbitmq.node.gc_bytes_reclaimed: true
+      rabbitmq.node.gc_bytes_reclaimed_details.rate: true
+      rabbitmq.node.gc_num: true
+      rabbitmq.node.gc_num_details.rate: true
+      rabbitmq.node.io_read_avg_time: true
+      rabbitmq.node.io_read_avg_time_details.rate: true
+      rabbitmq.node.io_read_bytes: true
+      rabbitmq.node.io_read_bytes_details.rate: true
+      rabbitmq.node.io_read_count: true
+      rabbitmq.node.io_read_count_details.rate: true
+      rabbitmq.node.io_reopen_count: true
+      rabbitmq.node.io_reopen_count_details.rate: true
+      rabbitmq.node.io_seek_avg_time: true
+      rabbitmq.node.io_seek_avg_time_details.rate: true
+      rabbitmq.node.io_seek_count: true
+      rabbitmq.node.io_seek_count_details.rate: true
+      rabbitmq.node.io_sync_avg_time: true
+      rabbitmq.node.io_sync_avg_time_details.rate: true
+      rabbitmq.node.io_sync_count: true
+      rabbitmq.node.io_sync_count_details.rate: true
+      rabbitmq.node.io_write_avg_time: true
+      rabbitmq.node.io_write_avg_time_details.rate: true
+      rabbitmq.node.io_write_bytes: true
+      rabbitmq.node.io_write_bytes_details.rate: true
+      rabbitmq.node.io_write_count: true
+      rabbitmq.node.io_write_count_details.rate: true
+      rabbitmq.node.mem_alarm: true
+      rabbitmq.node.mem_limit: true
+      rabbitmq.node.mem_used: true
+      rabbitmq.node.mem_used_details.rate: true
+      rabbitmq.node.mnesia_disk_tx_count: true
+      rabbitmq.node.mnesia_disk_tx_count_details.rate: true
+      rabbitmq.node.mnesia_ram_tx_count: true
+      rabbitmq.node.mnesia_ram_tx_count_details.rate: true
+      rabbitmq.node.msg_store_read_count: true
+      rabbitmq.node.msg_store_read_count_details.rate: true
+      rabbitmq.node.msg_store_write_count: true
+      rabbitmq.node.msg_store_write_count_details.rate: true
+      rabbitmq.node.proc_total: true
+      rabbitmq.node.proc_used: true
+      rabbitmq.node.proc_used_details.rate: true
+      rabbitmq.node.processors: true
+      rabbitmq.node.queue_created: true
+      rabbitmq.node.queue_created_details.rate: true
+      rabbitmq.node.queue_declared: true
+      rabbitmq.node.queue_declared_details.rate: true
+      rabbitmq.node.queue_deleted: true
+      rabbitmq.node.queue_deleted_details.rate: true
+      rabbitmq.node.queue_index_read_count: true
+      rabbitmq.node.queue_index_read_count_details.rate: true
+      rabbitmq.node.queue_index_write_count: true
+      rabbitmq.node.queue_index_write_count_details.rate: true
+      rabbitmq.node.run_queue: true
+      rabbitmq.node.sockets_total: true
+      rabbitmq.node.sockets_used: true
+      rabbitmq.node.sockets_used_details.rate: true
+      rabbitmq.node.uptime: true
+
+  # ==========================================================================
+  # data
+  # ==========================================================================
+
+  # Apache Flink: 30 metrics. From receiver/flinkmetrics.
+  flink:
+    enabled: true
+    metrics:
+      flink.job.checkpoint.count: true
+      flink.job.checkpoint.in_progress: true
+      flink.job.last_checkpoint.size: true
+      flink.job.last_checkpoint.time: true
+      flink.job.restart.count: true
+      flink.job.restarting.time: true
+      flink.jvm.class_loader.classes_loaded: true
+      flink.jvm.cpu.load: true
+      flink.jvm.cpu.time: true
+      flink.jvm.gc.collections.count: true
+      flink.jvm.gc.collections.time: true
+      flink.jvm.memory.direct.total_capacity: true
+      flink.jvm.memory.direct.used: true
+      flink.jvm.memory.heap.committed: true
+      flink.jvm.memory.heap.max: true
+      flink.jvm.memory.heap.used: true
+      flink.jvm.memory.mapped.total_capacity: true
+      flink.jvm.memory.mapped.used: true
+      flink.jvm.memory.metaspace.committed: true
+      flink.jvm.memory.metaspace.max: true
+      flink.jvm.memory.metaspace.used: true
+      flink.jvm.memory.nonheap.committed: true
+      flink.jvm.memory.nonheap.max: true
+      flink.jvm.memory.nonheap.used: true
+      flink.jvm.threads.count: true
+      flink.memory.managed.total: true
+      flink.memory.managed.used: true
+      flink.operator.record.count: true
+      flink.operator.watermark.output: true
+      flink.task.record.count: true
+
+  # Apache Spark: 63 metrics. From receiver/apachespark.
+  spark:
+    enabled: true
+    metrics:
+      spark.driver.block_manager.disk.usage: true
+      spark.driver.block_manager.memory.usage: true
+      spark.driver.code_generator.compilation.average_time: true
+      spark.driver.code_generator.compilation.count: true
+      spark.driver.code_generator.generated_class.average_size: true
+      spark.driver.code_generator.generated_class.count: true
+      spark.driver.code_generator.generated_method.average_size: true
+      spark.driver.code_generator.generated_method.count: true
+      spark.driver.code_generator.source_code.average_size: true
+      spark.driver.code_generator.source_code.operations: true
+      spark.driver.dag_scheduler.job.active: true
+      spark.driver.dag_scheduler.job.count: true
+      spark.driver.dag_scheduler.stage.count: true
+      spark.driver.dag_scheduler.stage.failed: true
+      spark.driver.executor.gc.operations: true
+      spark.driver.executor.gc.time: true
+      spark.driver.executor.memory.execution: true
+      spark.driver.executor.memory.jvm: true
+      spark.driver.executor.memory.pool: true
+      spark.driver.executor.memory.storage: true
+      spark.driver.hive_external_catalog.file_cache_hits: true
+      spark.driver.hive_external_catalog.files_discovered: true
+      spark.driver.hive_external_catalog.hive_client_calls: true
+      spark.driver.hive_external_catalog.parallel_listing_jobs: true
+      spark.driver.hive_external_catalog.partitions_fetched: true
+      spark.driver.jvm_cpu_time: true
+      spark.driver.live_listener_bus.dropped: true
+      spark.driver.live_listener_bus.posted: true
+      spark.driver.live_listener_bus.processing_time.average: true
+      spark.driver.live_listener_bus.queue_size: true
+      spark.executor.disk.usage: true
+      spark.executor.gc_time: true
+      spark.executor.input_size: true
+      spark.executor.memory.usage: true
+      spark.executor.shuffle.io.size: true
+      spark.executor.storage_memory.usage: true
+      spark.executor.task.active: true
+      spark.executor.task.limit: true
+      spark.executor.task.result: true
+      spark.executor.time: true
+      spark.job.stage.active: true
+      spark.job.stage.result: true
+      spark.job.task.active: true
+      spark.job.task.result: true
+      spark.stage.disk.spilled: true
+      spark.stage.executor.cpu_time: true
+      spark.stage.executor.run_time: true
+      spark.stage.io.records: true
+      spark.stage.io.size: true
+      spark.stage.jvm_gc_time: true
+      spark.stage.memory.peak: true
+      spark.stage.memory.spilled: true
+      spark.stage.shuffle.blocks_fetched: true
+      spark.stage.shuffle.fetch_wait_time: true
+      spark.stage.shuffle.io.disk: true
+      spark.stage.shuffle.io.read.size: true
+      spark.stage.shuffle.io.records: true
+      spark.stage.shuffle.io.write.size: true
+      spark.stage.shuffle.write_time: true
+      spark.stage.status: true
+      spark.stage.task.active: true
+      spark.stage.task.result: true
+      spark.stage.task.result_size: true
+
+  # ==========================================================================
+  # web
+  # ==========================================================================
+
+  # Apache HTTP Server: 22 metrics. From receiver/apache.
+  apache:
+    enabled: true
+    metrics:
+      apache.connection.active: true
+      apache.connection.status: true
+      apache.connections.async: true
+      apache.cpu.load: true
+      apache.cpu.time: true
+      apache.current_connections: true
+      apache.load.1: true
+      apache.load.15: true
+      apache.load.5: true
+      apache.request.count: true
+      apache.request.rate: true
+      apache.request.time: true
+      apache.requests: true
+      apache.scoreboard: true
+      apache.traffic: true
+      apache.traffic.rate: true
+      apache.uptime: true
+      apache.worker.active: true
+      apache.worker.idle: true
+      apache.worker.limit: true
+      apache.worker.status: true
+      apache.workers: true
+
+  # HAProxy: 33 metrics. From receiver/haproxy.
+  haproxy:
+    enabled: true
+    metrics:
+      haproxy.active: true
+      haproxy.backup: true
+      haproxy.bytes.input: true
+      haproxy.bytes.output: true
+      haproxy.clients.canceled: true
+      haproxy.compression.bypass: true
+      haproxy.compression.count: true
+      haproxy.compression.input: true
+      haproxy.compression.output: true
+      haproxy.connections.average_time: true
+      haproxy.connections.errors: true
+      haproxy.connections.rate: true
+      haproxy.connections.retries: true
+      haproxy.connections.total: true
+      haproxy.downtime: true
+      haproxy.failed_checks: true
+      haproxy.requests.average_time: true
+      haproxy.requests.denied: true
+      haproxy.requests.errors: true
+      haproxy.requests.queued: true
+      haproxy.requests.rate: true
+      haproxy.requests.redispatched: true
+      haproxy.requests.total: true
+      haproxy.responses.average_time: true
+      haproxy.responses.denied: true
+      haproxy.responses.errors: true
+      haproxy.server_selected.total: true
+      haproxy.sessions.average: true
+      haproxy.sessions.count: true
+      haproxy.sessions.limit: true
+      haproxy.sessions.rate: true
+      haproxy.sessions.total: true
+      haproxy.weight: true
+
+  # Microsoft IIS: 14 metrics. From receiver/iis.
+  iis:
+    enabled: true
+    metrics:
+      iis.application_pool.state: true
+      iis.application_pool.uptime: true
+      iis.connection.active: true
+      iis.connection.anonymous: true
+      iis.connection.attempt.count: true
+      iis.network.blocked: true
+      iis.network.file.count: true
+      iis.network.io: true
+      iis.request.count: true
+      iis.request.queue.age.max: true
+      iis.request.queue.count: true
+      iis.request.rejected: true
+      iis.thread.active: true
+      iis.uptime: true
+
+  # NGINX: 4 metrics. From receiver/nginx.
+  nginx:
+    enabled: true
+    metrics:
+      nginx.connections_accepted: true
+      nginx.connections_current: true
+      nginx.connections_handled: true
+      nginx.requests: true
+
+  # ==========================================================================
+  # infrastructure
+  # ==========================================================================
+
+  # Active Directory Domain Services: 18 metrics. From receiver/activedirectoryds.
+  activedirectoryds:
+    enabled: true
+    metrics:
+      active_directory.ds.bind.rate: true
+      active_directory.ds.ldap.bind.last_successful.time: true
+      active_directory.ds.ldap.bind.rate: true
+      active_directory.ds.ldap.client.session.count: true
+      active_directory.ds.ldap.search.rate: true
+      active_directory.ds.name_cache.hit_rate: true
+      active_directory.ds.notification.queued: true
+      active_directory.ds.operation.rate: true
+      active_directory.ds.replication.network.io: true
+      active_directory.ds.replication.object.rate: true
+      active_directory.ds.replication.operation.pending: true
+      active_directory.ds.replication.property.rate: true
+      active_directory.ds.replication.sync.object.pending: true
+      active_directory.ds.replication.sync.request.count: true
+      active_directory.ds.replication.value.rate: true
+      active_directory.ds.security_descriptor_propagations_event.queued: true
+      active_directory.ds.suboperation.rate: true
+      active_directory.ds.thread.count: true
+
+  # Container runtime: 13 metrics. From semconv/container.
+  container:
+    enabled: true
+    metrics:
+      container.cpu.time: true
+      container.cpu.usage: true
+      container.disk.io: true
+      container.filesystem.available: true
+      container.filesystem.capacity: true
+      container.filesystem.usage: true
+      container.memory.available: true
+      container.memory.rss: true
+      container.memory.usage: true
+      container.memory.working_set: true
+      container.network.io: true
+      container.paging.faults: true
+      container.uptime: true
+
+  # Docker: 73 metrics. From receiver/dockerstats.
+  docker:
+    enabled: true
+    metrics:
+      container.blockio.io_merged_recursive: true
+      container.blockio.io_queued_recursive: true
+      container.blockio.io_service_bytes_recursive: true
+      container.blockio.io_service_time_recursive: true
+      container.blockio.io_serviced_recursive: true
+      container.blockio.io_time_recursive: true
+      container.blockio.io_wait_time_recursive: true
+      container.blockio.sectors_recursive: true
+      container.cpu.limit: true
+      container.cpu.logical.count: true
+      container.cpu.shares: true
+      container.cpu.throttling_data.periods: true
+      container.cpu.throttling_data.throttled_periods: true
+      container.cpu.throttling_data.throttled_time: true
+      container.cpu.usage.kernelmode: true
+      container.cpu.usage.percpu: true
+      container.cpu.usage.system: true
+      container.cpu.usage.total: true
+      container.cpu.usage.usermode: true
+      container.cpu.utilization: true
+      container.memory.active_anon: true
+      container.memory.active_file: true
+      container.memory.anon: true
+      container.memory.cache: true
+      container.memory.dirty: true
+      container.memory.fails: true
+      container.memory.file: true
+      container.memory.hierarchical_memory_limit: true
+      container.memory.hierarchical_memsw_limit: true
+      container.memory.inactive_anon: true
+      container.memory.inactive_file: true
+      container.memory.mapped_file: true
+      container.memory.percent: true
+      container.memory.pgfault: true
+      container.memory.pgmajfault: true
+      container.memory.pgpgin: true
+      container.memory.pgpgout: true
+      container.memory.rss: true
+      container.memory.rss_huge: true
+      container.memory.total_active_anon: true
+      container.memory.total_active_file: true
+      container.memory.total_cache: true
+      container.memory.total_dirty: true
+      container.memory.total_inactive_anon: true
+      container.memory.total_inactive_file: true
+      container.memory.total_mapped_file: true
+      container.memory.total_pgfault: true
+      container.memory.total_pgmajfault: true
+      container.memory.total_pgpgin: true
+      container.memory.total_pgpgout: true
+      container.memory.total_rss: true
+      container.memory.total_rss_huge: true
+      container.memory.total_unevictable: true
+      container.memory.total_writeback: true
+      container.memory.unevictable: true
+      container.memory.usage.limit: true
+      container.memory.usage.max: true
+      container.memory.usage.total: true
+      container.memory.writeback: true
+      container.network.io.usage.rx_bytes: true
+      container.network.io.usage.rx_dropped: true
+      container.network.io.usage.rx_errors: true
+      container.network.io.usage.rx_packets: true
+      container.network.io.usage.tx_bytes: true
+      container.network.io.usage.tx_dropped: true
+      container.network.io.usage.tx_errors: true
+      container.network.io.usage.tx_packets: true
+      container.pids.count: true
+      container.pids.limit: true
+      container.restarts: true
+      container.state.health.status: true
+      container.state.status: true
+      container.uptime: true
+
+  # File statistics: 5 metrics. From receiver/filestats.
+  filestats:
+    enabled: true
+    metrics:
+      file.atime: true
+      file.count: true
+      file.ctime: true
+      file.mtime: true
+      file.size: true
+
+  # Hosts (CPU, memory, disk, filesystem, network, processes): 109 metrics. From receiver/hostmetrics.cpu, receiver/hostmetrics.disk, receiver/hostmetrics.filesystem, receiver/hostmetrics.hardware, receiver/hostmetrics.load, receiver/hostmetrics.memory, receiver/hostmetrics.network, receiver/hostmetrics.nfs, receiver/hostmetrics.paging, receiver/hostmetrics.process, receiver/hostmetrics.processes, receiver/hostmetrics.system, semconv/system, semconv/process, semconv/nfs.
+  host:
+    enabled: true
+    metrics:
+      hw.temperature: true
+      hw.temperature.limit: true
+      nfs.client.net.count: true
+      nfs.client.net.tcp.connection.accepted: true
+      nfs.client.operation.count: true
+      nfs.client.procedure.count: true
+      nfs.client.rpc.authrefresh.count: true
+      nfs.client.rpc.count: true
+      nfs.client.rpc.retransmit.count: true
+      nfs.server.fh.stale.count: true
+      nfs.server.io: true
+      nfs.server.net.count: true
+      nfs.server.net.tcp.connection.accepted: true
+      nfs.server.operation.count: true
+      nfs.server.procedure.count: true
+      nfs.server.repcache.requests: true
+      nfs.server.rpc.count: true
+      nfs.server.thread.count: true
+      process.context_switches: true
+      process.context_switches@v1: false  # process.context_switches in its semantic conventions v1 form; on, it is reported in both forms
+      process.cpu.time: true
+      process.cpu.time@v1: false  # process.cpu.time in its semantic conventions v1 form; on, it is reported in both forms
+      process.cpu.utilization: true
+      process.cpu.utilization@v1: false  # process.cpu.utilization in its semantic conventions v1 form; on, it is reported in both forms
+      process.disk.io: true
+      process.disk.io@v1: false  # process.disk.io in its semantic conventions v1 form; on, it is reported in both forms
+      process.disk.operations: true
+      process.handles: true
+      process.memory.usage: true
+      process.memory.utilization: true
+      process.memory.virtual: true
+      process.network.io: true
+      process.open_file_descriptors: true
+      process.paging.faults: true
+      process.paging.faults@v1: false  # process.paging.faults in its semantic conventions v1 form; on, it is reported in both forms
+      process.signals_pending: true
+      process.thread.count: true
+      process.thread.count@v1: false  # process.thread.count in its semantic conventions v1 form; on, it is reported in both forms
+      process.threads: true
+      process.unix.file_descriptor.count: true
+      process.unix.file_descriptor.count@v1: false  # process.unix.file_descriptor.count in its semantic conventions v1 form; on, it is reported in both forms
+      process.uptime: true
+      process.windows.handle.count: true
+      process.windows.handle.count@v1: false  # process.windows.handle.count in its semantic conventions v1 form; on, it is reported in both forms
+      system.cpu.frequency: true
+      system.cpu.linux.pressure.some_time: true
+      system.cpu.load_average.15m: true
+      system.cpu.load_average.1m: true
+      system.cpu.load_average.5m: true
+      system.cpu.logical.count: true
+      system.cpu.physical.count: true
+      system.cpu.time: true
+      system.cpu.utilization: true
+      system.disk.io: true
+      system.disk.io_time: true
+      system.disk.limit: true
+      system.disk.merged: true
+      system.disk.operation_time: true
+      system.disk.operations: true
+      system.disk.pending_operations: true
+      system.disk.weighted_io_time: true
+      system.filesystem.inodes.usage: true
+      system.filesystem.limit: true
+      system.filesystem.lock.count: true
+      system.filesystem.usage: true
+      system.filesystem.utilization: true
+      system.io.linux.pressure.full_time: true
+      system.io.linux.pressure.some_time: true
+      system.irq.linux.pressure.full_time: true
+      system.linux.memory.available: true
+      system.linux.memory.dirty: true
+      system.memory.limit: true
+      system.memory.linux.available: true
+      system.memory.linux.buffers: true
+      system.memory.linux.cached: true
+      system.memory.linux.free: true
+      system.memory.linux.hugepages.limit: true
+      system.memory.linux.hugepages.page_size: true
+      system.memory.linux.hugepages.reserved: true
+      system.memory.linux.hugepages.surplus: true
+      system.memory.linux.hugepages.usage: true
+      system.memory.linux.hugepages.utilization: true
+      system.memory.linux.pressure.full_time: true
+      system.memory.linux.pressure.some_time: true
+      system.memory.linux.shared: true
+      system.memory.linux.slab.usage: true
+      system.memory.page_size: true
+      system.memory.usage: true
+      system.memory.utilization: true
+      system.network.connection.count: true
+      system.network.connections: true
+      system.network.conntrack.count: true
+      system.network.conntrack.max: true
+      system.network.dropped: true
+      system.network.errors: true
+      system.network.io: true
+      system.network.packet.count: true
+      system.network.packet.dropped: true
+      system.network.packets: true
+      system.paging.faults: true
+      system.paging.operations: true
+      system.paging.usage: true
+      system.paging.utilization: true
+      system.process.count: true
+      system.process.created: true
+      system.process.limit: true
+      system.processes.count: true
+      system.processes.created: true
+      system.uptime: true
+
+  # Hardware (sensors, power, components): 42 metrics. From semconv/hw.
+  hw:
+    enabled: true
+    metrics:
+      hw.battery.charge: true
+      hw.battery.charge.limit: true
+      hw.battery.time_left: true
+      hw.cpu.speed: true
+      hw.cpu.speed.limit: true
+      hw.energy: true
+      hw.errors: true
+      hw.fan.speed: true
+      hw.fan.speed.limit: true
+      hw.fan.speed_ratio: true
+      hw.gpu.io: true
+      hw.gpu.memory.limit: true
+      hw.gpu.memory.usage: true
+      hw.gpu.memory.utilization: true
+      hw.gpu.utilization: true
+      hw.host.ambient_temperature: true
+      hw.host.energy: true
+      hw.host.heating_margin: true
+      hw.host.power: true
+      hw.logical_disk.limit: true
+      hw.logical_disk.usage: true
+      hw.logical_disk.utilization: true
+      hw.memory.size: true
+      hw.network.bandwidth.limit: true
+      hw.network.bandwidth.utilization: true
+      hw.network.io: true
+      hw.network.packets: true
+      hw.network.up: true
+      hw.physical_disk.endurance_utilization: true
+      hw.physical_disk.size: true
+      hw.physical_disk.smart: true
+      hw.power: true
+      hw.power_supply.limit: true
+      hw.power_supply.usage: true
+      hw.power_supply.utilization: true
+      hw.status: true
+      hw.tape_drive.operations: true
+      hw.temperature: true
+      hw.temperature.limit: true
+      hw.voltage: true
+      hw.voltage.limit: true
+      hw.voltage.nominal: true
+
+  # Kubernetes (kubelet stats, cluster state, OpenShift): 232 metrics. From receiver/kubeletstats, receiver/k8scluster, semconv/k8s, semconv/openshift.
+  kubernetes:
+    enabled: true
+    metrics:
+      container.cpu.time: true
+      container.cpu.usage: true
+      container.filesystem.available: true
+      container.filesystem.capacity: true
+      container.filesystem.usage: true
+      container.memory.available: true
+      container.memory.available@v1: false  # container.memory.available in its semantic conventions v1 form; on, it is reported in both forms
+      container.memory.major_page_faults: true
+      container.memory.page_faults: true
+      container.memory.rss: true
+      container.memory.rss@v1: false  # container.memory.rss in its semantic conventions v1 form; on, it is reported in both forms
+      container.memory.usage: true
+      container.memory.usage@v1: false  # container.memory.usage in its semantic conventions v1 form; on, it is reported in both forms
+      container.memory.working_set: true
+      container.memory.working_set@v1: false  # container.memory.working_set in its semantic conventions v1 form; on, it is reported in both forms
+      container.uptime: true
+      k8s.container.cpu.limit.current: true
+      k8s.container.cpu.limit.desired: true
+      k8s.container.cpu.limit.utilization: true
+      k8s.container.cpu.request.current: true
+      k8s.container.cpu.request.desired: true
+      k8s.container.cpu.request.utilization: true
+      k8s.container.cpu_limit: true
+      k8s.container.cpu_limit_utilization: true
+      k8s.container.cpu_request: true
+      k8s.container.cpu_request_utilization: true
+      k8s.container.ephemeral_storage.limit: true
+      k8s.container.ephemeral_storage.request: true
+      k8s.container.ephemeral_storage.usage: true
+      k8s.container.ephemeralstorage_limit: true
+      k8s.container.ephemeralstorage_request: true
+      k8s.container.memory.limit.current: true
+      k8s.container.memory.limit.desired: true
+      k8s.container.memory.limit.utilization: true
+      k8s.container.memory.request.current: true
+      k8s.container.memory.request.desired: true
+      k8s.container.memory.request.utilization: true
+      k8s.container.memory_limit: true
+      k8s.container.memory_limit_utilization: true
+      k8s.container.memory_request: true
+      k8s.container.memory_request_utilization: true
+      k8s.container.ready: true
+      k8s.container.restart.count: true
+      k8s.container.restarts: true
+      k8s.container.status.reason: true
+      k8s.container.status.state: true
+      k8s.container.storage.limit: true
+      k8s.container.storage.request: true
+      k8s.container.storage_limit: true
+      k8s.container.storage_request: true
+      k8s.cronjob.active_jobs: true
+      k8s.cronjob.job.active: true
+      k8s.daemonset.current_scheduled_nodes: true
+      k8s.daemonset.desired_scheduled_nodes: true
+      k8s.daemonset.misscheduled_nodes: true
+      k8s.daemonset.node.current_scheduled: true
+      k8s.daemonset.node.desired_scheduled: true
+      k8s.daemonset.node.misscheduled: true
+      k8s.daemonset.node.ready: true
+      k8s.daemonset.ready_nodes: true
+      k8s.deployment.available: true
+      k8s.deployment.desired: true
+      k8s.deployment.pod.available: true
+      k8s.deployment.pod.desired: true
+      k8s.hpa.current_replicas: true
+      k8s.hpa.desired_replicas: true
+      k8s.hpa.max_replicas: true
+      k8s.hpa.metric.target.cpu.average_utilization: true
+      k8s.hpa.metric.target.cpu.average_value: true
+      k8s.hpa.metric.target.cpu.value: true
+      k8s.hpa.min_replicas: true
+      k8s.hpa.pod.current: true
+      k8s.hpa.pod.desired: true
+      k8s.hpa.pod.max: true
+      k8s.hpa.pod.min: true
+      k8s.job.active_pods: true
+      k8s.job.desired_successful_pods: true
+      k8s.job.failed_pods: true
+      k8s.job.max_parallel_pods: true
+      k8s.job.pod.active: true
+      k8s.job.pod.desired_successful: true
+      k8s.job.pod.failed: true
+      k8s.job.pod.max_parallel: true
+      k8s.job.pod.successful: true
+      k8s.job.successful_pods: true
+      k8s.namespace.phase: true
+      k8s.node.condition: true
+      k8s.node.condition.status: true
+      k8s.node.cpu.allocatable: true
+      k8s.node.cpu.time: true
+      k8s.node.cpu.usage: true
+      k8s.node.ephemeral_storage.allocatable: true
+      k8s.node.filesystem.available: true
+      k8s.node.filesystem.capacity: true
+      k8s.node.filesystem.inode.count: true
+      k8s.node.filesystem.inode.free: true
+      k8s.node.filesystem.usage: true
+      k8s.node.memory.allocatable: true
+      k8s.node.memory.available: true
+      k8s.node.memory.major_page_faults: true
+      k8s.node.memory.page_faults: true
+      k8s.node.memory.rss: true
+      k8s.node.memory.usage: true
+      k8s.node.memory.working_set: true
+      k8s.node.network.errors: true
+      k8s.node.network.io: true
+      k8s.node.paging.faults: true
+      k8s.node.pid.limit: true
+      k8s.node.pid.usage: true
+      k8s.node.pod.allocatable: true
+      k8s.node.system_container.cpu.time: true
+      k8s.node.system_container.cpu.usage: true
+      k8s.node.system_container.memory.usage: true
+      k8s.node.system_container.memory.working_set: true
+      k8s.node.uptime: true
+      k8s.persistentvolume.status.phase: true
+      k8s.persistentvolume.storage.capacity: true
+      k8s.persistentvolumeclaim.status.phase: true
+      k8s.persistentvolumeclaim.storage.capacity: true
+      k8s.persistentvolumeclaim.storage.request: true
+      k8s.pod.cpu.limit.current: true
+      k8s.pod.cpu.limit.desired: true
+      k8s.pod.cpu.limit.utilization: true
+      k8s.pod.cpu.request.current: true
+      k8s.pod.cpu.request.desired: true
+      k8s.pod.cpu.request.utilization: true
+      k8s.pod.cpu.time: true
+      k8s.pod.cpu.usage: true
+      k8s.pod.cpu_limit_utilization: true
+      k8s.pod.cpu_request_utilization: true
+      k8s.pod.filesystem.available: true
+      k8s.pod.filesystem.capacity: true
+      k8s.pod.filesystem.inode.used: true
+      k8s.pod.filesystem.usage: true
+      k8s.pod.memory.available: true
+      k8s.pod.memory.limit.current: true
+      k8s.pod.memory.limit.desired: true
+      k8s.pod.memory.limit.utilization: true
+      k8s.pod.memory.major_page_faults: true
+      k8s.pod.memory.page_faults: true
+      k8s.pod.memory.request.current: true
+      k8s.pod.memory.request.desired: true
+      k8s.pod.memory.request.utilization: true
+      k8s.pod.memory.rss: true
+      k8s.pod.memory.usage: true
+      k8s.pod.memory.working_set: true
+      k8s.pod.memory_limit_utilization: true
+      k8s.pod.memory_request_utilization: true
+      k8s.pod.network.errors: true
+      k8s.pod.network.io: true
+      k8s.pod.paging.faults: true
+      k8s.pod.phase: true
+      k8s.pod.status.phase: true
+      k8s.pod.status.reason: true
+      k8s.pod.status_reason: true
+      k8s.pod.uptime: true
+      k8s.pod.volume.available: true
+      k8s.pod.volume.capacity: true
+      k8s.pod.volume.inode.count: true
+      k8s.pod.volume.inode.free: true
+      k8s.pod.volume.inode.used: true
+      k8s.pod.volume.usage: true
+      k8s.replicaset.available: true
+      k8s.replicaset.desired: true
+      k8s.replicaset.pod.available: true
+      k8s.replicaset.pod.desired: true
+      k8s.replication_controller.available: true
+      k8s.replication_controller.desired: true
+      k8s.replicationcontroller.pod.available: true
+      k8s.replicationcontroller.pod.desired: true
+      k8s.resource_quota.hard_limit: true
+      k8s.resource_quota.used: true
+      k8s.resourcequota.cpu.limit.hard: true
+      k8s.resourcequota.cpu.limit.used: true
+      k8s.resourcequota.cpu.request.hard: true
+      k8s.resourcequota.cpu.request.used: true
+      k8s.resourcequota.ephemeral_storage.limit.hard: true
+      k8s.resourcequota.ephemeral_storage.limit.used: true
+      k8s.resourcequota.ephemeral_storage.request.hard: true
+      k8s.resourcequota.ephemeral_storage.request.used: true
+      k8s.resourcequota.hugepage_count.request.hard: true
+      k8s.resourcequota.hugepage_count.request.used: true
+      k8s.resourcequota.memory.limit.hard: true
+      k8s.resourcequota.memory.limit.used: true
+      k8s.resourcequota.memory.request.hard: true
+      k8s.resourcequota.memory.request.used: true
+      k8s.resourcequota.object_count.hard: true
+      k8s.resourcequota.object_count.used: true
+      k8s.resourcequota.persistentvolumeclaim_count.hard: true
+      k8s.resourcequota.persistentvolumeclaim_count.used: true
+      k8s.resourcequota.storage.request.hard: true
+      k8s.resourcequota.storage.request.used: true
+      k8s.service.endpoint.count: true
+      k8s.service.load_balancer.ingress.count: true
+      k8s.statefulset.current_pods: true
+      k8s.statefulset.desired_pods: true
+      k8s.statefulset.pod.available: true
+      k8s.statefulset.pod.current: true
+      k8s.statefulset.pod.desired: true
+      k8s.statefulset.pod.ready: true
+      k8s.statefulset.pod.updated: true
+      k8s.statefulset.ready_pods: true
+      k8s.statefulset.updated_pods: true
+      k8s.volume.available: true
+      k8s.volume.capacity: true
+      k8s.volume.inodes: true
+      k8s.volume.inodes.free: true
+      k8s.volume.inodes.used: true
+      openshift.appliedclusterquota.limit: true
+      openshift.appliedclusterquota.used: true
+      openshift.clusterquota.cpu.limit.hard: true
+      openshift.clusterquota.cpu.limit.used: true
+      openshift.clusterquota.cpu.request.hard: true
+      openshift.clusterquota.cpu.request.used: true
+      openshift.clusterquota.ephemeral_storage.limit.hard: true
+      openshift.clusterquota.ephemeral_storage.limit.used: true
+      openshift.clusterquota.ephemeral_storage.request.hard: true
+      openshift.clusterquota.ephemeral_storage.request.used: true
+      openshift.clusterquota.hugepage_count.request.hard: true
+      openshift.clusterquota.hugepage_count.request.used: true
+      openshift.clusterquota.limit: true
+      openshift.clusterquota.memory.limit.hard: true
+      openshift.clusterquota.memory.limit.used: true
+      openshift.clusterquota.memory.request.hard: true
+      openshift.clusterquota.memory.request.used: true
+      openshift.clusterquota.object_count.hard: true
+      openshift.clusterquota.object_count.used: true
+      openshift.clusterquota.persistentvolumeclaim_count.hard: true
+      openshift.clusterquota.persistentvolumeclaim_count.used: true
+      openshift.clusterquota.storage.request.hard: true
+      openshift.clusterquota.storage.request.used: true
+      openshift.clusterquota.used: true
+
+  # Podman: 11 metrics. From receiver/podman.
+  podman:
+    enabled: true
+    metrics:
+      container.blockio.io_service_bytes_recursive.read: true
+      container.blockio.io_service_bytes_recursive.write: true
+      container.cpu.percent: true
+      container.cpu.usage.percpu: true
+      container.cpu.usage.system: true
+      container.cpu.usage.total: true
+      container.memory.percent: true
+      container.memory.usage.limit: true
+      container.memory.usage.total: true
+      container.network.io.usage.rx_bytes: true
+      container.network.io.usage.tx_bytes: true
+
+  # Redfish (baseboard management): 12 metrics. From receiver/redfish.
+  redfish:
+    enabled: true
+    metrics:
+      chassis.powerstate: true
+      chassis.status.health: true
+      chassis.status.state: true
+      fan.reading: true
+      fan.status.health: true
+      fan.status.state: true
+      system.powerstate: true
+      system.status.health: true
+      system.status.state: true
+      temperature.reading: true
+      temperature.status.health: true
+      temperature.status.state: true
+
+  # systemd units: 5 metrics. From receiver/systemd.
+  systemd:
+    enabled: true
+    metrics:
+      systemd.service.cpu.time: true
+      systemd.service.memory.usage: true
+      systemd.service.memory.usage.max: true
+      systemd.service.restarts: true
+      systemd.unit.state: true
+
+  # VMware vCenter: 81 metrics. From receiver/vcenter.
+  vcenter:
+    enabled: true
+    metrics:
+      vcenter.cluster.cpu.effective: true
+      vcenter.cluster.cpu.limit: true
+      vcenter.cluster.host.count: true
+      vcenter.cluster.memory.effective: true
+      vcenter.cluster.memory.limit: true
+      vcenter.cluster.vm.count: true
+      vcenter.cluster.vm_template.count: true
+      vcenter.cluster.vsan.congestions: true
+      vcenter.cluster.vsan.latency.avg: true
+      vcenter.cluster.vsan.operations: true
+      vcenter.cluster.vsan.throughput: true
+      vcenter.datacenter.cluster.count: true
+      vcenter.datacenter.cpu.limit: true
+      vcenter.datacenter.datastore.count: true
+      vcenter.datacenter.disk.space: true
+      vcenter.datacenter.host.count: true
+      vcenter.datacenter.memory.limit: true
+      vcenter.datacenter.vm.count: true
+      vcenter.datastore.alarm.count: true
+      vcenter.datastore.disk.usage: true
+      vcenter.datastore.disk.utilization: true
+      vcenter.datastore.maintenance.status: true
+      vcenter.host.alarm.count: true
+      vcenter.host.connection.status: true
+      vcenter.host.cpu.capacity: true
+      vcenter.host.cpu.reserved: true
+      vcenter.host.cpu.usage: true
+      vcenter.host.cpu.utilization: true
+      vcenter.host.disk.latency.avg: true
+      vcenter.host.disk.latency.max: true
+      vcenter.host.disk.throughput: true
+      vcenter.host.memory.active: true
+      vcenter.host.memory.ballooned: true
+      vcenter.host.memory.capacity: true
+      vcenter.host.memory.granted: true
+      vcenter.host.memory.usage: true
+      vcenter.host.memory.utilization: true
+      vcenter.host.network.packet.drop.rate: true
+      vcenter.host.network.packet.error.rate: true
+      vcenter.host.network.packet.rate: true
+      vcenter.host.network.throughput: true
+      vcenter.host.network.usage: true
+      vcenter.host.power.status: true
+      vcenter.host.uptime: true
+      vcenter.host.vsan.cache.hit_rate: true
+      vcenter.host.vsan.congestions: true
+      vcenter.host.vsan.latency.avg: true
+      vcenter.host.vsan.operations: true
+      vcenter.host.vsan.throughput: true
+      vcenter.resource_pool.cpu.shares: true
+      vcenter.resource_pool.cpu.usage: true
+      vcenter.resource_pool.memory.ballooned: true
+      vcenter.resource_pool.memory.granted: true
+      vcenter.resource_pool.memory.shares: true
+      vcenter.resource_pool.memory.swapped: true
+      vcenter.resource_pool.memory.usage: true
+      vcenter.vm.cpu.readiness: true
+      vcenter.vm.cpu.time: true
+      vcenter.vm.cpu.usage: true
+      vcenter.vm.cpu.utilization: true
+      vcenter.vm.disk.latency.avg: true
+      vcenter.vm.disk.latency.max: true
+      vcenter.vm.disk.throughput: true
+      vcenter.vm.disk.usage: true
+      vcenter.vm.disk.utilization: true
+      vcenter.vm.memory.ballooned: true
+      vcenter.vm.memory.granted: true
+      vcenter.vm.memory.swapped: true
+      vcenter.vm.memory.swapped_ssd: true
+      vcenter.vm.memory.usage: true
+      vcenter.vm.memory.utilization: true
+      vcenter.vm.network.broadcast.packet.rate: true
+      vcenter.vm.network.multicast.packet.rate: true
+      vcenter.vm.network.packet.drop.rate: true
+      vcenter.vm.network.packet.rate: true
+      vcenter.vm.network.throughput: true
+      vcenter.vm.network.usage: true
+      vcenter.vm.power.status: true
+      vcenter.vm.vsan.latency.avg: true
+      vcenter.vm.vsan.operations: true
+      vcenter.vm.vsan.throughput: true
+
+  # Windows services: 1 metric. From receiver/windowsservice.
+  windowsservice:
+    enabled: true
+    metrics:
+      windows.service.status: true
+
+  # ==========================================================================
+  # network
+  # ==========================================================================
+
+  # chrony time synchronisation: 7 metrics. From receiver/chrony.
+  chrony:
+    enabled: true
+    metrics:
+      ntp.frequency.offset: true
+      ntp.skew: true
+      ntp.stratum: true
+      ntp.time.correction: true
+      ntp.time.last_offset: true
+      ntp.time.rms_offset: true
+      ntp.time.root_delay: true
+
+  # Cisco network devices: 8 metrics. From receiver/ciscoos.interfaces, receiver/ciscoos.system.
+  ciscoos:
+    enabled: true
+    metrics:
+      cisco.device.up: true
+      system.cpu.utilization: true
+      system.memory.utilization: true
+      system.network.errors: true
+      system.network.interface.status: true
+      system.network.io: true
+      system.network.packet.count: true
+      system.network.packet.dropped: true
+
+  # VMware NSX-T: 7 metrics. From receiver/nsxt.
+  nsxt:
+    enabled: true
+    metrics:
+      nsxt.node.cpu.utilization: true
+      nsxt.node.filesystem.usage: true
+      nsxt.node.filesystem.utilization: true
+      nsxt.node.memory.cache.usage: true
+      nsxt.node.memory.usage: true
+      nsxt.node.network.io: true
+      nsxt.node.network.packet.count: true
+
+  # NTP offset: 1 metric. From receiver/ntp.
+  ntp:
+    enabled: true
+    metrics:
+      ntp.offset: true
+
+  # ==========================================================================
+  # check
+  # ==========================================================================
+
+  # DNS checks: 3 metrics. From receiver/dnscheck.
+  dnscheck:
+    enabled: true
+    metrics:
+      dnscheck.duration: true
+      dnscheck.error: true
+      dnscheck.status: true
+
+  # HTTP checks: 12 metrics. From receiver/httpcheck.
+  httpcheck:
+    enabled: true
+    metrics:
+      httpcheck.client.connection.duration: true
+      httpcheck.client.request.duration: true
+      httpcheck.dns.lookup.duration: true
+      httpcheck.duration: true
+      httpcheck.error: true
+      httpcheck.response.duration: true
+      httpcheck.response.size: true
+      httpcheck.status: true
+      httpcheck.tls.cert_remaining: true
+      httpcheck.tls.handshake.duration: true
+      httpcheck.validation.failed: true
+      httpcheck.validation.passed: true
+
+  # ICMP (ping) checks: 5 metrics. From receiver/icmpcheck.
+  icmpcheck:
+    enabled: true
+    metrics:
+      ping.loss.ratio: true
+      ping.rtt.avg: true
+      ping.rtt.max: true
+      ping.rtt.min: true
+      ping.rtt.stddev: true
+
+  # SSH checks: 6 metrics. From receiver/sshcheck.
+  sshcheck:
+    enabled: true
+    metrics:
+      sshcheck.duration: true
+      sshcheck.error: true
+      sshcheck.sftp_duration: true
+      sshcheck.sftp_error: true
+      sshcheck.sftp_status: true
+      sshcheck.status: true
+
+  # TCP checks: 3 metrics. From receiver/tcpcheck.
+  tcpcheck:
+    enabled: true
+    metrics:
+      tcpcheck.duration: true
+      tcpcheck.error: true
+      tcpcheck.status: true
+
+  # TLS certificate checks: 1 metric. From receiver/tlscheck.
+  tlscheck:
+    enabled: true
+    metrics:
+      tlscheck.time_left: true
+
+  # ==========================================================================
+  # platform
+  # ==========================================================================
+
+  # CI/CD pipelines: 5 metrics, 2 span definitions. From semconv/cicd.
+  cicd:
+    enabled: true
+    metrics:
+      cicd.pipeline.run.active: true
+      cicd.pipeline.run.duration: true
+      cicd.pipeline.run.errors: true
+      cicd.system.errors: true
+      cicd.worker.count: true
+
+  # Go expvar: 26 metrics. From receiver/expvar.
+  expvar:
+    enabled: true
+    metrics:
+      process.runtime.memstats.buck_hash_sys: true
+      process.runtime.memstats.frees: true
+      process.runtime.memstats.gc_cpu_fraction: true
+      process.runtime.memstats.gc_sys: true
+      process.runtime.memstats.heap_alloc: true
+      process.runtime.memstats.heap_idle: true
+      process.runtime.memstats.heap_inuse: true
+      process.runtime.memstats.heap_objects: true
+      process.runtime.memstats.heap_released: true
+      process.runtime.memstats.heap_sys: true
+      process.runtime.memstats.last_pause: true
+      process.runtime.memstats.lookups: true
+      process.runtime.memstats.mallocs: true
+      process.runtime.memstats.mcache_inuse: true
+      process.runtime.memstats.mcache_sys: true
+      process.runtime.memstats.mspan_inuse: true
+      process.runtime.memstats.mspan_sys: true
+      process.runtime.memstats.next_gc: true
+      process.runtime.memstats.num_forced_gc: true
+      process.runtime.memstats.num_gc: true
+      process.runtime.memstats.other_sys: true
+      process.runtime.memstats.pause_total: true
+      process.runtime.memstats.stack_inuse: true
+      process.runtime.memstats.stack_sys: true
+      process.runtime.memstats.sys: true
+      process.runtime.memstats.total_alloc: true
+
+  # OpenTelemetry SDK and Collector self-monitoring: 17 metrics. From semconv/otel.
+  otel:
+    enabled: true
+    metrics:
+      otel.sdk.exporter.log.exported: true
+      otel.sdk.exporter.log.inflight: true
+      otel.sdk.exporter.metric_data_point.exported: true
+      otel.sdk.exporter.metric_data_point.inflight: true
+      otel.sdk.exporter.operation.duration: true
+      otel.sdk.exporter.span.exported: true
+      otel.sdk.exporter.span.inflight: true
+      otel.sdk.log.created: true
+      otel.sdk.metric_reader.collection.duration: true
+      otel.sdk.processor.log.processed: true
+      otel.sdk.processor.log.queue.capacity: true
+      otel.sdk.processor.log.queue.size: true
+      otel.sdk.processor.span.processed: true
+      otel.sdk.processor.span.queue.capacity: true
+      otel.sdk.processor.span.queue.size: true
+      otel.sdk.span.live: true
+      otel.sdk.span.started: true
+
+  # Splunk Enterprise: 51 metrics. From receiver/splunkenterprise.
+  splunkenterprise:
+    enabled: true
+    metrics:
+      splunk.aggregation.queue.ratio: true
+      splunk.buckets.searchable.status: true
+      splunk.data.indexes.extended.bucket.count: true
+      splunk.data.indexes.extended.bucket.event.count: true
+      splunk.data.indexes.extended.bucket.hot.count: true
+      splunk.data.indexes.extended.bucket.warm.count: true
+      splunk.data.indexes.extended.event.count: true
+      splunk.data.indexes.extended.raw.size: true
+      splunk.data.indexes.extended.total.size: true
+      splunk.health: true
+      splunk.indexer.avg.rate: true
+      splunk.indexer.cpu.time: true
+      splunk.indexer.queue.ratio: true
+      splunk.indexer.raw.write.time: true
+      splunk.indexer.rollingrestart.status: true
+      splunk.indexer.throughput: true
+      splunk.indexes.avg.size: true
+      splunk.indexes.avg.usage: true
+      splunk.indexes.bucket.count: true
+      splunk.indexes.median.data.age: true
+      splunk.indexes.size: true
+      splunk.io.avg.iops: true
+      splunk.kvstore.backup.status: true
+      splunk.kvstore.replication.status: true
+      splunk.kvstore.status: true
+      splunk.license.expiration.seconds_remaining: true
+      splunk.license.index.usage: true
+      splunk.parse.queue.ratio: true
+      splunk.pipeline.set.count: true
+      splunk.scheduler.avg.execution.latency: true
+      splunk.scheduler.avg.run.time: true
+      splunk.scheduler.completion.ratio: true
+      splunk.search.duration: true
+      splunk.search.initiation: true
+      splunk.search.status: true
+      splunk.search.success: true
+      splunk.server.introspection.queues.current: true
+      splunk.server.introspection.queues.current.bytes: true
+      splunk.server.searchartifacts.adhoc: true
+      splunk.server.searchartifacts.adhoc.size: true
+      splunk.server.searchartifacts.completed: true
+      splunk.server.searchartifacts.completed.size: true
+      splunk.server.searchartifacts.incomplete: true
+      splunk.server.searchartifacts.incomplete.size: true
+      splunk.server.searchartifacts.invalid: true
+      splunk.server.searchartifacts.job.cache.count: true
+      splunk.server.searchartifacts.job.cache.size: true
+      splunk.server.searchartifacts.savedsearches: true
+      splunk.server.searchartifacts.scheduled: true
+      splunk.server.searchartifacts.scheduled.size: true
+      splunk.typing.queue.ratio: true
+
+  # Version control (GitHub and others): 10 metrics. From receiver/github, semconv/vcs.
+  vcs:
+    enabled: true
+    metrics:
+      vcs.change.count: true
+      vcs.change.duration: true
+      vcs.change.time_to_approval: true
+      vcs.change.time_to_merge: true
+      vcs.contributor.count: true
+      vcs.ref.count: true
+      vcs.ref.lines_delta: true
+      vcs.ref.revisions_delta: true
+      vcs.ref.time: true
+      vcs.repository.count: true
+
+  # ==========================================================================
+  # other
+  # ==========================================================================
+
+  # a2a: 0 metrics, 2 span definitions. From genai/a2a.
+  a2a:
+    enabled: true
+
+  # aws: 0 metrics, 15 span definitions. From semconv/aws.
+  aws:
+    enabled: true
+
+  # cli: 0 metrics, 2 span definitions. From semconv/cli.
+  cli:
+    enabled: true
+
+  # exception: 0 metrics, 1 events. From semconv/exception.
+  exception:
+    enabled: true
+    events:
+      exception: true
+
+  # feature_flag: 0 metrics, 1 events. From semconv/feature_flag.
+  feature_flag:
+    enabled: true
+    events:
+      feature_flag.evaluation: true
+
+  # graphql: 0 metrics, 1 span definitions. From semconv/graphql.
+  graphql:
+    enabled: true

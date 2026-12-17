@@ -1,0 +1,208 @@
+# The .NET runtime's own metrics (the System.Runtime meter of .NET 9 and
+# later), as the SDK of every .NET service instance reports them.
+#
+# The picture is an ASP.NET Core service in a container limited to one CPU
+# and 1 GiB. With one CPU the runtime uses the workstation GC. The managed
+# heap holds about 205 MB after a collection (mostly what the service keeps
+# in gen2 and on the large object heap), 258 MB are committed for it, and the
+# working set is 388 MiB. A request allocates about 85 kB and a gen0
+# collection runs for every 16 MB allocated, so on a pod that serves under a
+# request a second there is one every few minutes.
+#
+# CPU and memory are the container's, which the kubelet reports as
+# container.cpu.time and container.memory.working_set (0.12 of a CPU and
+# 400 MiB at rest): the rules for them here are written like the ones there,
+# so that the two views of a pod agree at rest and when it is saturated. A
+# saturated pod is one whose thread pool cannot keep up: threads are added,
+# work waits in the queue, requests pile up in memory, the heap grows towards
+# the GC's limit and the collector runs more and more often.
+#
+# The runtime writes no log of its own (it has no GC log to ship, as a JVM
+# has). The lines of a .NET service come from its ILogger categories: see the
+# aspnetcore and kestrel overlays, and the request and error lines the
+# services write with their traces.
+unit: dotnet
+
+metrics:
+  # ---- the process
+  # Environment.ProcessorCount honours the container's CPU limit.
+  dotnet.process.cpu.count: {model: constant, value: 1}
+  # .NET reports user and system time only. Together they are the container's
+  # CPU time: 0.12 of a CPU at mean load, most of it in user mode, and when
+  # the pod is saturated as much as the limit of one CPU allows (the surge
+  # and the ceilings are the container's 0.37 and 0.97, split the same way).
+  dotnet.process.cpu.time:
+    model: rate
+    base: 0.12
+    load: 0.85
+    noise: 0.05
+    role: saturation
+    surge: 0.37
+    attrs: {cpu.mode: [user, system]}
+    weights: {cpu.mode: {user: 0.78, system: 0.22}}
+    cases:
+      - {when: {cpu.mode: user}, max: 0.757}
+      - {when: {cpu.mode: system}, max: 0.213}
+  # What the kernel counts for the container, less the little that is not
+  # this process's (kernel memory, page cache). It fills up as the
+  # container's working set does.
+  dotnet.process.memory.working_set: {model: ratio, base: 388Mi, max: 980Mi, load: 0.05, noise: 0.01, role: saturation}
+
+  # ---- garbage collector
+  # 85 kB a request, and 30 kB a second for what goes on whatever the traffic
+  # (timers, the heartbeat, the exporters): gen0 is collected for every 16 MB
+  # of it. A saturated pod does several times the work (its CPU says so), on
+  # retries, timeouts and requests that wait, and allocates as much more.
+  dotnet.gc.heap.total_allocated: {model: rate, base: 85k, per: calls, plus: 30k, load: 1, noise: 0.1, role: saturation, surge: 240k}
+  # Every collection stops the process for a few milliseconds, so the pause
+  # time moves when the count of collections does and not in between. Under
+  # memory pressure the budget shrinks, there are many more collections and
+  # they take far longer (a tenth of a second on average, a full blocking one
+  # several): some 3% of the time on a busy pod at a saturation of 0.8.
+  dotnet.gc.pause.time:
+    model: rate
+    base: 0.0053
+    per: calls
+    plus: 0.0019
+    each: 0.006
+    sigma: 0.45
+    load: 1
+    noise: 0
+    role: saturation
+    surge: 9
+  # Counted by the oldest generation collected, so gen0 does not include the
+  # gen1 and gen2 collections, and there is no loh or poh series. For every
+  # hundred of gen0 there are eighteen of gen1 and two or three of gen2,
+  # until the heap nears its limit and the collector turns to the older
+  # generations. (The three follow the pause time's random stream: a gen1 or
+  # gen2 collection is counted in a minute that also has one of gen0, so
+  # none comes without a pause.)
+  dotnet.gc.collections:
+    model: rate
+    twin: dotnet.gc.pause.time
+    base: 0.0053
+    per: calls
+    plus: 0.0019
+    load: 1
+    noise: 0
+    role: saturation
+    surge: 0.3
+    attrs: {dotnet.gc.heap.generation: [gen0, gen1, gen2]}
+    weights: {dotnet.gc.heap.generation: {gen1: 0.18, gen2: 0.025}}
+    cases:
+      - {when: {dotnet.gc.heap.generation: gen1}, surge: 0.13}
+      - {when: {dotnet.gc.heap.generation: gen2}, surge: 0.08}
+  # As the last collection left it: gen0 nearly empty, gen2 holding what the
+  # service keeps (caches, connection pools, metadata), the pinned object heap
+  # holding Kestrel's buffers. The rule's own numbers are gen2's. A saturated
+  # pod's heap grows, gen2 most of all, towards 700 MB.
+  dotnet.gc.last_collection.heap.size:
+    model: ratio
+    base: 148M
+    max: 530M
+    spread: 0.04
+    load: 0.08
+    noise: 0.02
+    role: saturation
+    cases:
+      - {when: {dotnet.gc.heap.generation: gen0}, base: 2.6M, max: 11M, noise: 0.25}
+      - {when: {dotnet.gc.heap.generation: gen1}, base: 8.2M, max: 26M, noise: 0.2}
+      - {when: {dotnet.gc.heap.generation: loh}, base: 42M, max: 141M, noise: 0.04}
+      - {when: {dotnet.gc.heap.generation: poh}, base: 3.9M, max: 13M}
+  # Free space inside each generation: always well below its size.
+  dotnet.gc.last_collection.heap.fragmentation.size:
+    model: level
+    base: 13M
+    spread: 0.1
+    load: 0
+    noise: 0.05
+    weights: {dotnet.gc.heap.generation: {gen0: 0.04, gen1: 0.055, gen2: 1, loh: 0.58, poh: 0.009}}
+  # The heap, the 16 MB gen0 may fill before the next collection and the
+  # regions the GC keeps ready. In a container the GC commits at most three
+  # quarters of the memory limit (768 MiB).
+  dotnet.gc.last_collection.memory.committed_size: {model: ratio, base: 258M, max: 768Mi, spread: 0.03, load: 0.05, noise: 0.015, role: saturation}
+
+  # ---- JIT
+  # Long after start-up only tiering is left: a method is recompiled once it
+  # has run often enough, so the trickle follows the traffic. A method is
+  # about 96 bytes of IL and takes about a millisecond, a big one more of
+  # both.
+  dotnet.jit.compiled_methods: {model: rate, base: 0.03, per: calls, plus: 0.004, load: 1, noise: 0}
+  dotnet.jit.compiled_il.size: {model: rate, twin: dotnet.jit.compiled_methods, base: 0.03, per: calls, plus: 0.004, load: 1, noise: 0, each: 96, sigma: 0.4}
+  dotnet.jit.compilation.time: {model: rate, twin: dotnet.jit.compiled_methods, base: 0.03, per: calls, plus: 0.004, load: 1, noise: 0, each: 0.0011, sigma: 0.4}
+
+  # ---- thread pool, locks, timers
+  # A handful of threads at rest. A starved pool adds one or two a second:
+  # well over a hundred when the pod is saturated.
+  dotnet.thread_pool.thread.count: {model: level, base: 4, load: 0.3, noise: 0.12, min: 1, role: saturation}
+  # Empty whenever it is looked at, unless the pool is starved. There is no
+  # limit to it: the maximum is where a pod that is saturated for good ends
+  # up, further on the service that gets more requests.
+  dotnet.thread_pool.queue.length:
+    model: ratio
+    base: 0.03
+    max: 240
+    load: 1
+    noise: 0.12
+    role: saturation
+    cases:
+      - {when: {service.name: user-service}, base: 0.01, max: 90}
+  # Continuations, timer callbacks and I/O completions: two dozen a request,
+  # and nine a second for the timers and exporters whatever the traffic.
+  dotnet.thread_pool.work_item.count: {model: rate, base: 26, per: calls, plus: 9, load: 1, noise: 0.06, role: saturation}
+  dotnet.monitor.lock_contentions: {model: rate, base: 0.02, per: calls, load: 1, noise: 0, role: saturation, surge: 3}
+  # The heartbeat, the exporters, the clients' own (the Redis client of
+  # cart-service keeps a few more than the SQL client of user-service), and
+  # the deadline of every request in progress: about a hundred when requests
+  # pile up.
+  dotnet.timer.count:
+    model: ratio
+    base: 18
+    max: 130
+    load: 0.15
+    noise: 0.06
+    role: saturation
+    cases:
+      - {when: {service.name: user-service}, base: 14}
+
+  # ---- what is loaded, what is thrown
+  dotnet.assembly.count:
+    model: constant
+    value: 214
+    cases:
+      - {when: {service.name: user-service}, value: 231}
+  # First-chance exceptions, by the short name of their type (the runtime
+  # reports Type.Name, not the full name). They are the exceptions of the
+  # services' failed requests, counted every time they are thrown: once by
+  # the client library and once more where the awaiting method rethrows it,
+  # and the same for the InvalidOperationException the service wraps it in.
+  # cart-service fails when its call to catalog-service does (RpcException)
+  # and, in an incident, when Redis does; user-service fails on its own and,
+  # in an incident, when SQL Server does. A surge is what an incident adds
+  # for every request at an added error ratio of one, the scale its errors
+  # are on: a request has several calls behind it that can each fail, and
+  # every failure is thrown twice, so the surges are several a request.
+  #
+  # Besides those: a request the caller gave up on is cancelled, more often
+  # when the service is slow, and the cancellation is thrown three times on
+  # its way out (aspnetcore.diagnostics.exceptions counts it once, as
+  # aborted); and the token library throws once for each expired token (the
+  # aspnetcore overlay logs it).
+  dotnet.exceptions:
+    model: rate
+    base: 0
+    per: calls
+    load: 1
+    noise: 0
+    role: errors
+    attrs:
+      error.type: [InvalidOperationException, RpcException, RedisServerException, SqlException, OperationCanceledException, TaskCanceledException, SecurityTokenExpiredException]
+    cases:
+      - {when: {error.type: InvalidOperationException, service.name: cart-service}, base: 0.0013, surge: 6}
+      - {when: {error.type: InvalidOperationException, service.name: user-service}, base: 0.001, surge: 4}
+      - {when: {error.type: RpcException, service.name: cart-service}, base: 0.0013, surge: 4}
+      - {when: {error.type: RedisServerException, service.name: cart-service}, surge: 2}
+      - {when: {error.type: SqlException, service.name: user-service}, surge: 2.8}
+      - {when: {error.type: OperationCanceledException}, base: 0.0006, role: latency, surge: 0.08}
+      - {when: {error.type: TaskCanceledException}, base: 0.0003, role: latency, surge: 0.04}
+      - {when: {error.type: SecurityTokenExpiredException}, base: 0.0009, role: none}

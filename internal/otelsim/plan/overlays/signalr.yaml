@@ -1,0 +1,40 @@
+# SignalR, as the Microsoft.AspNetCore.Http.Connections meter reports it:
+# the real-time connections (WebSockets, server-sent events, long polling)
+# that browsers keep open to a hub.
+#
+# The .NET services of the default world are gRPC back ends that no browser
+# reaches, and they host no hub: no connection is ever open, so the gauge
+# stays at zero and no connection duration is ever recorded.
+#
+# To simulate a service with a hub, give the two metrics a base: the
+# connections a pod holds (say 40) and the connections that end a second
+# (0.065 then: they last ten minutes on average). The rest is already what
+# such a service reports: nearly every client uses WebSockets, and a
+# connection usually ends because the client closed it, now and then because
+# it stopped answering pings.
+unit: signalr
+
+metrics:
+  # Counted while a connection's transport runs, so it carries the transport
+  # and no status.
+  signalr.server.active_connections:
+    model: level
+    base: 0
+    load: 0.5
+    noise: 0.05
+    role: none
+    attrs:
+      signalr.connection.status: []
+      signalr.transport: [web_sockets]
+  # Recorded when a connection ends, with how it ended.
+  signalr.server.connection.duration:
+    base: 0
+    load: 0.5
+    median: 300
+    sigma: 1.2
+    role: none
+    rows:
+      - {signalr.transport: web_sockets, signalr.connection.status: normal_closure}
+      - {signalr.transport: web_sockets, signalr.connection.status: timeout}
+    weights:
+      signalr.connection.status: {normal_closure: 1, timeout: 0.06}

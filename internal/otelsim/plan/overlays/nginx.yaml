@@ -1,0 +1,218 @@
+# NGINX in front of the shop: the stub_status counters the collector's nginx
+# receiver scrapes, and the access and error logs a filelog receiver would
+# ship from the same machine.
+#
+# The requests in the access log are the ones users make of the simulated
+# services (`from_topology`): a line for each request a service answers well
+# (`per: successes`) and one for each that fails (`per: failures`), route by
+# route, with the status the service's own span has in the trace and about
+# the time the request takes there. The log can then be read beside the
+# traces: while an incident makes a route slow or makes it fail, that route
+# is slow and has 5xx lines here, as many as it has failed requests.
+#
+# Besides them are the requests no service sees: the static files NGINX
+# serves itself, the collector reading stub_status, and scanners.
+unit: nginx
+
+metrics:
+  # Every line of the access log is a request: the ones passed on, four
+  # static files for every ten of those, and the scrapes and scanners.
+  nginx.requests: {base: 1.4, per: calls, plus: 0.115}
+  # Keep-alive: a connection carries about eight requests. A scanner's
+  # carries one.
+  nginx.connections_accepted: {base: 0.175, per: calls, plus: 0.015}
+  # Every accepted connection is handled unless a limit is hit.
+  nginx.connections_handled: {base: 0.175, per: calls, plus: 0.015, twin: nginx.connections_accepted}
+  # A connection is open for as long as its request takes: slower upstreams
+  # mean more of them at once.
+  nginx.connections_current:
+    model: level
+    base: 36
+    load: 0.9
+    noise: 0.12
+    min: 1
+    role: latency
+    weights: {state: {active: 1, reading: 0.02, writing: 0.1, waiting: 0.88}}
+
+logs:
+  # access.log, in the "combined" format with the request time appended.
+  # A request a service answered: its status and its time are the service's.
+  - rate: 1
+    per: successes
+    severity: info
+    from_topology: {method: method, path: path, status: status, secs: seconds}
+    rows:
+      - {method: GET, path: /, status: "200", secs: "0.04"}
+      - {method: GET, path: "/products/{path.1=int:1000:99999}", status: "200", secs: "0.06"}
+      - {method: POST, path: /cart/items, status: "201", secs: "0.08"}
+    body: '{peer=ip} - - [{time:clf}] "{method} {path} HTTP/1.1" {status} {size=int:240:48000} "{pick:-|https://shop.example.com/|https://shop.example.com/search|https://www.google.com/}" "{agent=pick:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36|Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15|Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1|Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0|Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36}" {took:{secs}:0.45:3}'
+    attrs:
+      log.file.name: access.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "{status}"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: "{agent}"
+      network.protocol.version: "1.1"
+
+  # A request that failed. Most of the time the service answered it, with
+  # the 500 its span has...
+  - rate: 0.85
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path, status: error_status, secs: seconds}
+    rows:
+      - {method: GET, path: /, status: "500", secs: "0.04"}
+    body: '{peer=ip} - - [{time:clf}] "{method} {path} HTTP/1.1" {status} {size=int:21:180} "{pick:-|https://shop.example.com/|https://shop.example.com/search}" "{agent=pick:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36|Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15|Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1|Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36}" {took:{secs}:0.6:3}'
+    attrs:
+      log.file.name: access.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "{status}"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: "{agent}"
+      network.protocol.version: "1.1"
+
+  # ...and the rest of the time the service dropped the connection, and the
+  # 502 is NGINX's own page...
+  - rate: 0.15
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path, secs: seconds}
+    rows:
+      - {method: GET, path: /, secs: "0.04"}
+    body: '{peer=ip} - - [{time:clf}] "{method} {path} HTTP/1.1" 502 {size=pick:157|157|559} "{pick:-|https://shop.example.com/|https://shop.example.com/search}" "{agent=pick:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36|Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1|Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0}" {took:{secs}:0.6:3}'
+    attrs:
+      log.file.name: access.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "502"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: "{agent}"
+      network.protocol.version: "1.1"
+
+  # ...with a line in error.log each.
+  - rate: 0.15
+    per: failures
+    severity: error
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{time:year}/{time:month}/{time:day} {time:hms} [error] {pid=int:20:40}#{pid}: *{int:1000:900000} {pick:upstream prematurely closed connection while reading response header from upstream|upstream prematurely closed connection while reading response header from upstream|recv() failed (104: Connection reset by peer) while reading response header from upstream|connect() failed (111: Connection refused) while connecting to upstream}, client: {ip}, server: shop.example.com, request: "{method} {path} HTTP/1.1", upstream: "http://{ip}:8080{path}", host: "shop.example.com"'
+    attrs: {log.file.name: error.log}
+
+  # Static files, which NGINX serves from disk: no service sees them, and
+  # they take no time. A browser that has one already is told so (304).
+  - rate: 0.2
+    per: calls
+    severity: info
+    body: '{peer=ip} - - [{time:clf}] "GET {path=pick:/static/js/app.3f9a1c7e.js|/static/js/vendor.b81d02c4.js|/static/css/main.7ac4e019.css|/static/img/logo.svg|/static/fonts/inter-var.woff2|/favicon.ico|/static/img/hero-1.webp|/static/img/hero-2.webp} HTTP/1.1" 200 {size=int:420:186000} "https://shop.example.com/" "{agent=pick:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36|Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15|Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1|Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0|Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36}" 0.000'
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: "{path}"
+      http.response.status_code: "200"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: "{agent}"
+      network.protocol.version: "1.1"
+  - rate: 0.12
+    per: calls
+    severity: info
+    body: '{peer=ip} - - [{time:clf}] "GET /static/img/products/{pn=int:1000:99999}.webp HTTP/1.1" 200 {size=int:8200:96000} "https://shop.example.com/" "{agent=pick:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36|Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15|Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1|Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0|Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36}" 0.000'
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: "/static/img/products/{pn}.webp"
+      http.response.status_code: "200"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: "{agent}"
+      network.protocol.version: "1.1"
+  - rate: 0.08
+    per: calls
+    severity: info
+    body: '{peer=ip} - - [{time:clf}] "GET {path=pick:/static/js/app.3f9a1c7e.js|/static/js/vendor.b81d02c4.js|/static/css/main.7ac4e019.css|/static/img/logo.svg|/static/fonts/inter-var.woff2|/favicon.ico|/static/img/hero-1.webp|/static/img/hero-2.webp} HTTP/1.1" 304 0 "https://shop.example.com/" "{agent=pick:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36|Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15|Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1|Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0|Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36}" 0.000'
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: "{path}"
+      http.response.status_code: "304"
+      http.response.body.size: "0"
+      client.address: "{peer}"
+      user_agent.original: "{agent}"
+      network.protocol.version: "1.1"
+
+  # The collector's nginx receiver reading stub_status, every ten seconds.
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '127.0.0.1 - - [{time:clf}] "GET /status HTTP/1.1" 200 {size=int:104:112} "-" "Go-http-client/1.1" 0.000'
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: /status
+      http.response.status_code: "200"
+      http.response.body.size: "{size}"
+      client.address: 127.0.0.1
+      user_agent.original: Go-http-client/1.1
+      network.protocol.version: "1.1"
+
+  # Scanners, at all hours: hidden files are refused by a rule, and the
+  # rest is not there. Each has its line in error.log.
+  - rate: 0.007
+    load: 0
+    severity: info
+    body: '{peer=ip} - - [{time:clf}] "GET {path=pick:/.env|/.git/config|/.aws/credentials|/.env.production|/.DS_Store} HTTP/1.1" 403 {size=pick:153|153|555} "-" "{agent=pick:Mozilla/5.0 (compatible; CensysInspect/1.1; +https://about.censys.io/)|python-requests/2.32.3|Go-http-client/1.1|curl/8.5.0|Mozilla/5.0 zgrab/0.x}" 0.000'
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: "{path}"
+      http.response.status_code: "403"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: "{agent}"
+      network.protocol.version: "1.1"
+  - rate: 0.007
+    load: 0
+    severity: error
+    body: '{time:year}/{time:month}/{time:day} {time:hms} [error] {pid=int:20:40}#{pid}: *{int:1000:900000} access forbidden by rule, client: {ip}, server: shop.example.com, request: "GET {pick:/.env|/.git/config|/.aws/credentials|/.env.production|/.DS_Store} HTTP/1.1", host: "shop.example.com"'
+    attrs: {log.file.name: error.log}
+  - rate: 0.008
+    load: 0
+    severity: info
+    body: '{peer=ip} - - [{time:clf}] "{method=pick:GET|GET|GET|POST} {path=pick:/wp-login.php|/xmlrpc.php|/wp-admin/install.php|/phpmyadmin/index.php|/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php|/cgi-bin/luci/;stok=/locale|/actuator/env|/owa/auth/logon.aspx} HTTP/1.1" 404 {size=pick:153|153|555} "-" "{agent=pick:Mozilla/5.0 (compatible; CensysInspect/1.1; +https://about.censys.io/)|python-requests/2.32.3|Go-http-client/1.1|curl/8.5.0|Mozilla/5.0 zgrab/0.x}" 0.000'
+    attrs:
+      log.file.name: access.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "404"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: "{agent}"
+      network.protocol.version: "1.1"
+  - rate: 0.008
+    load: 0
+    severity: error
+    body: '{time:year}/{time:month}/{time:day} {time:hms} [error] {pid=int:20:40}#{pid}: *{int:1000:900000} open() "/usr/share/nginx/html{path=pick:/wp-login.php|/xmlrpc.php|/wp-admin/install.php|/phpmyadmin/index.php|/actuator/env|/owa/auth/logon.aspx}" failed (2: No such file or directory), client: {ip}, server: shop.example.com, request: "GET {path} HTTP/1.1", host: "shop.example.com"'
+    attrs: {log.file.name: error.log}
+
+  # A large answer from a service does not fit the proxy buffers.
+  - rate: 0.002
+    per: calls
+    severity: warn
+    from_topology: {path: path}
+    where: {method: GET}
+    rows:
+      - {path: /search}
+    body: '{time:year}/{time:month}/{time:day} {time:hms} [warn] {pid=int:20:40}#{pid}: *{int:1000:900000} an upstream response is buffered to a temporary file /var/cache/nginx/proxy_temp/{int:1:9}/{int:10:99}/00000{int:10000:99999} while reading upstream, client: {ip}, server: shop.example.com, request: "GET {path} HTTP/1.1", upstream: "http://{ip}:8080{path}", host: "shop.example.com"'
+    attrs: {log.file.name: error.log}
+
+  - rate: 0.0002
+    load: 0
+    severity: info
+    body: '{time:year}/{time:month}/{time:day} {time:hms} [notice] 1#1: signal 1 (SIGHUP) received from {int:40:90}, reconfiguring'
+    attrs: {log.file.name: error.log}

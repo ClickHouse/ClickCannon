@@ -1,0 +1,301 @@
+# Aerospike, as the collector's aerospike receiver reports it (each node's
+# statistics and namespace info commands), plus what a node writes to
+# aerospike.log.
+#
+# Nothing in the shop's default topology calls Aerospike, so this is a
+# deployment that would sit beside it: a three-node Enterprise 6.4 cluster
+# with one namespace, `profiles` (replication factor 2, a 24 GiB memory
+# limit, records on NVMe), that holds a profile for every customer and
+# visitor. The recommendation and personalisation services read a profile
+# with every request they serve and write it back when the user does
+# something; segments are found through a secondary index; the store
+# locator runs its region queries on a small set of stores in the same
+# namespace.
+#
+# Every instance is one node, scraped on its own, and the namespace is a part
+# of the node. Rates are per call (`per: calls`) of the stand-in load, about
+# ten a second for a node: six reads and one write for each of them. The
+# nodes are alike: there is no master node, and each holds a third of the
+# master records and a third of the replicas.
+#
+# The server is a 6.x one: scans are queries on the primary index there, so
+# the old scan counters stay at zero.
+unit: aerospike
+
+instances: 3
+
+resource:
+  # A node's name is its node ID: the fabric port (0xBB9) and the MAC address.
+  aerospike.node.name: "BB94{i}9A1D6C3F0A"
+
+entities:
+  namespace:
+    attrs:
+      aerospike.namespace: [profiles]
+
+scopes:
+  - {prefix: aerospike.namespace., entity: namespace}
+
+defaults:
+  entity: instance
+
+metrics:
+  # ---- the node
+  # Open sockets: the fabric channels to the two other nodes (24 each) and one
+  # heartbeat connection to each, which never change, and the pools of the
+  # six client pods: 25 connections each at rest, and up to the 100 a pool
+  # may grow to when transactions queue up on a saturated node.
+  aerospike.node.connection.open:
+    model: level
+    base: 2
+    load: 0
+    noise: 0
+    role: none
+    weights: {type: {client: 75, fabric: 24, heartbeat: 1}}
+    cases:
+      - when: {type: client}
+        role: saturation
+        max: 600
+  # Clients recycle an idle connection now and then, and open more when
+  # their pools grow; fabric and heartbeat connections are opened once and
+  # stay.
+  aerospike.node.connection.count:
+    base: 0.05
+    load: 0.5
+    role: saturation
+    weights:
+      type: {client: 1, fabric: 0, heartbeat: 0}
+      operation: {open: 1, close: 1}
+  # system_free_mem_pct: what the machine has free or could reclaim. The
+  # node shares its 32 GiB with other pods; the index and the heap are a
+  # fifth of it. Write buffers that queue for a saturated device take more.
+  aerospike.node.memory.free: {model: level, base: 47, load: 0, noise: 0.004, min: 0, max: 100, surge: -6, role: saturation}
+  # Queries that ran long enough to be tracked: the long queries below.
+  aerospike.node.query.tracked: {base: 0.00046, load: 0}
+
+  # ---- the namespace
+  # 64 bytes of primary index for each of the node's 64 million records, and
+  # the secondary index on the segment bin. The records themselves are on
+  # the device, so `data` is zero.
+  aerospike.namespace.memory.usage:
+    model: level
+    base: 4.1G
+    load: 0
+    noise: 0.00002
+    spread: 0.001
+    growth: 0.0004        # new visitors: a few thousand records a day
+    weights: {component: {index: 1, secondary_index: 0.0756, data: 0, set_index: 0}}
+  # What is left of the 24 GiB memory-size.
+  aerospike.namespace.memory.free: {model: level, base: 82.9, load: 0, noise: 0.002, min: 0, max: 100}
+  # device_available_pct: the part of the device in free write blocks. The
+  # records fill 30% of it; blocks that wait to be defragmented hold the
+  # rest, and more of them when the device cannot keep up: defragmentation
+  # falls behind and the free blocks run out (writes stop at 5%).
+  aerospike.namespace.disk.available: {model: level, base: 58.3, load: 0, noise: 0.004, min: 0, max: 100, surge: -45, role: saturation}
+
+  # client_read_*, client_write_*, client_delete_* and client_udf_*: single
+  # record transactions. One read in twelve is for a visitor with no profile
+  # yet; errors and timeouts are a handful an hour on a healthy node. (The
+  # server has no not_found counter for writes and UDFs.)
+  aerospike.namespace.transaction.count:
+    base: 1
+    per: calls
+    rows:
+      - {type: read, result: success}
+      - {type: read, result: not_found}
+      - {type: read, result: timeout}
+      - {type: read, result: error}
+      - {type: read, result: filtered_out}
+      - {type: write, result: success}
+      - {type: write, result: timeout}
+      - {type: write, result: error}
+      - {type: write, result: filtered_out}
+      - {type: delete, result: success}
+      - {type: delete, result: not_found}
+      - {type: delete, result: timeout}
+      - {type: delete, result: error}
+      - {type: delete, result: filtered_out}
+      - {type: udf, result: success}
+      - {type: udf, result: timeout}
+      - {type: udf, result: error}
+      - {type: udf, result: filtered_out}
+    weights:
+      type: {read: 6, write: 1.1, delete: 0.004, udf: 0.02}
+      result: {success: 1, not_found: 0.09, timeout: 0.00007, error: 0.00004, filtered_out: 0}
+    cases:
+      # A slow node: what takes longer than the clients allow times out, three
+      # transactions in a hundred of each type when nothing gets through.
+      - when: {result: timeout}
+        surge: 0.03
+        role: latency
+      # A failing one: a device that cannot take the writes. What has to
+      # write fails with "device overload" (the lines at the end of the log),
+      # on top of what is served: all of each type at an added error ratio of
+      # 1. Reads do not need the write queue.
+      - when: {result: error}
+        role: errors
+      - when: {type: write, result: error}
+        surge: 1.1
+      - when: {type: delete, result: error}
+        surge: 0.004
+      - when: {type: udf, result: error}
+        surge: 0.02
+
+  # pi_query_* and si_query_*: mostly short queries on the segment index,
+  # which every node answers; a few short ones on the primary index (the
+  # small set of segments is listed whole). Long queries are the exports,
+  # and the background operations the jobs that expire segments: both run
+  # on a schedule, about one every forty minutes and one every seven hours,
+  # whatever the traffic. No aggregations and no background UDFs.
+  aerospike.namespace.query.count:
+    base: 0.18
+    per: calls
+    rows:
+      - {index: secondary, type: short_basic, result: complete}
+      - {index: secondary, type: short_basic, result: error}
+      - {index: secondary, type: short_basic, result: timeout}
+      - {index: secondary, type: long_basic, result: complete}
+      - {index: secondary, type: long_basic, result: error}
+      - {index: secondary, type: long_basic, result: abort}
+      - {index: secondary, type: aggregation, result: complete}
+      - {index: secondary, type: aggregation, result: error}
+      - {index: secondary, type: aggregation, result: abort}
+      - {index: secondary, type: ops_background, result: complete}
+      - {index: secondary, type: ops_background, result: error}
+      - {index: secondary, type: ops_background, result: abort}
+      - {index: secondary, type: udf_background, result: complete}
+      - {index: secondary, type: udf_background, result: error}
+      - {index: secondary, type: udf_background, result: abort}
+      - {index: primary, type: short_basic, result: complete}
+      - {index: primary, type: short_basic, result: error}
+      - {index: primary, type: short_basic, result: timeout}
+      - {index: primary, type: long_basic, result: complete}
+      - {index: primary, type: long_basic, result: error}
+      - {index: primary, type: long_basic, result: abort}
+      - {index: primary, type: aggregation, result: complete}
+      - {index: primary, type: aggregation, result: error}
+      - {index: primary, type: aggregation, result: abort}
+      - {index: primary, type: ops_background, result: complete}
+      - {index: primary, type: ops_background, result: error}
+      - {index: primary, type: ops_background, result: abort}
+      - {index: primary, type: udf_background, result: complete}
+      - {index: primary, type: udf_background, result: error}
+      - {index: primary, type: udf_background, result: abort}
+    weights:
+      index: {secondary: 1, primary: 0.05}
+      type: {short_basic: 1, aggregation: 0, udf_background: 0}
+      result: {complete: 1, timeout: 0.0003, error: 0.0002, abort: 0.002}
+    cases:
+      - when: {type: long_basic}
+        per: none
+        base: 0.0004
+        load: 0
+      - when: {type: ops_background}
+        per: none
+        base: 0.00004
+        load: 0
+      # As for the transactions: three short queries in a hundred time out
+      # when the node is too slow to answer any in time.
+      - when: {type: short_basic, result: timeout}
+        surge: 0.0054
+        role: latency
+
+  # scan_*: counters of servers before 6.0, where a scan was not yet a query.
+  aerospike.namespace.scan.count:
+    base: 1
+    load: 0
+    weights: {type: {aggregation: 0, basic: 0, ops_background: 0, udf_background: 0}}
+
+  # The store locator: a region query every forty user requests or so. Each
+  # looks at about ten cells and finds fourteen stores inside the circle
+  # asked for, and four more that the cells cover and the circle does not.
+  aerospike.namespace.geojson.region_query_requests: {base: 0.012, per: calls}
+  aerospike.namespace.geojson.region_query_cells: {base: 0.012, per: calls, each: 10, sigma: 0.25, twin: aerospike.namespace.geojson.region_query_requests}
+  aerospike.namespace.geojson.region_query_points: {base: 0.012, per: calls, each: 14, sigma: 0.6, twin: aerospike.namespace.geojson.region_query_requests}
+  aerospike.namespace.geojson.region_query_false_positive: {base: 0.012, per: calls, each: 4, sigma: 0.8, twin: aerospike.namespace.geojson.region_query_requests}
+
+logs:
+  # ---- aerospike.log: the ticker, a block of lines every ten seconds. Only
+  # the lines that state how things are now; the ones that count since the
+  # node started (transactions, histograms) are left out. The system line is
+  # about the machine, which the node shares with other pods (`rows` keep its
+  # total the sum of the two parts); the process line is the server's own.
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:172) NODE-ID bb94{i}9a1d6c3f0a CLUSTER-SIZE 3'
+    attrs: {log.file.name: aerospike.log}
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:254)    cluster-clock: skew-ms {pick:0|0|0|0|1}'
+    attrs: {log.file.name: aerospike.log}
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:277)    system: total-cpu-pct {total} user-cpu-pct {user} kernel-cpu-pct {kernel} free-mem-kbytes 15{int:610000:930000} free-mem-pct 47 thp-mem-kbytes 0'
+    rows:
+      - {total: 27, user: 20, kernel: 7}
+      - {total: 28, user: 21, kernel: 7}
+      - {total: 29, user: 21, kernel: 8}
+      - {total: 30, user: 22, kernel: 8}
+      - {total: 31, user: 23, kernel: 8}
+      - {total: 33, user: 24, kernel: 9}
+    attrs: {log.file.name: aerospike.log}
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:299)    process: cpu-pct {int:5:8} threads (8,60,46,46) heap-kbytes (2188{int:100:999},2196{int:100:999},2371{int:100:999}) heap-efficiency-pct 92.3'
+    attrs: {log.file.name: aerospike.log}
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:309)    in-progress: info-q 0 rw-hash {pick:0|0|0|1|2} proxy-hash 0 tree-gc-q 0 long-queries 0'
+    attrs: {log.file.name: aerospike.log}
+  # Replica writes to and from the other two nodes.
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:368)    fabric-bytes-per-second: bulk (0,0) ctrl (0,0) meta (0,0) rw ({int:9200:15800},{int:9200:15800})'
+    attrs: {log.file.name: aerospike.log}
+  # The namespace's lines. A node is master of a third of the records and
+  # holds the replica of another third.
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:427) {profiles} objects: all 64{i}7{i}831 master 32{i}40209 prole 3203{i}622 non-replica 0'
+    attrs: {log.file.name: aerospike.log}
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:491) {profiles} migrations: complete'
+    attrs: {log.file.name: aerospike.log}
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:520) {profiles} memory-usage: total-bytes 441{i}731264 index-bytes 410{i}533184 set-index-bytes 0 sindex-bytes 310198080 used-pct 17.12'
+    attrs: {log.file.name: aerospike.log}
+  - rate: 0.1
+    load: 0
+    severity: info
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: INFO (info): (ticker.c:572) {profiles} device-usage: used-bytes 4485{int:1000000:9999999} avail-pct 58 cache-read-pct {float:6:14:2}'
+    attrs: {log.file.name: aerospike.log}
+
+  # A device that cannot keep up with the writes: the write queue overflows
+  # and the writes that hit it fail (the client sees "device overload").
+  # Never on a healthy node. The server reports the overflow once per ticker
+  # interval with the number of times it happened; a failed write has a line
+  # of its own, so there are as many as the error counter counts.
+  - rate: 0
+    surge: 0.5
+    role: errors
+    severity: warn
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: WARNING (drv_ssd): (drv_ssd.c:4153) {profiles} write fail: queue too deep: exceeds max 256 (repeated:{int:14:31})'
+    attrs: {log.file.name: aerospike.log}
+  - rate: 0
+    surge: 1.1
+    per: calls
+    role: errors
+    severity: warn
+    body: '{time:mon} {time:day} {time:year} {time:hms} GMT: WARNING (rw): (write.c:770) {profiles} write_master: failed as_storage_record_write() <Digest>:0x{hex:40}'
+    attrs: {log.file.name: aerospike.log}

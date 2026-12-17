@@ -1,0 +1,21 @@
+# The collector's ntp receiver on every node, asking the Amazon Time Sync
+# Service on its link-local address how far the node's clock is from it.
+# chronyd keeps the clock within microseconds of that server (see the chrony
+# unit); what a query from user space measures on top is its own timing
+# jitter, a few tens of microseconds either way. The metric is in
+# nanoseconds.
+unit: ntp
+emitter: world
+
+entities:
+  host: {world: host}
+  server:
+    in: host
+    attrs:
+      ntp.host: [169.254.169.123]
+
+defaults:
+  entity: server
+
+metrics:
+  ntp.offset: {model: level, base: 0, load: 0, noise: 0, jitter: 31000, min: -1000000000, role: none}

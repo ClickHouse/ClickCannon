@@ -1,0 +1,232 @@
+# runtime.MemStats of one Go process, as the collector's expvar receiver reads
+# it from /debug/vars. The receiver adds no attributes and no resource of its
+# own, so the process is only known by the host it runs on.
+#
+# The process here is pricing-service: a small Go HTTP service beside the shop
+# that looks prices up (GET /v1/prices) and prices carts (POST /v1/quotes,
+# about one call in twelve). It keeps little in memory: its promotion rules,
+# reloaded every five minutes, and a cache of quotes that expire after five.
+# GOMAXPROCS is 8, GOGC the default 100, and the pod's GOMEMLIMIT holds the
+# heap goal where it is when memory gets short.
+#
+# The numbers are one consistent MemStats, and the identities hold to the byte:
+#
+#   sys       = heap_sys + stack_sys + mspan_sys + mcache_sys + buck_hash_sys
+#               + gc_sys + other_sys                               18,170,176
+#   heap_sys  = heap_idle + heap_inuse   (with the stack spans, 12 MiB of
+#               arena)                                              11,730,944
+#   heap_released < heap_idle; heap_alloc < heap_inuse; heap_alloc < next_gc;
+#   stack_inuse = stack_sys (no cgo); mspan and mcache in use below their sys;
+#   frees < mallocs.
+#
+# One metric cannot be the difference of two others, so what the runtime has
+# mapped and what its spans hold are constants: a process in a steady state,
+# whose spans stay in use between collections because expiring cache entries
+# and request garbage share them. What moves is what is inside the spans:
+# 2.5 MiB is live after a collection, the goal is twice that plus the stacks
+# and globals, and heap_alloc is wherever the current cycle has got to between
+# the two.
+#
+# Allocation is written per request (`per: calls`): 180 kB in 2,100 objects.
+# A cycle starts after every 3.7 MB allocated, which is twenty requests, and
+# stops the world twice for about 75 microseconds in all.
+#
+# Short of memory the picture is the one GOMEMLIMIT makes: the goal cannot
+# rise, so the heap sits just under it, the collector runs four times as often
+# and takes a larger part of the CPU; nothing more is asked of the OS.
+unit: expvar
+
+metrics:
+  # ---- obtained from the OS: never given back, so flat once the process has
+  # reached its working size
+  process.runtime.memstats.sys: {model: constant, value: 18170176}
+  process.runtime.memstats.heap_sys: {model: constant, value: 11730944}
+  # 26 stack spans of 32 KiB: some sixty goroutines.
+  process.runtime.memstats.stack_sys: {model: constant, value: 851968}
+  process.runtime.memstats.stack_inuse: {model: constant, value: 851968}
+  # mspan structures are 160 bytes and come in chunks of 102; 561 spans.
+  process.runtime.memstats.mspan_sys: {model: constant, value: 97920}
+  process.runtime.memstats.mspan_inuse: {model: constant, value: 89760}
+  # One 1,200-byte mcache per P, out of a chunk of thirteen.
+  process.runtime.memstats.mcache_sys: {model: constant, value: 15600}
+  process.runtime.memstats.mcache_inuse: {model: constant, value: 9600}
+  process.runtime.memstats.buck_hash_sys: {model: constant, value: 1447219}
+  process.runtime.memstats.gc_sys: {model: constant, value: 3013848}
+  process.runtime.memstats.other_sys: {model: constant, value: 1012677}
+
+  # ---- heap spans (whole 8 KiB pages)
+  process.runtime.memstats.heap_inuse: {model: constant, value: 6504448}
+  process.runtime.memstats.heap_idle: {model: constant, value: 5226496}
+  # The scavenger has given most of the idle spans back.
+  process.runtime.memstats.heap_released: {model: constant, value: 4136960}
+
+  # ---- what is in the spans
+  # How far the current cycle has got from the live heap (`min`) towards the
+  # goal: `max` is the lowest goal, 6,152,101, and the half percent a ratio
+  # always keeps clear of its limit. It does not follow load: more requests
+  # make the cycles shorter, not the heap larger. Short of memory it stays
+  # just under the goal.
+  process.runtime.memstats.heap_alloc:
+    model: ratio
+    base: 4465644
+    min: 2621440
+    max: 6183016
+    load: 0
+    noise: 0.125
+    role: saturation
+  # The same cycle counted in objects: 20,000 live ones of 130 bytes, and
+  # garbage of 86 bytes each on top, so the count swings more than the bytes.
+  process.runtime.memstats.heap_objects:
+    model: ratio
+    base: 41681
+    min: 20165
+    max: 61664.3
+    load: 0
+    noise: 0.15625
+    role: saturation
+    twin: process.runtime.memstats.heap_alloc
+  # Twice what the last collection left alive, plus stacks and globals.
+  process.runtime.memstats.next_gc:
+    model: level
+    base: 6309848
+    load: 0
+    noise: 0.008
+    min: 6152101
+    role: none
+
+  # ---- allocation: 2,100 objects a request, of 85.7 bytes on average
+  process.runtime.memstats.mallocs: {model: rate, base: 2100, per: calls, load: 1, noise: 0.06, role: none}
+  process.runtime.memstats.total_alloc:
+    model: rate
+    base: 2100
+    per: calls
+    load: 1
+    noise: 0.06
+    role: none
+    each: 85.7143
+    sigma: 0.9
+    twin: process.runtime.memstats.mallocs
+  # Whatever is allocated is freed a cycle later: all but seven objects in a
+  # million so far. A counter starts at zero, so mallocs - frees cannot be
+  # heap_objects here; frees only never passes mallocs.
+  process.runtime.memstats.frees:
+    model: rate
+    base: 2100
+    per: calls
+    load: 1
+    noise: 0.06
+    role: none
+    each: 0.999993
+    twin: process.runtime.memstats.mallocs
+  # The runtime has not counted pointer lookups since Go 1.
+  process.runtime.memstats.lookups: {model: constant, value: 0}
+
+  # ---- garbage collection
+  # A count of cycles, though the receiver gives it the unit of bytes: `each`
+  # makes it count whole collections, as they come.
+  process.runtime.memstats.num_gc:
+    model: rate
+    base: 0.0488
+    per: calls
+    load: 1
+    noise: 0.05
+    role: saturation
+    each: 1
+  # Nanoseconds, whatever the unit says: 75 microseconds for every cycle.
+  process.runtime.memstats.pause_total:
+    model: rate
+    base: 0.0488
+    per: calls
+    load: 1
+    noise: 0.05
+    role: saturation
+    each: 75000
+    sigma: 0.35
+    twin: process.runtime.memstats.num_gc
+  # Nothing in the service calls runtime.GC or debug.FreeOSMemory.
+  process.runtime.memstats.num_forced_gc: {model: constant, value: 0}
+  process.runtime.memstats.last_pause:
+    model: level
+    base: 75000
+    load: 0
+    noise: 0.28
+    role: none
+  # A millisecond of marking every two seconds, on eight CPUs, averaged since
+  # the process started.
+  process.runtime.memstats.gc_cpu_fraction:
+    model: level
+    base: 0.000061
+    load: 0.15
+    noise: 0.015
+    max: 1
+    role: saturation
+
+# What the service writes on stderr, through log/slog's text handler. Price
+# lookups are not logged; a quote is. Its callers are other pods of the
+# cluster.
+logs:
+  - rate: 0.078
+    per: calls
+    severity: info
+    body: 'time={time} level=INFO msg=request method=POST path=/v1/quotes status=200 bytes={int:412:2890} duration_us={lognorm:2600:0.5:0} remote_addr=10.244.{int:0:3}.{int:2:24}:{int:32768:60999} request_id={uuid}'
+    attrs: {log.iostream: stderr}
+  # A cart that names a product nobody sells any more.
+  - rate: 0.002
+    per: calls
+    severity: info
+    body: 'time={time} level=INFO msg=request method=POST path=/v1/quotes status=422 bytes={int:96:180} duration_us={lognorm:310:0.4:0} remote_addr=10.244.{int:0:3}.{int:2:24}:{int:32768:60999} request_id={uuid}'
+    attrs: {log.iostream: stderr}
+  - rate: 0.00333
+    load: 0
+    severity: info
+    body: 'time={time} level=INFO msg="promotion rules reloaded" rules=174 duration_ms={int:41:163}'
+    attrs: {log.iostream: stderr}
+  - rate: 0.0167
+    load: 0
+    severity: info
+    body: 'time={time} level=INFO msg="quote cache swept" expired={int:24:72} remaining={int:130:350}'
+    attrs: {log.iostream: stderr}
+  # Now and then a quote takes more than a quarter of a second; when the price
+  # store is slow, one in eight does.
+  - rate: 0.0003
+    surge: 0.012
+    per: calls
+    severity: warn
+    role: latency
+    body: 'time={time} level=WARN msg="slow request" method=POST path=/v1/quotes status=200 duration_us={pick:25|25|26|26|27|27|28|29|30|31|33|35|38|42|47|55|68|91}{int:1000:9999} threshold_us=250000 request_id={uuid}'
+    attrs: {log.iostream: stderr}
+  # The caller gave up first.
+  - rate: 0.0002
+    surge: 0.004
+    per: calls
+    severity: warn
+    role: latency
+    body: 'time={time} level=WARN msg="request canceled" method=POST path=/v1/quotes status=499 err="context canceled" duration_us={lognorm:180000:0.6:0} request_id={uuid}'
+    attrs: {log.iostream: stderr}
+  # The price store did not answer within two seconds. The surge is every
+  # quote there is: an incident that fails a fifth of the calls fails a fifth
+  # of the quotes.
+  - rate: 0.00005
+    surge: 0.078
+    per: calls
+    severity: error
+    role: errors
+    body: 'time={time} level=ERROR msg="request failed" method=POST path=/v1/quotes status=500 err="look up base prices: context deadline exceeded" duration_us={int:2000310:2004800} request_id={uuid}'
+    attrs: {log.iostream: stderr}
+  # The rules come from S3; this is how the AWS SDK for Go reports a timeout.
+  # At full strength every reload fails.
+  - rate: 0
+    surge: 0.00333
+    load: 0
+    severity: error
+    role: errors
+    body: 'time={time} level=ERROR msg="promotion rules reload failed" err="operation error S3: GetObject, https response error StatusCode: 0, RequestID: , HostID: , canceled, context deadline exceeded" keeping=174'
+    attrs: {log.iostream: stderr}
+  # Every connection to the price store is busy and a request has to wait.
+  - rate: 0
+    surge: 0.02
+    per: calls
+    severity: warn
+    role: saturation
+    body: 'time={time} level=WARN msg="connection pool wait" pool=prices waited_ms={int:51:240} in_use=16 max_open=16'
+    attrs: {log.iostream: stderr}

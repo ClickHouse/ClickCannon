@@ -1,0 +1,155 @@
+# The collector's redfish receiver: it polls a baseboard management controller
+# over the Redfish API and reports the power state and health of the system
+# and its chassis, and the chassis' fan and temperature sensors.
+#
+# One instance per server polled: the iDRAC 9 of each of the three ESXi hosts
+# of the Dublin vSphere cluster (Dell PowerEdge R650). url.full is the BMC's
+# address, host.name the name the server's operating system gave the BMC.
+# Ids and names are the ones an iDRAC serves: one system and one chassis, both
+# `System.Embedded.1`; the service tag is the SKU.
+#
+# Temperatures and fan speeds are an idle part (`plus`) and a part that
+# follows the day's work on the host; a BMC has nothing that fills, so
+# saturation shows nowhere here. The server that is not like the others is
+# dub-esx11: when things fail, the first rotor of its third fan module
+# stops, the fan's health goes critical, and the chassis and the system
+# that roll it up go critical with it. The other two servers stay healthy.
+#
+# Nothing here is driven by the shop's traffic: no `per: calls`.
+unit: redfish
+instances: 3
+
+resource:
+  host.name: dub-esx1{i}.corp.example.com
+  url.full: https://dub-esx1{i}-idrac.corp.example.com
+
+entities:
+  system:
+    point: true
+    rows:
+      - system.id: System.Embedded.1
+        system.name: System
+        system.model: PowerEdge R650
+        system.manufacturer: Dell Inc.
+        system.serial_number: "CNIVC0026R0{i}7F"
+        system.sku: "7HK{i}QT3"
+        system.asset_tag: "DUB-0041{i}"
+        system.bios_version: "1.12.1"
+        system.system_type: Physical
+  chassis:
+    point: true
+    rows:
+      - chassis.id: System.Embedded.1
+        chassis.name: Computer System Chassis
+        chassis.model: PowerEdge R650
+        chassis.manufacturer: Dell Inc.
+        chassis.serial_number: "CNIVC0026R0{i}7F"
+        chassis.sku: "7HK{i}QT3"
+        chassis.asset_tag: "DUB-0041{i}"
+        chassis.chassis_type: RackMount
+  # Four fan modules of two rotors each.
+  fan:
+    point: true
+    rows:
+      - {chassis.id: System.Embedded.1, fan.name: System Board Fan1A, fan.reading_units: RPM}
+      - {chassis.id: System.Embedded.1, fan.name: System Board Fan1B, fan.reading_units: RPM}
+      - {chassis.id: System.Embedded.1, fan.name: System Board Fan2A, fan.reading_units: RPM}
+      - {chassis.id: System.Embedded.1, fan.name: System Board Fan2B, fan.reading_units: RPM}
+      - {chassis.id: System.Embedded.1, fan.name: System Board Fan3A, fan.reading_units: RPM}
+      - {chassis.id: System.Embedded.1, fan.name: System Board Fan3B, fan.reading_units: RPM}
+      - {chassis.id: System.Embedded.1, fan.name: System Board Fan4A, fan.reading_units: RPM}
+      - {chassis.id: System.Embedded.1, fan.name: System Board Fan4B, fan.reading_units: RPM}
+  temperature:
+    point: true
+    rows:
+      - {chassis.id: System.Embedded.1, temperature.name: System Board Inlet Temp}
+      - {chassis.id: System.Embedded.1, temperature.name: System Board Exhaust Temp}
+      - {chassis.id: System.Embedded.1, temperature.name: CPU1 Temp}
+      - {chassis.id: System.Embedded.1, temperature.name: CPU2 Temp}
+
+scopes:
+  - {prefix: system., entity: system}
+  - {prefix: chassis., entity: chassis}
+  - {prefix: fan., entity: fan}
+  - {prefix: temperature., entity: temperature}
+
+metrics:
+  # Power state: 1 is on. Status state: 1 is enabled.
+  system.powerstate: {model: constant, value: 1}
+  system.status.state: {model: constant, value: 1}
+  chassis.powerstate: {model: constant, value: 1}
+  chassis.status.state: {model: constant, value: 1}
+  fan.status.state: {model: constant, value: 1}
+  temperature.status.state: {model: constant, value: 1}
+
+  # Health: 1 is ok, 2 is warning, 0 is critical. An iDRAC reports the worst
+  # health of the parts as the health of the chassis and of the system. The
+  # surges are far more than the distance from 1 to 0, so that the fan, the
+  # chassis and the system change in the same second and stay changed.
+  system.status.health:
+    model: constant
+    value: 1
+    cases:
+      - {when: {i: 1}, model: level, base: 1, load: 0, noise: 0, min: 0, max: 1, surge: -100000, role: errors}
+  chassis.status.health:
+    model: constant
+    value: 1
+    cases:
+      - {when: {i: 1}, model: level, base: 1, load: 0, noise: 0, min: 0, max: 1, surge: -100000, role: errors}
+  temperature.status.health: {model: constant, value: 1}
+  fan.status.health:
+    model: constant
+    value: 1
+    cases:
+      - when: {i: 1, fan.name: System Board Fan3A}
+        model: level
+        base: 1
+        load: 0
+        noise: 0
+        min: 0
+        max: 1
+        surge: -100000
+        role: errors
+
+  # Revolutions a minute: the weights are what each rotor turns at mean load,
+  # nine tenths of it idle. The first rotor of a module turns a little faster
+  # than the second; full speed is about 18000 rpm.
+  fan.reading:
+    model: level
+    base: 0.1
+    plus: 0.9
+    weights:
+      fan.name:
+        System Board Fan1A: 6360
+        System Board Fan1B: 5880
+        System Board Fan2A: 6240
+        System Board Fan2B: 5760
+        System Board Fan3A: 6360
+        System Board Fan3B: 5880
+        System Board Fan4A: 6480
+        System Board Fan4B: 6000
+    load: 1
+    noise: 0.01
+    max: 18000
+    role: none
+    # The rotor that fails stops when its health changes: the surge is far
+    # more than its speed.
+    cases:
+      - when: {i: 1, fan.name: System Board Fan3A}
+        min: 0
+        surge: -10000000
+        role: errors
+  # What each sensor reads on an idle host, and what the day's work adds at
+  # mean load. The hosts are far from busy, and the inlet reads the room.
+  temperature.reading:
+    model: level
+    base: 7
+    plus: 42
+    load: 1
+    noise: 0.012
+    min: 0
+    role: none
+    cases:
+      - {when: {temperature.name: CPU2 Temp}, base: 6.5, plus: 40.5}
+      - {when: {temperature.name: System Board Exhaust Temp}, base: 4, plus: 33}
+      - {when: {temperature.name: System Board Inlet Temp}, base: 1.5, plus: 20.5}

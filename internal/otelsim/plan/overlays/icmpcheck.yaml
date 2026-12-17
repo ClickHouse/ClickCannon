@@ -1,0 +1,33 @@
+# The collector's icmpcheck receiver, run in the cluster: every minute it
+# sends three echo requests to each of a few hosts in the VPC, and reports
+# the round-trip times and the share of packets lost. One resource per host.
+#
+# All is well: nothing is lost, and a round trip inside the VPC takes about
+# half a millisecond. An incident that slows the hosts down slows the round
+# trips, and one that makes them fail loses that share of the packets.
+unit: icmpcheck
+
+entities:
+  target:
+    rows:
+      # The database hosts, at the addresses the default world gives them,
+      # and the bastion (which is not part of the simulated world).
+      - {net.peer.name: "postgresql-0.{env}.internal", net.peer.ip: 10.0.13.212}
+      - {net.peer.name: "mysql-0.{env}.internal", net.peer.ip: 10.0.10.149}
+      - {net.peer.name: "bastion.{env}.internal", net.peer.ip: 10.0.11.73}
+
+defaults:
+  entity: target
+
+metrics:
+  # The four figures of one check move together (one random stream, the
+  # host's own distance in all four), and keep their order: min < avg < max.
+  # With three packets the standard deviation is about 0.42 of max - min.
+  ping.rtt.avg: {model: level, base: 0.45, spread: 0.3, load: 0, noise: 0.06, role: latency}
+  ping.rtt.min: {model: level, base: 0.38, spread: 0.3, load: 0, noise: 0.04, role: latency, twin: ping.rtt.avg}
+  ping.rtt.max: {model: level, base: 0.56, spread: 0.3, load: 0, noise: 0.09, role: latency, twin: ping.rtt.avg}
+  ping.rtt.stddev: {model: level, base: 0.075, spread: 0.3, load: 0, noise: 0.196, role: latency, twin: ping.rtt.avg}
+  # A percentage: nothing, and the share of everything that an incident makes
+  # fail. (That is the loss over many checks: one check of three packets can
+  # only lose none, a third, two thirds or all.)
+  ping.loss.ratio: {model: level, base: 0, load: 0, noise: 0, surge: 100, max: 100, role: errors}

@@ -1,0 +1,410 @@
+# Functions as a service: three AWS Lambda functions around the shop, each
+# reporting through the OpenTelemetry Lambda layer under its own resource.
+#
+#   payment-webhook         http        the payment provider's callback after a
+#                                       charge, through an API Gateway HTTP API
+#   order-export            pubsub      an event source mapping on the orders
+#                                       topic; writes each order to the
+#                                       warehouse system's S3 inbox
+#   product-image-resizer   datasource  S3 ObjectCreated on the product image
+#                                       bucket; renders the thumbnails
+#
+# Invocations follow the shop's traffic. POST /checkout is 4 of every 91 user
+# requests, and every order means one webhook and one export: 0.044 per
+# request. Images arrive about twenty times less often. `per: calls` is the
+# stand-in rate of two calls per user request, split equally between the three
+# functions (two thirds of a call per request each), so 0.044 per request is
+# 0.066 per call. The weights of faas.trigger below carry those rates into
+# every metric, since each function has its own trigger.
+unit: faas
+
+# What the three have in common. The exception event at the end of the file is
+# reported under this alone, since an event has no entity: hence a name for it.
+resource:
+  service.name: aws-lambda
+  cloud.provider: aws
+  cloud.platform: aws_lambda
+  cloud.region: "{region}"
+  cloud.account.id: "603704543411"
+
+entities:
+  # What tells the functions apart on a data point is their trigger; the other
+  # columns only feed the resource attributes below.
+  trigger:
+    point: true
+    rows:
+      - &webhook {faas.trigger: http, fn: payment-webhook, ver: "17", mem: "268435456", id: 0c0e5a2e-6a51-4c5e-9d0b-0f5d1b6f3a77, sandbox: 169.254.61.133}
+      - &export {faas.trigger: pubsub, fn: order-export, ver: "23", mem: "536870912", id: 7a3f9d14-2be8-4a0d-b1c6-5e2f80c4d9a1, sandbox: 169.254.18.205}
+      - &resizer {faas.trigger: datasource, fn: product-image-resizer, ver: "8", mem: "1073741824", id: e41b7c58-93d2-4f6a-8a35-c27d6e0b1f42, sandbox: 169.254.97.42}
+  function:
+    in: trigger
+    attrs: &function
+      service.name: ["{fn}"]
+      service.instance.id: ["{id}"]
+      host.name: ["{sandbox}"]
+      faas.name: ["{fn}"]
+      faas.version: ["{ver}"]
+      faas.max_memory: ["{mem}"]
+      cloud.resource_id: ["arn:aws:lambda:{region}:603704543411:function:{fn}"]
+      telemetry.sdk.language: [python]
+      telemetry.sdk.name: [opentelemetry]
+      telemetry.sdk.version: [1.36.0]
+  # The same three once more, each by itself, for the log lines: a line is
+  # written at one rate by every entity of its type, and the resizer runs
+  # twenty times less often than the other two. Each has the resource its
+  # metrics have.
+  webhook_trigger: {point: true, rows: [*webhook]}
+  webhook: {in: webhook_trigger, attrs: *function}
+  export_trigger: {point: true, rows: [*export]}
+  export: {in: export_trigger, attrs: *function}
+  resizer_trigger: {point: true, rows: [*resizer]}
+  resizer: {in: resizer_trigger, attrs: *function}
+
+dimensions:
+  faas.trigger:
+    values: [http, pubsub, datasource]
+    weights: {http: 0.066, pubsub: 0.066, datasource: 0.003}
+
+defaults:
+  entity: function
+
+# A webhook, an export and an image resizer do not take the same time or
+# memory: each rule's own numbers are order-export's, and the cases give the
+# other two theirs.
+metrics:
+  # Every invocation is timed and measured once, so the four histograms of a
+  # function are twins: they have the same number of observations, and a long
+  # invocation is also one that used more CPU time and more of the network.
+  # The counter of successful invocations follows them, a little behind.
+  faas.invocations: {base: 0.997, per: calls, load: 1, noise: 0, twin: faas.invoke_duration}
+  # Three invocations in a thousand raise.
+  faas.errors: {base: 0.003, per: calls, load: 1, role: errors}
+  # One in five thousand runs out of time; one in fifty of them when whatever
+  # the function calls has stopped answering.
+  faas.timeouts: {base: 0.0002, per: calls, load: 1, role: latency, surge: 0.02}
+  # One invocation in a thousand of the two busy functions lands on a new
+  # execution environment (about twenty a day each); the resizer, idle for a
+  # minute or two between uploads, one in a hundred. The counter counts the
+  # initialisations the histogram times.
+  faas.init_duration:
+    base: 0.001
+    per: calls
+    load: 1
+    noise: 0
+    median: 0.7
+    sigma: 0.35
+    role: none
+    cases:
+      - {when: {faas.name: payment-webhook}, median: 0.48}
+      - {when: {faas.name: product-image-resizer}, base: 0.01, median: 1.5}
+  faas.coldstarts:
+    base: 0.001
+    per: calls
+    load: 1
+    noise: 0
+    twin: faas.init_duration
+    role: none
+    cases:
+      - {when: {faas.name: product-image-resizer}, base: 0.01}
+  faas.invoke_duration:
+    base: 1
+    per: calls
+    load: 1
+    median: 0.15
+    sigma: 0.6
+    role: latency
+    cases:
+      - {when: {faas.name: payment-webhook}, median: 0.11}
+      - {when: {faas.name: product-image-resizer}, median: 0.35}
+  # CPU time is not waiting time: a slow downstream does not raise it.
+  faas.cpu_usage:
+    base: 1
+    per: calls
+    load: 1
+    median: 0.045
+    sigma: 0.5
+    role: none
+    twin: faas.invoke_duration
+    cases:
+      - {when: {faas.name: payment-webhook}, median: 0.03}
+      - {when: {faas.name: product-image-resizer}, median: 0.11}
+  # The interpreter and its libraries, much the same from one invocation to
+  # the next; the resizer also holds an image. The buckets run from the
+  # smallest memory setting in use to the largest.
+  faas.mem_usage:
+    base: 1
+    per: calls
+    load: 1
+    median: 100Mi
+    sigma: 0.06
+    twin: faas.invoke_duration
+    bounds: [32Mi, 48Mi, 64Mi, 96Mi, 128Mi, 192Mi, 256Mi, 384Mi, 512Mi, 768Mi, 1Gi]
+    cases:
+      - {when: {faas.name: payment-webhook}, median: 70Mi}
+      - {when: {faas.name: product-image-resizer}, median: 225Mi}
+  # A request or two and the telemetry for the first two; the resizer
+  # downloads an original and uploads two thumbnails.
+  faas.net_io:
+    base: 1
+    per: calls
+    load: 1
+    median: 9k
+    sigma: 0.7
+    twin: faas.invoke_duration
+    cases:
+      - {when: {faas.name: payment-webhook}, median: 6k}
+      - {when: {faas.name: product-image-resizer}, median: 190k}
+
+# What each function's execution environments write: the platform's START, END
+# and REPORT lines around the function's own.
+logs:
+  # ---- payment-webhook: 256 MB, 10 s timeout, one invocation per order
+  - rate: 0.022
+    per: calls
+    entity: webhook
+    resource: entity
+    severity: info
+    body: "START RequestId: {rid=uuid} Version: {faas.version}"
+    attrs: &rid {faas.invocation.id: "{rid}"}
+  - rate: 0.0219
+    per: calls
+    entity: webhook
+    resource: entity
+    severity: info
+    body: "[INFO]\t{time}\t{uuid}\tcharge ch_{hex:24} {pick:succeeded|succeeded|succeeded|succeeded|succeeded|succeeded|succeeded|succeeded|failed} for order ord_{hex:12}, event evt_{hex:24} acknowledged"
+  - rate: 0.022
+    per: calls
+    entity: webhook
+    resource: entity
+    severity: info
+    body: "END RequestId: {rid=uuid}"
+    attrs: *rid
+  # The billed duration is the duration rounded up to the next millisecond:
+  # the rows are a last digit and the one after it.
+  - rate: 0.02198
+    per: calls
+    entity: webhook
+    resource: entity
+    severity: info
+    body: "REPORT RequestId: {rid=uuid}\tDuration: {d=lognorm:10.5:0.6:0}{u}.{int:10:99} ms\tBilled Duration: {d}{v} ms\tMemory Size: 256 MB\tMax Memory Used: {int:64:76} MB\t"
+    attrs: *rid
+    rows: &next
+      - {u: "0", v: "1"}
+      - {u: "1", v: "2"}
+      - {u: "2", v: "3"}
+      - {u: "3", v: "4"}
+      - {u: "4", v: "5"}
+      - {u: "5", v: "6"}
+      - {u: "6", v: "7"}
+      - {u: "7", v: "8"}
+      - {u: "8", v: "9"}
+  # A cold start. The initialisation is billed too: the billed duration is the
+  # two together, rounded up.
+  - rate: 0.000022
+    per: calls
+    entity: webhook
+    resource: entity
+    severity: info
+    body: "REPORT RequestId: {rid=uuid}\tDuration: {dur}.{int:10:49} ms\tBilled Duration: {billed} ms\tMemory Size: 256 MB\tMax Memory Used: {int:61:70} MB\tInit Duration: {init}.{int:10:49} ms\t"
+    attrs: *rid
+    rows:
+      - {dur: "142", init: "437", billed: "580"}
+      - {dur: "163", init: "482", billed: "646"}
+      - {dur: "171", init: "455", billed: "627"}
+      - {dur: "188", init: "512", billed: "701"}
+      - {dur: "205", init: "398", billed: "604"}
+      - {dur: "129", init: "561", billed: "691"}
+      - {dur: "236", init: "471", billed: "708"}
+      - {dur: "154", init: "623", billed: "778"}
+  - rate: 0.000046
+    per: calls
+    entity: webhook
+    resource: entity
+    role: errors
+    severity: error
+    body: "[ERROR] SignatureVerificationError: timestamp outside the tolerance zone\nTraceback (most recent call last):\n  File \"/var/task/handler.py\", line 48, in handler\n    event = verify_signature(body, headers[\"paylane-signature\"])\n  File \"/var/task/webhook/signature.py\", line 27, in verify_signature\n    raise SignatureVerificationError(\"timestamp outside the tolerance zone\")"
+  - rate: 0.00002
+    per: calls
+    entity: webhook
+    resource: entity
+    role: errors
+    severity: error
+    body: "[ERROR] KeyError: 'paylane-signature'\nTraceback (most recent call last):\n  File \"/var/task/handler.py\", line 48, in handler\n    event = verify_signature(body, headers[\"paylane-signature\"])"
+  - rate: 0.0000044
+    surge: 0.00044
+    per: calls
+    entity: webhook
+    resource: entity
+    role: latency
+    severity: error
+    body: "{time} {uuid} Task timed out after 10.01 seconds"
+
+  # ---- order-export: 512 MB, 30 s timeout, one invocation per order
+  - rate: 0.022
+    per: calls
+    entity: export
+    resource: entity
+    severity: info
+    body: "START RequestId: {rid=uuid} Version: {faas.version}"
+    attrs: *rid
+  - rate: 0.0219
+    per: calls
+    entity: export
+    resource: entity
+    severity: info
+    body: "[INFO]\t{time}\t{uuid}\texported order ord_{oid=hex:12} from orders-{int:0:5}@{int:100000:9999999} to s3://shop-warehouse-inbox/orders/{time:year}/{time:month}/{time:day}/ord_{oid}.json ({int:900:6400} bytes)"
+  - rate: 0.022
+    per: calls
+    entity: export
+    resource: entity
+    severity: info
+    body: "END RequestId: {rid=uuid}"
+    attrs: *rid
+  - rate: 0.02198
+    per: calls
+    entity: export
+    resource: entity
+    severity: info
+    body: "REPORT RequestId: {rid=uuid}\tDuration: {d=lognorm:14.5:0.6:0}{u}.{int:10:99} ms\tBilled Duration: {d}{v} ms\tMemory Size: 512 MB\tMax Memory Used: {int:92:108} MB\t"
+    attrs: *rid
+    rows: *next
+  - rate: 0.000022
+    per: calls
+    entity: export
+    resource: entity
+    severity: info
+    body: "REPORT RequestId: {rid=uuid}\tDuration: {dur}.{int:10:49} ms\tBilled Duration: {billed} ms\tMemory Size: 512 MB\tMax Memory Used: {int:88:99} MB\tInit Duration: {init}.{int:10:49} ms\t"
+    attrs: *rid
+    rows:
+      - {dur: "212", init: "655", billed: "868"}
+      - {dur: "238", init: "702", billed: "941"}
+      - {dur: "251", init: "688", billed: "940"}
+      - {dur: "274", init: "731", billed: "1006"}
+      - {dur: "226", init: "594", billed: "821"}
+      - {dur: "305", init: "812", billed: "1118"}
+      - {dur: "193", init: "667", billed: "861"}
+      - {dur: "262", init: "923", billed: "1186"}
+  - rate: 0.000066
+    per: calls
+    entity: export
+    resource: entity
+    role: errors
+    severity: error
+    body: "[ERROR] ClientError: An error occurred (SlowDown) when calling the PutObject operation (reached max retries: 4): Please reduce your request rate.\nTraceback (most recent call last):\n  File \"/var/task/handler.py\", line 64, in handler\n    s3.put_object(Bucket=INBOX_BUCKET, Key=key, Body=body, ContentType=\"application/json\")\n  File \"/var/lang/lib/python3.12/site-packages/botocore/client.py\", line 569, in _api_call\n    return self._make_api_call(operation_name, kwargs)\n  File \"/var/lang/lib/python3.12/site-packages/botocore/client.py\", line 1023, in _make_api_call\n    raise error_class(parsed_response, operation_name)"
+  - rate: 0.0000044
+    surge: 0.00044
+    per: calls
+    entity: export
+    resource: entity
+    role: latency
+    severity: error
+    body: "{time} {uuid} Task timed out after 30.03 seconds"
+
+  # ---- product-image-resizer: 1024 MB, 60 s timeout, an upload every minute or two
+  - rate: 0.001
+    per: calls
+    entity: resizer
+    resource: entity
+    severity: info
+    body: "START RequestId: {rid=uuid} Version: {faas.version}"
+    attrs: *rid
+  - rate: 0.001
+    per: calls
+    entity: resizer
+    resource: entity
+    severity: info
+    body: "[INFO]\t{time}\t{uuid}\tresized s3://shop-product-images/originals/{int:1000:99999}/{pick:main|main|side|back|detail-1|detail-2}.jpg ({pick:800x800|1000x1000|1000x1000|1024x1024|1200x900|900x1200|1200x1200|1200x1200}, {int:38:240} KB) to 320w and 640w webp"
+  - rate: 0.001
+    per: calls
+    entity: resizer
+    resource: entity
+    severity: info
+    body: "END RequestId: {rid=uuid}"
+    attrs: *rid
+  - rate: 0.00099
+    per: calls
+    entity: resizer
+    resource: entity
+    severity: info
+    body: "REPORT RequestId: {rid=uuid}\tDuration: {d=lognorm:34.5:0.6:0}{u}.{int:10:99} ms\tBilled Duration: {d}{v} ms\tMemory Size: 1024 MB\tMax Memory Used: {int:207:244} MB\t"
+    attrs: *rid
+    rows: *next
+  - rate: 0.00001
+    per: calls
+    entity: resizer
+    resource: entity
+    severity: info
+    body: "REPORT RequestId: {rid=uuid}\tDuration: {dur}.{int:10:49} ms\tBilled Duration: {billed} ms\tMemory Size: 1024 MB\tMax Memory Used: {int:192:215} MB\tInit Duration: {init}.{int:10:49} ms\t"
+    attrs: *rid
+    rows:
+      - {dur: "487", init: "1462", billed: "1950"}
+      - {dur: "531", init: "1538", billed: "2070"}
+      - {dur: "502", init: "1391", billed: "1894"}
+      - {dur: "568", init: "1677", billed: "2246"}
+      - {dur: "449", init: "1503", billed: "1953"}
+      - {dur: "613", init: "1284", billed: "1898"}
+      - {dur: "545", init: "1826", billed: "2372"}
+      - {dur: "476", init: "1589", billed: "2066"}
+  - rate: 0.000003
+    per: calls
+    entity: resizer
+    resource: entity
+    role: errors
+    severity: error
+    body: "[ERROR] UnidentifiedImageError: cannot identify image file <_io.BytesIO object at 0x7f{hex:10}>\nTraceback (most recent call last):\n  File \"/var/task/handler.py\", line 31, in handler\n    image = Image.open(io.BytesIO(body))\n  File \"/var/task/PIL/Image.py\", line 3498, in open\n    raise UnidentifiedImageError(msg)"
+  - rate: 0.0000002
+    surge: 0.00002
+    per: calls
+    entity: resizer
+    resource: entity
+    role: latency
+    severity: error
+    body: "{time} {uuid} Task timed out after 60.06 seconds"
+
+events:
+  # The same failures as the functions' SDKs record them, in the proportions
+  # of the error log lines: the webhook and the export each have half of them,
+  # the resizer one in twenty (the smallest share twenty rows can give it).
+  faas.invocation.exception:
+    rate: 0.000135
+    per: calls
+    load: 1
+    role: errors
+    rows:
+      - &sig
+        faas.name: payment-webhook
+        exception.type: webhook.signature.SignatureVerificationError
+        exception.message: "timestamp outside the tolerance zone"
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/var/task/handler.py\", line 48, in handler\n    event = verify_signature(body, headers[\"paylane-signature\"])\n  File \"/var/task/webhook/signature.py\", line 27, in verify_signature\n    raise SignatureVerificationError(\"timestamp outside the tolerance zone\")\nwebhook.signature.SignatureVerificationError: timestamp outside the tolerance zone"
+      - *sig
+      - *sig
+      - *sig
+      - *sig
+      - *sig
+      - *sig
+      - &nokey
+        faas.name: payment-webhook
+        exception.type: KeyError
+        exception.message: "'paylane-signature'"
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/var/task/handler.py\", line 48, in handler\n    event = verify_signature(body, headers[\"paylane-signature\"])\nKeyError: 'paylane-signature'"
+      - *nokey
+      - *nokey
+      - &slowdown
+        faas.name: order-export
+        exception.type: botocore.exceptions.ClientError
+        exception.message: "An error occurred (SlowDown) when calling the PutObject operation (reached max retries: 4): Please reduce your request rate."
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/var/task/handler.py\", line 64, in handler\n    s3.put_object(Bucket=INBOX_BUCKET, Key=key, Body=body, ContentType=\"application/json\")\n  File \"/var/lang/lib/python3.12/site-packages/botocore/client.py\", line 569, in _api_call\n    return self._make_api_call(operation_name, kwargs)\n  File \"/var/lang/lib/python3.12/site-packages/botocore/client.py\", line 1023, in _make_api_call\n    raise error_class(parsed_response, operation_name)\nbotocore.exceptions.ClientError: An error occurred (SlowDown) when calling the PutObject operation (reached max retries: 4): Please reduce your request rate."
+      - *slowdown
+      - *slowdown
+      - *slowdown
+      - *slowdown
+      - *slowdown
+      - *slowdown
+      - *slowdown
+      - *slowdown
+      - faas.name: product-image-resizer
+        exception.type: PIL.UnidentifiedImageError
+        exception.message: "cannot identify image file <_io.BytesIO object at 0x7f{addr=hex:10}>"
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/var/task/handler.py\", line 31, in handler\n    image = Image.open(io.BytesIO(body))\n  File \"/var/task/PIL/Image.py\", line 3498, in open\n    raise UnidentifiedImageError(msg)\nPIL.UnidentifiedImageError: cannot identify image file <_io.BytesIO object at 0x7f{addr}>"
+    attrs:
+      faas.invocation.id: ["{uuid}"]

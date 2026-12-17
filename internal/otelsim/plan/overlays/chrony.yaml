@@ -1,0 +1,60 @@
+# The collector's chrony receiver on every node: what `chronyc tracking`
+# shows for a chronyd that follows the Amazon Time Sync Service on its
+# link-local address (169.254.169.123, polled every 16 seconds). That source
+# is stratum 3, so the node is stratum 4; the clock is held within a few
+# microseconds, and the path to the stratum-1 clock takes a third of a
+# millisecond.
+#
+# Time synchronisation does not care how busy the shop is: nothing here
+# follows load or an incident. What chronyd steers rests at nothing and
+# strays either way (`base: 0` with a `jitter`); what it measures hovers
+# around a value of its own on every node.
+unit: chrony
+emitter: world
+
+entities:
+  host: {world: host}
+
+defaults:
+  entity: host
+  role: none
+
+dimensions:
+  leap.status: [normal]
+
+metrics:
+  ntp.stratum: {model: constant, value: 4}
+
+  # How far the oscillator of each machine is off, in parts per million: a
+  # property of the hardware, different on every node and all but constant
+  # (a hundredth of a ppm as the temperature changes).
+  ntp.frequency.offset: {model: level, base: 6.2, spread: 0.7, load: 0, noise: 0, jitter: 0.012, min: -100}
+  # The error bound on that estimate.
+  ntp.skew: {model: level, base: 0.014, spread: 0.3, load: 0, noise: 0, jitter: 0.003, min: 0.002}
+
+  # The correction still being slewed out and the offset measured at the last
+  # update: microseconds, fast as often as slow. The long-term root mean
+  # square of the offsets is their size, and steady.
+  ntp.time.correction: {model: level, base: 0, load: 0, noise: 0, jitter: 0.0000016, min: -1}
+  ntp.time.last_offset: {model: level, base: 0, load: 0, noise: 0, jitter: 0.000003, min: -1}
+  ntp.time.rms_offset: {model: level, base: 0.0000032, spread: 0.15, load: 0, noise: 0, jitter: 0.0000003, min: 0.000001}
+  # The round trip to the time service and on to its reference clock.
+  ntp.time.root_delay: {model: level, base: 0.00037, spread: 0.12, load: 0, noise: 0, jitter: 0.00002, min: 0.0002}
+
+# chronyd says little, and all of it goes to the node's syslog, under the
+# node's host resource: every few days it comes back to the time service
+# after a spell with another source, and now and then it swaps one of the two
+# public pool servers it keeps as fallbacks for another.
+logs:
+  - rate: 0.000005
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} chronyd[1869]: Selected source 169.254.169.123'
+    attrs: {log.file.name: messages}
+  - rate: 0.000001
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} chronyd[1869]: Source {pick:52|54|34|18|3}.{int:16:250}.{int:1:254}.{int:1:254} replaced with {pick:52|54|34|18|3}.{int:16:250}.{int:1:254}.{int:1:254} (2.amazon.pool.ntp.org)'
+    attrs: {log.file.name: messages}

@@ -1,0 +1,553 @@
+# Apache CouchDB 3, as the collector's couchdb receiver reports it (one
+# node's /_node/_local/_stats), plus the node's own log.
+#
+# Nothing in the shop's default topology calls CouchDB, so this is a
+# deployment that would sit beside it: a single node behind
+# sync.shop.example.com that the mobile app replicates the product catalogue
+# from (the database `catalogue`, two shards, design document `products`).
+# The traffic is the replication protocol: _changes feeds, _bulk_get, _local
+# checkpoints and CORS preflights from the hybrid app, each customer under
+# their own account, plus the catalogue publisher inside the cluster, which
+# pushes product changes with _revs_diff and _bulk_docs.
+#
+# Rates are per call (`per: calls`): about 1.2 HTTP requests for every call
+# of the stand-in load, so the node serves a dozen requests a second by day.
+# Methods and status codes are two views of the same requests and add up to
+# the same rate, and the request lines in the log are those requests again:
+# a weight below is the sum of the rates of the lines with that method or
+# that status. The load balancer's health check and the collector's scrape
+# come whatever the traffic: they are the `plus` on GET and on 200.
+#
+# A request is counted by its method whether it is served or not. When an
+# incident makes the node fail, the requests that need a database (all but
+# the preflights and the refused sign-ins) are answered with a 500 in the
+# share that fails and as usual in the share that does not (`per:
+# successes`), so the responses still add up to the requests, and the log
+# has a 500 line where it had a line of the request served.
+unit: couchdb
+
+# A healthy node does not fail what it is asked: the stand-in's calls all
+# succeed until an incident says otherwise.
+usual_failures: 0
+
+resource:
+  # The receiver names the node by the endpoint it scrapes.
+  couchdb.node.name: "http://{address}:{port}"
+
+metrics:
+  couchdb.httpd.requests:
+    base: 1
+    per: calls
+    weights:
+      http.method: {GET: 0.7176, POST: 0.2579, PUT: 0.0936, OPTIONS: 0.09, HEAD: 0.018, DELETE: 0.0024, COPY: 0}
+    cases:
+      - when: {http.method: GET}
+        plus: 0.2167
+  couchdb.httpd.responses:
+    base: 1
+    per: successes
+    attrs:
+      # Every code CouchDB keeps a counter for; the receiver reports them all,
+      # and most stay at zero.
+      http.status_code: [200, 201, 202, 204, 206, 301, 302, 304, 400, 401, 403, 404, 405, 406, 409, 412, 413, 414, 415, 416, 417, 500, 501, 503]
+    weights:
+      http.status_code:
+        "200": 0.8694
+        "201": 0.1032      # checkpoints and document writes
+        "202": 0
+        "204": 0.09        # CORS preflights
+        "206": 0
+        "301": 0
+        "302": 0
+        "304": 0.06        # If-None-Match on documents and attachments
+        "400": 0.00048
+        "401": 0.0048      # wrong passwords and expired cookies
+        "403": 0
+        "404": 0.0492      # mostly _local checkpoints of first-time replications
+        "405": 0
+        "406": 0
+        "409": 0.0024      # the publisher losing a race with itself
+        "412": 0
+        "413": 0
+        "414": 0
+        "415": 0
+        "416": 0
+        "417": 0
+        "501": 0
+        "503": 0
+    cases:
+      - when: {http.status_code: "200"}
+        plus: 0.2167
+      # A preflight and a refused sign-in are answered before any database
+      # is opened: they come whatever fails.
+      - when: {http.status_code: ["204", "401"]}
+        per: calls
+      # None on a healthy node. When the shard files cannot be opened, every
+      # request that needs a database fails: 1.085 of them per call, at an
+      # added error ratio of 1. They are the requests that are then not
+      # served, above.
+      - when: {http.status_code: "500"}
+        base: 0
+        per: calls
+        surge: 1.085
+        role: errors
+  # _bulk_docs from the catalogue publisher: one request in a hundred.
+  couchdb.httpd.bulk_requests: {base: 0.012, per: calls}
+  couchdb.httpd.views:
+    base: 0.11
+    per: calls
+    # Temporary views were removed in CouchDB 2: the counter stays at zero.
+    weights: {view: {view_reads: 1, temporary_view_reads: 0}}
+  # Documents read (a _bulk_get reads twenty or so) and written (checkpoints
+  # and the publisher's changes).
+  couchdb.database.operations:
+    base: 4.6
+    per: calls
+    weights: {operation: {reads: 1, writes: 0.03}}
+  # The mean of the request times in the log, in milliseconds.
+  couchdb.average_request_time: {model: level, base: 9.5, load: 0.15, noise: 0.12, min: 0.5, role: latency}
+  # The two shards of `catalogue`. The system databases (_users, _replicator,
+  # _dbs, _nodes) are opened outside this count, and outside the next.
+  couchdb.database.open: {model: constant, value: 2}
+  # The files CouchDB itself has open, not its sockets: the two shard files
+  # and, for each shard, the index files of the views and of the Mango index.
+  # A compaction adds its two files for the seconds it takes. Nothing here
+  # fills up when the node is busy.
+  couchdb.file_descriptor.open: {model: level, base: 6.04, load: 0, noise: 0, min: 6, role: none}
+
+logs:
+  # ---- the request log: one notice line per request, as chttpd writes it:
+  # nonce, Host header, peer, user, method, path, status, "ok", milliseconds.
+  # The peer of a request through the load balancer is the device's address
+  # (CouchDB takes it from X-Forwarded-For).
+
+  # A pull replication: the database, the checkpoint, the changes, the
+  # documents, the new checkpoint.
+  - rate: 0.24
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/_changes?style=all_docs&seq_interval=100&since={int:41200:41990}-g1AAAACLeJzLYWBgYMpgTmEQTM4vTc5ISXIwNDLXMwBCwxygFFMiQ5L8____sxIZcKgyAKpKUgCSSfYghYwE1TmA1MUTY14CSF09AfPyWIAkQwOQAiqdT4zaBRC1-4lRewCi9j4htQ8gakHuzQIAVTM8Bg&limit=100 200 ok {lognorm:9:0.6:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: /catalogue/_changes
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.0816
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/ 200 ok {lognorm:3:0.5:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: /catalogue/
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.0744
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/_local/{id=hex:22}%3D%3D 200 ok {lognorm:2:0.5:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: "/catalogue/_local/{id}%3D%3D"
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  # A device replicating for the first time has no checkpoint yet.
+  - rate: 0.0432
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/_local/{id=hex:22}%3D%3D 404 ok {lognorm:2:0.5:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: "/catalogue/_local/{id}%3D%3D"
+      http.response.status_code: "404"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.186
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} POST /catalogue/_bulk_get?revs=true&latest=true 200 ok {lognorm:14:0.6:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: POST
+      url.path: /catalogue/_bulk_get
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.0792
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} PUT /catalogue/_local/{id=hex:22}%3D%3D 201 ok {lognorm:5:0.5:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: PUT
+      url.path: "/catalogue/_local/{id}%3D%3D"
+      http.response.status_code: "201"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+
+  # What the app reads directly: the category and brand views, a Mango
+  # query, single products and their pictures (often not modified).
+  - rate: 0.084
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/_design/products/_view/{view=pick:by_category|by_category|by_category|by_brand}?key=%22{pick:apparel|footwear|accessories|home|outdoor|electronics|toys|beauty}%22&limit=24&include_docs=true 200 ok {lognorm:14:0.6:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: "/catalogue/_design/products/_view/{view}"
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.0264
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/_design/products/_view/recently_updated?descending=true&limit=20 200 ok {lognorm:11:0.5:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: /catalogue/_design/products/_view/recently_updated
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.0288
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} POST /catalogue/_find 200 ok {lognorm:18:0.7:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: POST
+      url.path: /catalogue/_find
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.0684
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/product%3A{sku=int:100000:184000} 200 ok {lognorm:3:0.5:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: "/catalogue/product%3A{sku}"
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.024
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/product%3A{sku=int:100000:184000} 304 ok {int:1:3}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: "/catalogue/product%3A{sku}"
+      http.response.status_code: "304"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  # A product that has been delisted since the device last looked.
+  - rate: 0.0024
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/product%3A{sku=int:100000:184000} 404 ok {int:1:3}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: "/catalogue/product%3A{sku}"
+      http.response.status_code: "404"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.0144
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/product%3A{sku=int:100000:184000}/thumb.jpg 200 ok {lognorm:5:0.6:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: "/catalogue/product%3A{sku}/thumb.jpg"
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.036
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /catalogue/product%3A{sku=int:100000:184000}/thumb.jpg 304 ok {int:1:3}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: "/catalogue/product%3A{sku}/thumb.jpg"
+      http.response.status_code: "304"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.018
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} HEAD /catalogue/product%3A{sku=int:100000:184000} {status=pick:200|200|200|200|404} ok {int:1:3}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: HEAD
+      url.path: "/catalogue/product%3A{sku}"
+      http.response.status_code: "{status}"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+
+  # Sessions: the app checks its cookie, and signs in when it has none. A
+  # sign-in has no user yet, and hashing the password takes its time.
+  - rate: 0.0216
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} GET /_session 200 ok {int:1:2}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: /_session
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0.015
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} undefined POST /_session 200 ok {lognorm:46:0.25:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: POST
+      url.path: /_session
+      http.response.status_code: "200"
+      client.address: "{a}.{b}.{c}.{d}"
+  # A wrong password: the request line, and the warning that goes with it.
+  - rate: 0.0036
+    per: calls
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} undefined POST /_session 401 ok {lognorm:46:0.25:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: POST
+      url.path: /_session
+      http.response.status_code: "401"
+      client.address: "{a}.{b}.{c}.{d}"
+  - rate: 0.0036
+    per: calls
+    severity: warn
+    body: '[warning] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} couch_httpd_auth: Authentication failed for user cust{user=int:100000:899999} from {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254}'
+    attrs:
+      log.file.name: couchdb.log
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  # A cookie that has expired: the device is asked to sign in again.
+  - rate: 0.0012
+    per: calls
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} undefined GET /catalogue/_changes?style=all_docs&seq_interval=100&since=0&limit=100 401 ok {int:0:2}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: /catalogue/_changes
+      http.response.status_code: "401"
+      client.address: "{a}.{b}.{c}.{d}"
+  # A selector the app built wrongly.
+  - rate: 0.00048
+    per: successes
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} POST /catalogue/_find 400 ok {int:1:3}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: POST
+      url.path: /catalogue/_find
+      http.response.status_code: "400"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+
+  # CORS preflights from the hybrid app's web view, which carry no user.
+  - rate: 0.054
+    per: calls
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} undefined OPTIONS /catalogue/_bulk_get?revs=true&latest=true 204 ok {int:0:1}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: OPTIONS
+      url.path: /catalogue/_bulk_get
+      http.response.status_code: "204"
+      client.address: "{a}.{b}.{c}.{d}"
+  - rate: 0.024
+    per: calls
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} undefined OPTIONS /catalogue/_local/{id=hex:22}%3D%3D 204 ok {int:0:1}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: OPTIONS
+      url.path: "/catalogue/_local/{id}%3D%3D"
+      http.response.status_code: "204"
+      client.address: "{a}.{b}.{c}.{d}"
+  - rate: 0.012
+    per: calls
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} undefined OPTIONS {path=pick:/catalogue/_find|/catalogue/_find|/_session} 204 ok {int:0:1}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: OPTIONS
+      url.path: "{path}"
+      http.response.status_code: "204"
+      client.address: "{a}.{b}.{c}.{d}"
+
+  # The catalogue publisher, a service inside the cluster that talks to the
+  # node directly: a push replication of the product changes, single updates
+  # of prices and stock (now and then two of them collide), and delistings.
+  # Its address and name are those of whatever service the topology has
+  # calling CouchDB; with none, the publisher's one pod.
+  - rate: 0.012
+    per: successes
+    severity: info
+    from_topology: {peer: client_address, user: client}
+    rows: &publisher
+      - {peer: 10.244.3.41, user: catalogue-publisher}
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} {address}:{port} {peer} {user} POST /catalogue/_revs_diff 200 ok {lognorm:4:0.5:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: POST
+      url.path: /catalogue/_revs_diff
+      http.response.status_code: "200"
+      client.address: "{peer}"
+      user.name: "{user}"
+  - rate: 0.012
+    per: successes
+    severity: info
+    from_topology: {peer: client_address, user: client}
+    rows: *publisher
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} {address}:{port} {peer} {user} POST /catalogue/_bulk_docs 201 ok {lognorm:35:0.6:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: POST
+      url.path: /catalogue/_bulk_docs
+      http.response.status_code: "201"
+      client.address: "{peer}"
+      user.name: "{user}"
+  - rate: 0.012
+    per: successes
+    severity: info
+    from_topology: {peer: client_address, user: client}
+    rows: *publisher
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} {address}:{port} {peer} {user} PUT /catalogue/product%3A{sku=int:100000:184000} 201 ok {lognorm:7:0.5:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: PUT
+      url.path: "/catalogue/product%3A{sku}"
+      http.response.status_code: "201"
+      client.address: "{peer}"
+      user.name: "{user}"
+  - rate: 0.0024
+    per: successes
+    severity: info
+    from_topology: {peer: client_address, user: client}
+    rows: *publisher
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} {address}:{port} {peer} {user} PUT /catalogue/product%3A{sku=int:100000:184000} 409 ok {int:2:6}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: PUT
+      url.path: "/catalogue/product%3A{sku}"
+      http.response.status_code: "409"
+      client.address: "{peer}"
+      user.name: "{user}"
+  - rate: 0.0024
+    per: successes
+    severity: info
+    from_topology: {peer: client_address, user: client}
+    rows: *publisher
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} {address}:{port} {peer} {user} DELETE /catalogue/product%3A{sku=int:100000:184000}?rev={int:2:60}-{hex:32} 200 ok {lognorm:6:0.5:0}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: DELETE
+      url.path: "/catalogue/product%3A{sku}"
+      http.response.status_code: "200"
+      client.address: "{peer}"
+      user.name: "{user}"
+
+  # What comes whatever the traffic: the load balancer's health check, every
+  # fifteen seconds from each of its three nodes, and the collector's scrape
+  # of the statistics once a minute.
+  - rate: 0.2
+    load: 0
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} {address}:{port} {peer=pick:10.0.10.4|10.0.11.4|10.0.12.4} undefined GET /_up 200 ok {int:0:1}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: /_up
+      http.response.status_code: "200"
+      client.address: "{peer}"
+  - rate: 0.0167
+    load: 0
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} {address}:{port} 10.244.2.31 otelu GET /_node/_local/_stats/couchdb 200 ok {int:2:5}'
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: GET
+      url.path: /_node/_local/_stats/couchdb
+      http.response.status_code: "200"
+      client.address: 10.244.2.31
+      user.name: otelu
+
+  # What a failing node looks like from here: the shard files cannot be
+  # opened (a disk that returns errors), so a request that needs a database
+  # is answered with a 500 within milliseconds, in place of the line it has
+  # above. Never on a healthy node. The request line, in the proportions of
+  # the requests above, and the error CouchDB logs with each; req_err's
+  # number is a hash of the stack, so it is the same for the same stack.
+  - rate: 0
+    surge: 1.085
+    per: calls
+    role: errors
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} sync.shop.example.com {a=pick:80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|109|151|176|178|185|188|193|194|195|212|213|217}.{b=int:0:255}.{c=int:0:255}.{d=int:1:254} cust{user=int:100000:899999} {method} {uri} 500 ok {int:2:9}'
+    rows:
+      - &changes {method: GET, path: /catalogue/_changes, uri: "/catalogue/_changes?style=all_docs&seq_interval=100&since={int:41200:41990}-g1AAAACLeJzLYWBgYMpgTmEQTM4vTc5ISXIwNDLXMwBCwxygFFMiQ5L8____sxIZcKgyAKpKUgCSSfYghYwE1TmA1MUTY14CSF09AfPyWIAkQwOQAiqdT4zaBRC1-4lRewCi9j4htQ8gakHuzQIAVTM8Bg&limit=100"}
+      - *changes
+      - *changes
+      - &bulk_get {method: POST, path: /catalogue/_bulk_get, uri: "/catalogue/_bulk_get?revs=true&latest=true"}
+      - *bulk_get
+      - {method: GET, path: /catalogue/, uri: /catalogue/}
+      - {method: GET, path: "/catalogue/_local/{id}%3D%3D", uri: "/catalogue/_local/{id=hex:22}%3D%3D"}
+      - {method: PUT, path: "/catalogue/_local/{id}%3D%3D", uri: "/catalogue/_local/{id=hex:22}%3D%3D"}
+      - {method: GET, path: /catalogue/_design/products/_view/by_category, uri: "/catalogue/_design/products/_view/by_category?key=%22{pick:apparel|footwear|accessories|home|outdoor|electronics|toys|beauty}%22&limit=24&include_docs=true"}
+      - {method: GET, path: "/catalogue/product%3A{sku}", uri: "/catalogue/product%3A{sku=int:100000:184000}"}
+    attrs:
+      log.file.name: couchdb.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "500"
+      client.address: "{a}.{b}.{c}.{d}"
+      user.name: "cust{user}"
+  - rate: 0
+    surge: 1.085
+    per: calls
+    role: errors
+    severity: error
+    body: "[error] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> {hex:10} req_err(3891430276) internal_server_error : No DB shards could be opened.\n    [<<\"fabric_util:get_shard/4 L185\">>,<<\"fabric_util:get_shard/4 L200\">>,<<\"fabric_util:get_shard/4 L200\">>,<<\"fabric:get_security/2 L183\">>,<<\"chttpd_auth_request:db_authorization_check/1 L115\">>,<<\"chttpd_auth_request:authorize_request/1 L19\">>,<<\"chttpd:handle_req_after_auth/2 L318\">>,<<\"chttpd:process_request/1 L303\">>]"
+    attrs: {log.file.name: couchdb.log}
+
+  # ---- what the node logs about itself (no request, so no nonce)
+  # A view query finds changes it has not indexed yet: the indexer of each
+  # shard catches up first.
+  - rate: 0.05
+    per: calls
+    severity: info
+    body: '[info] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> -------- Starting index update for db: shards/{pick:00000000-7fffffff|80000000-ffffffff}/catalogue.1718092800 idx: _design/products'
+    attrs: {log.file.name: couchdb.log}
+  - rate: 0.05
+    per: calls
+    severity: info
+    body: '[info] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.{int:1200:32000}.{int:0:48}> -------- Index update finished for db: shards/{pick:00000000-7fffffff|80000000-ffffffff}/catalogue.1718092800 idx: _design/products'
+    attrs: {log.file.name: couchdb.log}
+  # The compaction daemon picks up a shard file once enough of it is stale.
+  - rate: 0.0002
+    load: 0.5
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.428.0> -------- ratio_dbs: Starting compaction for shards/{pick:00000000-7fffffff|80000000-ffffffff}/catalogue.1718092800 (priority {float:2.01:2.62:9})'
+    attrs: {log.file.name: couchdb.log}
+  - rate: 0.0002
+    load: 0.5
+    severity: info
+    body: '[notice] {time:date}T{time:hms}.{time:us}Z couchdb@{address} <0.428.0> -------- ratio_dbs: Started compaction for shards/{pick:00000000-7fffffff|80000000-ffffffff}/catalogue.1718092800'
+    attrs: {log.file.name: couchdb.log}

@@ -1,0 +1,317 @@
+# Which source groups make up each logical unit.
+#
+# A unit is what a user switches on or off as a whole in an otelsim spec
+# ("kafka", "postgresql", "host", "http", ...). This file is hand-written and
+# is never touched by otelsim-sync.
+#
+# - A group that is not listed here becomes (or joins) a unit named after the
+#   group: "receiver/couchdb" -> "couchdb", "receiver/ciscoos.system" ->
+#   "ciscoos", "semconv/faas" -> "faas". That is how a new upstream receiver or
+#   semantic-convention namespace shows up after a sync with no edit here.
+#   Such units land in the "other" category until someone places them.
+# - A trailing * matches a prefix.
+# - Within a unit, when two groups define the same metric name the group listed
+#   first wins. Collector receivers are listed first because their names and
+#   attributes are what real pipelines emit today.
+
+categories:
+  - application     # what instrumented services emit
+  - runtime         # language runtimes and web frameworks
+  - database
+  - messaging
+  - data            # data processing engines
+  - web             # web servers and proxies
+  - infrastructure  # hosts, containers, orchestration, virtualisation
+  - network
+  - check           # synthetic checks
+  - platform        # CI/CD, source control, the telemetry pipeline itself
+  - other
+
+units:
+  # ── application ───────────────────────────────────────────────────────────
+  http:
+    title: HTTP clients and servers
+    category: application
+    groups: [semconv/http]
+  rpc:
+    title: RPC clients and servers (gRPC and others)
+    category: application
+    groups: [semconv/rpc]
+  db:
+    title: Database clients
+    category: application
+    groups: [semconv/db]
+  messaging:
+    title: Messaging clients
+    category: application
+    groups: [semconv/messaging]
+  faas:
+    title: Functions as a service
+    category: application
+    groups: [semconv/faas]
+  gen_ai:
+    title: Generative AI clients
+    category: application
+    groups: [genai/gen_ai]
+  mcp:
+    title: Model Context Protocol
+    category: application
+    groups: [genai/mcp]
+  dns:
+    title: DNS lookups
+    category: application
+    groups: [semconv/dns]
+  azure:
+    title: Azure SDK clients
+    category: application
+    groups: [semconv/azure]
+
+  # ── runtime ───────────────────────────────────────────────────────────────
+  jvm:
+    title: Java Virtual Machine
+    category: runtime
+    groups: [semconv/jvm]
+  dotnet:
+    title: .NET runtime
+    category: runtime
+    groups: [semconv/dotnet]
+  aspnetcore:
+    title: ASP.NET Core
+    category: runtime
+    groups: [semconv/aspnetcore]
+  kestrel:
+    title: Kestrel web server
+    category: runtime
+    groups: [semconv/kestrel]
+  signalr:
+    title: SignalR
+    category: runtime
+    groups: [semconv/signalr]
+  go:
+    title: Go runtime
+    category: runtime
+    groups: [semconv/go]
+  nodejs:
+    title: Node.js runtime
+    category: runtime
+    groups: [semconv/nodejs]
+  v8js:
+    title: V8 JavaScript engine
+    category: runtime
+    groups: [semconv/v8js]
+  cpython:
+    title: CPython runtime
+    category: runtime
+    groups: [semconv/cpython]
+
+  # ── database ──────────────────────────────────────────────────────────────
+  postgresql:
+    title: PostgreSQL
+    category: database
+    groups: [receiver/postgresql]
+  mysql:
+    title: MySQL
+    category: database
+    groups: [receiver/mysql]
+  sqlserver:
+    title: Microsoft SQL Server
+    category: database
+    groups: [receiver/sqlserver]
+  oracledb:
+    title: Oracle Database
+    category: database
+    groups: [receiver/oracledb]
+  mongodb:
+    title: MongoDB
+    category: database
+    groups: [receiver/mongodb]
+  mongodbatlas:
+    title: MongoDB Atlas
+    category: database
+    groups: [receiver/mongodbatlas]
+  redis:
+    title: Redis
+    category: database
+    groups: [receiver/redis]
+  memcached:
+    title: Memcached
+    category: database
+    groups: [receiver/memcached]
+  elasticsearch:
+    title: Elasticsearch
+    category: database
+    groups: [receiver/elasticsearch]
+  couchdb:
+    title: CouchDB
+    category: database
+    groups: [receiver/couchdb]
+  aerospike:
+    title: Aerospike
+    category: database
+    groups: [receiver/aerospike]
+  riak:
+    title: Riak
+    category: database
+    groups: [receiver/riak]
+  saphana:
+    title: SAP HANA
+    category: database
+    groups: [receiver/saphana]
+  snowflake:
+    title: Snowflake
+    category: database
+    groups: [receiver/snowflake]
+
+  # ── messaging ─────────────────────────────────────────────────────────────
+  kafka:
+    title: Apache Kafka
+    category: messaging
+    groups: [receiver/kafkametrics]
+  rabbitmq:
+    title: RabbitMQ
+    category: messaging
+    groups: [receiver/rabbitmq]
+
+  # ── data ──────────────────────────────────────────────────────────────────
+  spark:
+    title: Apache Spark
+    category: data
+    groups: [receiver/apachespark]
+  flink:
+    title: Apache Flink
+    category: data
+    groups: [receiver/flinkmetrics]
+
+  # ── web ───────────────────────────────────────────────────────────────────
+  nginx:
+    title: NGINX
+    category: web
+    groups: [receiver/nginx]
+  apache:
+    title: Apache HTTP Server
+    category: web
+    groups: [receiver/apache]
+  haproxy:
+    title: HAProxy
+    category: web
+    groups: [receiver/haproxy]
+  iis:
+    title: Microsoft IIS
+    category: web
+    groups: [receiver/iis]
+
+  # ── infrastructure ────────────────────────────────────────────────────────
+  host:
+    title: Hosts (CPU, memory, disk, filesystem, network, processes)
+    category: infrastructure
+    groups: ["receiver/hostmetrics.*", semconv/system, semconv/process, semconv/nfs]
+  kubernetes:
+    title: Kubernetes (kubelet stats, cluster state, OpenShift)
+    category: infrastructure
+    groups: [receiver/kubeletstats, receiver/k8scluster, semconv/k8s, semconv/openshift]
+  container:
+    title: Container runtime
+    category: infrastructure
+    groups: [semconv/container]
+  docker:
+    title: Docker
+    category: infrastructure
+    groups: [receiver/dockerstats]
+  podman:
+    title: Podman
+    category: infrastructure
+    groups: [receiver/podman]
+  vcenter:
+    title: VMware vCenter
+    category: infrastructure
+    groups: [receiver/vcenter]
+  hw:
+    title: Hardware (sensors, power, components)
+    category: infrastructure
+    groups: [semconv/hw]
+  redfish:
+    title: Redfish (baseboard management)
+    category: infrastructure
+    groups: [receiver/redfish]
+  systemd:
+    title: systemd units
+    category: infrastructure
+    groups: [receiver/systemd]
+  windowsservice:
+    title: Windows services
+    category: infrastructure
+    groups: [receiver/windowsservice]
+  activedirectoryds:
+    title: Active Directory Domain Services
+    category: infrastructure
+    groups: [receiver/activedirectoryds]
+  filestats:
+    title: File statistics
+    category: infrastructure
+    groups: [receiver/filestats]
+
+  # ── network ───────────────────────────────────────────────────────────────
+  ciscoos:
+    title: Cisco network devices
+    category: network
+    groups: ["receiver/ciscoos.*"]
+  nsxt:
+    title: VMware NSX-T
+    category: network
+    groups: [receiver/nsxt]
+  chrony:
+    title: chrony time synchronisation
+    category: network
+    groups: [receiver/chrony]
+  ntp:
+    title: NTP offset
+    category: network
+    groups: [receiver/ntp]
+
+  # ── check ─────────────────────────────────────────────────────────────────
+  httpcheck:
+    title: HTTP checks
+    category: check
+    groups: [receiver/httpcheck]
+  tcpcheck:
+    title: TCP checks
+    category: check
+    groups: [receiver/tcpcheck]
+  tlscheck:
+    title: TLS certificate checks
+    category: check
+    groups: [receiver/tlscheck]
+  sshcheck:
+    title: SSH checks
+    category: check
+    groups: [receiver/sshcheck]
+  dnscheck:
+    title: DNS checks
+    category: check
+    groups: [receiver/dnscheck]
+  icmpcheck:
+    title: ICMP (ping) checks
+    category: check
+    groups: [receiver/icmpcheck]
+
+  # ── platform ──────────────────────────────────────────────────────────────
+  otel:
+    title: OpenTelemetry SDK and Collector self-monitoring
+    category: platform
+    groups: [semconv/otel]
+  cicd:
+    title: CI/CD pipelines
+    category: platform
+    groups: [semconv/cicd]
+  vcs:
+    title: Version control (GitHub and others)
+    category: platform
+    groups: [receiver/github, semconv/vcs]
+  splunkenterprise:
+    title: Splunk Enterprise
+    category: platform
+    groups: [receiver/splunkenterprise]
+  expvar:
+    title: Go expvar
+    category: platform
+    groups: [receiver/expvar]

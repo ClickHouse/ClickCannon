@@ -24,6 +24,7 @@ type worker struct {
 	log   *slog.Logger
 
 	batchSize               int
+	batchMaxAge             time.Duration
 	workerRetirementBatches int
 	initialBatchCount       int
 
@@ -35,6 +36,13 @@ type worker struct {
 	blockCreateFunc func() block.SharedColumns
 	blockPool       block.Pool
 	insertQueue     <-chan block.SharedColumns
+	// first is a block the scheduler took off the queue while checking whether it was closed. The worker
+	// sends it before reading the queue. A worker whose INSERT fails before it has taken a block leaves
+	// the block here for the next worker.
+	first block.SharedColumns
+	// lostRows is how many rows the worker had given to the INSERT that failed: rows the server may not
+	// have kept.
+	lostRows int
 
 	metrics metrics.Store
 }
@@ -61,6 +69,7 @@ func newWorker(
 		log:   log.With("component", "insert_worker", "id", id),
 
 		batchSize:               config.BatchSize,
+		batchMaxAge:             config.BatchMaxAge,
 		workerRetirementBatches: config.WorkerRetirementBatches,
 		initialBatchCount:       initialBatchCount,
 
@@ -106,10 +115,16 @@ func (w *worker) Run(ctx context.Context) error {
 		var currentInput proto.Input
 		rowCount := 0
 
-		currentBlock, queueOk := <-w.insertQueue
+		currentBlock, queueOk := w.first, true
+		if currentBlock != nil {
+			w.first = nil
+		} else {
+			currentBlock, queueOk = <-w.insertQueue
+		}
 		if !queueOk {
 			break
 		}
+		insertStart := time.Now()
 
 		if err := c.Do(ctx, ch.Query{
 			Body:  fmt.Sprintf("INSERT INTO %q.%q %s VALUES", w.chConfig.Database, w.table, insertInput.Columns()),
@@ -128,6 +143,15 @@ func (w *worker) Run(ctx context.Context) error {
 					// Row count may exceed maximum, but not by more than one block
 					return io.EOF
 				}
+				idle := 10 * time.Second
+				if w.batchMaxAge > 0 && currentBlock == nil {
+					left := w.batchMaxAge - time.Since(insertStart)
+					if left <= 0 {
+						w.log.Debug("closing insert, batch_max_age reached", "rows", rowCount)
+						return io.EOF
+					}
+					idle = min(idle, left)
+				}
 
 				if currentBlock == nil {
 					select {
@@ -139,7 +163,7 @@ func (w *worker) Run(ctx context.Context) error {
 							return io.EOF
 						}
 						currentBlock = nextBlock
-					case <-time.After(10 * time.Second):
+					case <-time.After(idle):
 						w.log.Debug("closing insert, no block available after timeout", "rows", rowCount)
 						return io.EOF
 					}
@@ -178,13 +202,21 @@ func (w *worker) Run(ctx context.Context) error {
 				return nil
 			},
 		}); err != nil && !errors.Is(err, context.Canceled) {
-			if currentBlock != nil {
+			// Whether the server kept any of what this INSERT was given is
+			// not known: the scheduler counts those rows as lost.
+			w.lostRows = rowCount
+			switch {
+			case currentBlock == nil:
+			case currentInput == nil:
+				// The INSERT failed before it took its first block: nothing
+				// of the block was sent, and the next worker sends it.
+				w.first = currentBlock
+				currentBlock = nil
+			default:
 				w.log.Debug("releasing leftover block")
 
-				if currentInput != nil {
-					insertBlock.Reset()
-					swapInput(currentInput, insertInput)
-				}
+				insertBlock.Reset()
+				swapInput(currentInput, insertInput)
 				w.blockPool.Release(currentBlock)
 				currentBlock = nil
 				currentInput = nil

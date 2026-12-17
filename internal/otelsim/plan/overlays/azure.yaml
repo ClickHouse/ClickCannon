@@ -1,0 +1,126 @@
+# The one thing the shop has in Azure: its loyalty programme, kept in a Cosmos
+# DB account in North Europe. A small .NET worker in the cluster, loyalty-sync,
+# keeps it in step with the orders: for an order of a member (three in ten
+# are) it looks the member up, adds the points and writes a ledger entry.
+#
+# Two reporters:
+#   client     the worker's Cosmos DB SDK: its client instance and the request
+#              units each operation cost
+#   instance   the account's own resource logs (the DataPlaneRequests
+#              category of its diagnostic setting), which reach the collector
+#              through an event hub: one record per request the worker made
+#
+# Nothing in a topology can name the account, so `per: calls` is the stand-in
+# rate of two calls per user request. Orders are 4 of every 91 requests and
+# three in ten are a member's: 0.0132 per request, 0.0066 per call.
+unit: azure
+
+# Where the resource logs come from: the Azure subscription.
+resource:
+  service.name: azure-monitor
+  cloud.provider: azure
+  cloud.region: northeurope
+  cloud.account.id: 3f2a9c1e-7b64-4d0a-9e5f-8c1b2a6d4e70
+
+entities:
+  client:
+    attrs:
+      service.name: [loyalty-sync]
+      service.namespace: [shop]
+      service.version: [1.4.2]
+      service.instance.id: ["loyalty-sync-{i}"]
+      telemetry.sdk.language: [dotnet]
+      telemetry.sdk.name: [opentelemetry]
+      telemetry.sdk.version: [1.12.0]
+      # The worker runs in the shop's own cluster.
+      cloud.provider: [aws]
+      cloud.region: ["{region}"]
+      cloud.account.id: ["603704543411"]
+
+defaults:
+  entity: client
+
+dimensions:
+  server.address: [shop-loyalty-prd.documents.azure.com]
+
+metrics:
+  # The SDK's one CosmosClient.
+  azure.cosmosdb.client.active_instance.count: {model: constant, value: 1}
+
+  # One of each per member order: a single-partition query for the member, a
+  # patch that increments the balance, a small new ledger item. In Cosmos DB
+  # a query like that costs about 3.7 request units, a create 5 and a patch
+  # 8, and the resource logs below charge the same. The SDK names the
+  # database, the container, the status and the consistency level of every
+  # operation; the port only when it is not 443, and a sub-status and an
+  # error type only on a failure.
+  #
+  # The three series follow the client's one series (twin), so that they
+  # count the same orders: a member order is one of each, never a query
+  # without its patch.
+  #
+  # The account is not in the shop's cluster and the worker is: what an
+  # incident there does to this unit is on the worker's side. The SDK gives
+  # up on an operation with a 503 it makes itself, after its own retries:
+  # sub-status 20002 when the requests timed out (about once a week over the
+  # link between the two clouds, and for the share of the orders an incident
+  # fails), 20004 when the worker's own CPU is overloaded (a saturated
+  # cluster). An order fails at its first operation, the lookup. The account
+  # never answered, so nothing was charged and its resource logs have no
+  # such request; a histogram cannot observe nothing, so a billionth of a
+  # request unit stands in for it.
+  azure.cosmosdb.client.operation.request_charge:
+    model: distribution
+    twin: azure.cosmosdb.client.active_instance.count
+    base: 0.0066
+    per: calls
+    load: 1
+    median: 5
+    sigma: 0.15
+    role: none
+    rows:
+      - {db.operation.name: query_items, db.collection.name: members, db.response.status_code: "200", azure.cosmosdb.response.sub_status_code: ~, error.type: ~}
+      - {db.operation.name: patch_item, db.collection.name: members, db.response.status_code: "200", azure.cosmosdb.response.sub_status_code: ~, error.type: ~}
+      - {db.operation.name: create_item, db.collection.name: point_ledger, db.response.status_code: "201", azure.cosmosdb.response.sub_status_code: ~, error.type: ~}
+      - {db.operation.name: query_items, db.collection.name: members, db.response.status_code: "503", azure.cosmosdb.response.sub_status_code: 20002, error.type: Microsoft.Azure.Cosmos.CosmosException}
+      - {db.operation.name: query_items, db.collection.name: members, db.response.status_code: "503", azure.cosmosdb.response.sub_status_code: 20004, error.type: Microsoft.Azure.Cosmos.CosmosException}
+    attrs:
+      db.namespace: [loyalty]
+      azure.cosmosdb.consistency.level: [Session]
+      azure.cosmosdb.operation.contacted_regions: ['["North Europe"]']
+    cases:
+      - {when: {db.operation.name: query_items}, median: 3.7}
+      - {when: {db.operation.name: patch_item}, median: 8}
+      - when: {azure.cosmosdb.response.sub_status_code: 20002}
+        base: 0.0000002
+        surge: 0.0066
+        role: errors
+        median: 0.000000001
+        sigma: 0.0001
+      - when: {azure.cosmosdb.response.sub_status_code: 20004}
+        base: 0
+        surge: 0.0012
+        role: saturation
+        median: 0.000000001
+        sigma: 0.0001
+
+events:
+  # One resource log per request. The collector's translation of a resource
+  # log keeps its top-level fields as attributes and its `properties` as one
+  # attribute; here that is the properties' JSON text.
+  azure.resource.log:
+    rate: 0.0198
+    per: calls
+    load: 1
+    severity: info
+    rows:
+      - azure.operation.name: Query
+        azure.properties: '{"activityId":"{act=uuid}","requestResourceType":"Document","statusCode":"200","duration":"{lognorm:3.4:0.4:6}","userAgent":"cosmos-netstandard-sdk/3.47.2|1|X64|Linux 6.1.141-155.222.amzn2023.x86_64|.NET 9.0.8|N|","clientIpAddress":"203.0.113.47","requestCharge":"{lognorm:3.7:0.15:6}","requestLength":"{int:310:340}","responseLength":"{int:880:1240}","resourceTokenUserRid":"","region":"North Europe","partitionId":"6b1f0c3e-52a7-4d19-8e0b-a94c7d2f5e18","keyType":"PrimaryMasterKey","databaseName":"loyalty","collectionName":"members"}'
+      - azure.operation.name: Patch
+        azure.properties: '{"activityId":"{act=uuid}","requestResourceType":"Document","statusCode":"200","duration":"{lognorm:6.8:0.4:6}","userAgent":"cosmos-netstandard-sdk/3.47.2|1|X64|Linux 6.1.141-155.222.amzn2023.x86_64|.NET 9.0.8|N|","clientIpAddress":"203.0.113.47","requestCharge":"{lognorm:8:0.15:6}","requestLength":"{int:140:170}","responseLength":"{int:880:1240}","resourceTokenUserRid":"","region":"North Europe","partitionId":"6b1f0c3e-52a7-4d19-8e0b-a94c7d2f5e18","keyType":"PrimaryMasterKey","databaseName":"loyalty","collectionName":"members"}'
+      - azure.operation.name: Create
+        azure.properties: '{"activityId":"{act=uuid}","requestResourceType":"Document","statusCode":"201","duration":"{lognorm:5.2:0.4:6}","userAgent":"cosmos-netstandard-sdk/3.47.2|1|X64|Linux 6.1.141-155.222.amzn2023.x86_64|.NET 9.0.8|N|","clientIpAddress":"203.0.113.47","requestCharge":"{lognorm:5:0.15:6}","requestLength":"{int:390:460}","responseLength":"{int:620:700}","resourceTokenUserRid":"","region":"North Europe","partitionId":"6b1f0c3e-52a7-4d19-8e0b-a94c7d2f5e18","keyType":"PrimaryMasterKey","databaseName":"loyalty","collectionName":"point_ledger"}'
+    attrs:
+      azure.service.request.id: ["{act}"]
+      cloud.resource_id: ["/SUBSCRIPTIONS/3F2A9C1E-7B64-4D0A-9E5F-8C1B2A6D4E70/RESOURCEGROUPS/RG-LOYALTY-PRD/PROVIDERS/MICROSOFT.DOCUMENTDB/DATABASEACCOUNTS/SHOP-LOYALTY-PRD"]
+      azure.category: [DataPlaneRequests]

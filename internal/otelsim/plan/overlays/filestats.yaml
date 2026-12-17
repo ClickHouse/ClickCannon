@@ -1,0 +1,51 @@
+# The collector's filestats receiver on every node, told to watch the two
+# logs an operator wants to know are still being written: the syslog (the
+# file the host unit's log lines come from) and the kernel audit log. Each
+# file is a resource of its own under its node's host resource; file.path is
+# switched on, since a bare `messages` says little.
+unit: filestats
+emitter: world
+
+entities:
+  host: {world: host}
+  file:
+    in: host
+    rows:
+      - {file.name: messages, file.path: /var/log/messages}
+      - {file.name: audit.log, file.path: /var/log/audit/audit.log}
+
+defaults:
+  entity: file
+
+metrics:
+  # How many files the pattern matched: one number per receiver.
+  file.count: {entity: host, model: constant, value: 2}
+
+  # What has been written since the file was last rotated. The syslog takes
+  # 48 bytes a second (a line every five seconds from the exec probes, and
+  # what the kubelet and containerd add) and is rotated daily, so it never
+  # gets much over 4 MB. The audit log takes a line every two minutes and is
+  # rotated when it reaches 8 MiB, every forty days.
+  file.size:
+    model: age
+    period: 86400
+    base: 48
+    load: 0
+    cases:
+      - {when: {file.name: audit.log}, period: 3495253, base: 2.4}
+
+  # The syslog is written every few seconds and the audit log every couple of
+  # minutes, and the log shipper reads both as soon as they are, so the three
+  # timestamps of a file are the same moment: seconds before the scrape for
+  # the one, up to two minutes for the other. (The twins share file.mtime's
+  # offset; the periods are deliberately not divisors of the scrape
+  # interval.) Both files are root's and private: the permission bits are on
+  # the data points of file.ctime, in the form the receiver writes them (Go's
+  # FileMode string, not the octal its documentation promises).
+  file.mtime:
+    model: timestamp
+    period: 7
+    cases: &audit_log
+      - {when: {file.name: audit.log}, period: 127}
+  file.ctime: {model: timestamp, period: 7, twin: file.mtime, attrs: {file.permissions: ["-rw-------"]}, cases: *audit_log}
+  file.atime: {model: timestamp, period: 7, twin: file.mtime, cases: *audit_log}

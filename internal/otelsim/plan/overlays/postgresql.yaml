@@ -1,0 +1,452 @@
+# PostgreSQL, as the collector's postgresql receiver reports it, plus the
+# server's own log.
+#
+# The databases and tables are the ones the simulated services query, so the
+# metrics here line up with the db spans in the traces; a few tables every
+# database has are added to them. Rates are per call the services make
+# (`per: calls`), so the server gets busier when the load is raised.
+unit: postgresql
+
+entities:
+  database:
+    attrs:
+      postgresql.database.name: {topology: namespaces, default: [shop]}
+  table:
+    in: database
+    attrs:
+      postgresql.schema.name: [public]
+      postgresql.table.name:
+        topology: collections
+        default: [orders, order_items, customers, products]
+        also: [audit_log, schema_migrations]
+  index:
+    in: table
+    attrs:
+      postgresql.index.name: ["{postgresql.table.name}_pkey", "{postgresql.table.name}_created_at_idx"]
+  standby:
+    point: true
+    attrs:
+      replication_client: [10.0.21.14, 10.0.22.9]
+
+scopes:
+  - {prefix: postgresql.index., entity: index}
+  - {prefix: postgresql.table., entity: table}
+  - {prefix: postgresql.replication., entity: standby}
+  - {prefix: postgresql.wal.delay, entity: standby}
+  - {prefix: postgresql.wal.lag, entity: standby}
+
+dimensions:
+  # What the receiver now also puts on each data point.
+  db.namespace: ["{postgresql.database.name}"]
+  db.collection.name: ["{postgresql.table.name}"]
+  postgresql.index.name: ["{postgresql.index.name}"]
+  function: [update_stock_level, reserve_inventory, refresh_search_document]
+
+defaults:
+  entity: database
+
+metrics:
+  # ---- the server as a whole
+  postgresql.connection.max: {entity: instance, value: 200}
+  postgresql.database.count: {entity: instance, model: constant, value: 3}
+  postgresql.bgwriter.buffers.allocated: {entity: instance, base: 40, per: calls}
+  postgresql.bgwriter.buffers.writes:
+    entity: instance
+    base: 6
+    per: calls
+    weights: {source: {checkpoints: 1, bgwriter: 0.35, backend: 0.12, backend_fsync: 0}}
+  postgresql.bgwriter.checkpoint.count:
+    entity: instance
+    load: 0
+    weights: {type: {scheduled: 1, requested: 0.04}}
+    base: 0.0033          # one scheduled checkpoint every five minutes
+  postgresql.bgwriter.duration:
+    entity: instance
+    base: 90              # ms of checkpoint work per second
+    load: 0.5
+    weights: {type: {write: 1, sync: 0.02}}
+  postgresql.bgwriter.maxwritten: {entity: instance, base: 0.002, load: 1}
+  postgresql.wal.age: {entity: instance, model: level, base: 240, noise: 0.3, load: 0, max: 900}
+
+  # ---- per database
+  # Each of the two databases has its own pool of clients, and together they
+  # stay under max_connections: saturated, both are pinned just short of it.
+  postgresql.backends: {model: level, base: 14, min: 3, max: 96, load: 0.25, noise: 0.05, role: saturation}
+  postgresql.commits: {base: 0.92, per: calls}
+  postgresql.rollbacks: {base: 0.004, per: calls, role: errors}
+  # Next to none while all is well; a few a minute when sessions pile up
+  # behind each other's locks.
+  postgresql.deadlocks: {base: 0.00002, per: calls, role: saturation, surge: 0.0015}
+  postgresql.blks_hit: {base: 46, per: calls}
+  postgresql.blks_read: {base: 0.7, per: calls, role: saturation}
+  postgresql.tup_returned: {base: 38, per: calls}
+  postgresql.tup_fetched: {base: 9, per: calls}
+  postgresql.tup_inserted: {base: 0.22, per: calls}
+  postgresql.tup_updated: {base: 0.31, per: calls}
+  postgresql.tup_deleted: {base: 0.02, per: calls}
+  # Sorts and hashes that no longer fit in work_mem spill to disk: so much
+  # for every temporary file.
+  postgresql.temp_files: {base: 0.0006, per: calls, role: saturation}
+  postgresql.temp.io: {base: 0.0006, per: calls, role: saturation, each: 8.6M, sigma: 0.8, twin: postgresql.temp_files}
+  postgresql.db_size: {model: level, base: 18G, spread: 0.6, noise: 0, load: 0, growth: 0.004}
+  postgresql.table.count: {entity: database, model: constant, value: 23, spread: 0.2}
+  postgresql.query.execution.time: {base: 0.0035, per: calls, role: latency}
+  postgresql.query.conflicts: {base: 0, load: 0}        # a primary cancels none
+  postgresql.function.calls: {base: 0.05, per: calls, spread: 0.8}
+  postgresql.database.locks:
+    model: level
+    base: 3
+    load: 0.8
+    noise: 0.3
+    role: saturation
+    rows:
+      - {lock_type: relation, mode: AccessShareLock, relation: "16402"}
+      - {lock_type: relation, mode: RowShareLock, relation: "16402"}
+      - {lock_type: relation, mode: RowExclusiveLock, relation: "16402"}
+      - {lock_type: relation, mode: AccessShareLock, relation: "16417"}
+      - {lock_type: relation, mode: RowExclusiveLock, relation: "16417"}
+      - {lock_type: transactionid, mode: ExclusiveLock, relation: ""}
+      - {lock_type: virtualxid, mode: ExclusiveLock, relation: ""}
+    weights:
+      mode: {AccessShareLock: 2.2, RowExclusiveLock: 1, RowShareLock: 0.3, ExclusiveLock: 0.8}
+  postgresql.vector.*: {base: 0, load: 0}               # pgvector is not installed
+
+  # ---- per table
+  postgresql.table.size: {model: level, base: 2.4G, spread: 1.1, noise: 0, load: 0, growth: 0.005}
+  postgresql.table.vacuum.count: {base: 0.000004, load: 0}
+  postgresql.rows:
+    entity: table
+    model: share
+    by: state
+    total: 4M
+    shares: {live: 0.97, dead: 0.03}
+    spread: 1.2
+    noise: 0.02
+    load: 0
+  postgresql.operations:
+    entity: table
+    base: 0.5
+    per: calls
+    weights: {operation: {ins: 0.4, upd: 0.5, hot_upd: 0.3, del: 0.03}}
+  postgresql.sequential_scans: {entity: table, base: 0.012, per: calls}
+  postgresql.blocks_read:
+    entity: table
+    base: 12
+    per: calls
+    weights:
+      source: {heap_hit: 1, idx_hit: 0.8, heap_read: 0.012, idx_read: 0.006, toast_hit: 0.02, toast_read: 0.0004, tidx_hit: 0.01, tidx_read: 0.0002}
+
+  # ---- per index
+  postgresql.index.scans: {base: 0.45, per: calls, spread: 0.9}
+  postgresql.index.size: {model: level, base: 380M, spread: 1, noise: 0, load: 0, growth: 0.005}
+
+  # ---- streaming replication to two standbys
+  postgresql.replication.data_delay: {model: level, base: 48k, noise: 0.6, load: 1, role: saturation, min: 0}
+  postgresql.wal.delay:
+    model: level
+    base: 0.004
+    noise: 0.4
+    role: latency
+    weights: {operation: {write: 0.4, flush: 0.7, replay: 1.5}}
+  postgresql.wal.lag:
+    model: level
+    base: 0.3
+    max: 30
+    noise: 0.8
+    role: latency
+
+logs:
+  - rate: 0.0033
+    load: 0
+    severity: info
+    body: "{time:sql} [{int:60:99}] LOG:  checkpoint starting: time"
+    attrs: {log.file.name: postgresql.log}
+  - rate: 0.0033
+    load: 0
+    severity: info
+    body: "{time:sql} [{int:60:99}] LOG:  checkpoint complete: wrote {int:180:5200} buffers ({float:0.1:3.9:1}%); 0 WAL file(s) added, {int:0:2} removed, {int:0:3} recycled; write={float:268.5:269.4:3} s, sync={float:0.004:0.09:3} s, total={float:269.5:270.2:3} s; sync files={int:12:90}, longest={float:0.001:0.03:3} s, average={float:0.001:0.004:3} s; distance={int:9000:64000} kB, estimate={int:20000:70000} kB"
+    attrs: {log.file.name: postgresql.log}
+  # log_min_duration_statement: the statements are the ones the services run,
+  # so a slow line here can be found again as a db span in a trace.
+  - rate: 0.004
+    surge: 0.05             # slowed down, many more statements cross the threshold
+    per: calls
+    severity: info
+    role: latency
+    entity: database
+    from_topology: {statement: statement}
+    rows:
+      - {statement: "SELECT id, status, total_cents FROM orders WHERE customer_id = $1 ORDER BY created_at DESC LIMIT $2"}
+      - {statement: "UPDATE orders SET status = $1, updated_at = now() WHERE id = $2"}
+    body: "{time:sql} [{int:1000:65000}] app@{postgresql.database.name} LOG:  duration: {took:640:0.5:3} ms  execute <unnamed>: {statement}"
+    attrs: {log.file.name: postgresql.log}
+  - rate: 0.0012
+    load: 0
+    severity: info
+    entity: table
+    body: "{time:sql} [{int:1000:65000}] LOG:  automatic vacuum of table \"{postgresql.database.name}.public.{postgresql.table.name}\": index scans: {int:0:1}\n\tpages: 0 removed, {int:800:90000} remain, {int:1:4000} scanned ({float:0.1:9:2}% of total)\n\ttuples: {int:20:9000} removed, {int:20000:4000000} remain, 0 are dead but not yet removable\n\tavg read rate: {float:0.1:9:3} MB/s, avg write rate: {float:0.1:6:3} MB/s\n\tsystem usage: CPU: user: {float:0.01:0.9:2} s, system: {float:0.01:0.3:2} s, elapsed: {float:0.1:9:2} s"
+    attrs: {log.file.name: postgresql.log}
+  - rate: 0.0006
+    per: calls
+    role: errors
+    severity: error
+    entity: database
+    body: "{time:sql} [{int:1000:65000}] app@{postgresql.database.name} ERROR:  {pick:deadlock detected|canceling statement due to statement timeout|could not serialize access due to concurrent update|duplicate key value violates unique constraint \"reservations_pkey\"}"
+    attrs: {log.file.name: postgresql.log}
+  # log_lock_waits: a statement that has waited a second for a lock another
+  # transaction holds. Only a write or a SELECT that locks its rows waits
+  # like that, so a database that is only read has no such line.
+  - rate: 0.0004
+    surge: 0.1
+    per: calls
+    role: saturation
+    severity: info
+    entity: database
+    where: {statement: ["UPDATE*", "DELETE*", "*FOR UPDATE"]}
+    body: "{time:sql} [{pid=int:1000:65000}] app@{postgresql.database.name} LOG:  process {pid} still waiting for ShareLock on transaction {int:700000:99000000} after 1000.{int:100:400} ms"
+    attrs: {log.file.name: postgresql.log}
+  # Only when something is wrong: statements that hit statement_timeout, and
+  # clients turned away once every connection slot is taken.
+  - rate: 0
+    surge: 0.012
+    per: calls
+    role: latency
+    severity: error
+    entity: database
+    body: "{time:sql} [{int:1000:65000}] app@{postgresql.database.name} ERROR:  canceling statement due to statement timeout"
+    attrs: {log.file.name: postgresql.log}
+  - rate: 0
+    surge: 0.03
+    per: calls
+    role: saturation
+    severity: fatal
+    body: "{time:sql} [{int:1000:65000}] FATAL:  sorry, too many clients already"
+    attrs: {log.file.name: postgresql.log}
+
+events:
+  # What the receiver reads from pg_stat_statements once a minute: each
+  # statement that ran in that minute, with what it did in it. They are the
+  # statements the services' db spans carry, with the same id every time, in
+  # the receiver's words: it writes ? for every parameter and value.
+  db.server.top_query:
+    every: 1m                 # on a timer, however busy the server is
+    at: 50s
+    per: row
+    from_topology:
+      db.query.text: obfuscated
+      db.namespace: namespace
+      postgresql.queryid: id_number
+    cases:
+      # What a statement did in a minute follows from how often the services
+      # run it, the rows it returns and the time it takes them: its calls
+      # follow the traffic of the moment, its time that and an incident
+      # that slows the server, and a minute that had more calls than usual
+      # had as many more rows. This one is a lookup by key: an index descent
+      # and a page of the table, cached.
+      - values:
+          postgresql.calls: "{count:{calls_per_minute}:0.2:0}"
+          postgresql.rows: "{count:{rows_per_minute}:0.2:0}"
+          postgresql.total_exec_time: "{spent:{seconds_per_minute}:0.25:4}"
+          postgresql.shared_blks_hit: "{count:{calls_per_minute*4}:0.24:0}"
+          postgresql.shared_blks_read: "{lognorm:{calls_per_minute*0.02}:0.7:0}"
+          postgresql.shared_blks_dirtied: "0"
+          postgresql.shared_blks_written: "0"
+      # A write also dirties the page it changes and the index's.
+      - when: {operation: [INSERT, UPDATE, DELETE]}
+        values:
+          postgresql.shared_blks_hit: "{count:{calls_per_minute*6}:0.24:0}"
+          postgresql.shared_blks_dirtied: "{count:{calls_per_minute*1.2}:0.3:0}"
+          postgresql.shared_blks_written: "{lognorm:{calls_per_minute*0.04}:0.7:0}"
+      # The listing reads the whole table to sort it (its plan is below).
+      - when: {statement: "*WHERE category_id = $1 ORDER BY rank LIMIT*"}
+        values:
+          postgresql.shared_blks_hit: "{count:{calls_per_minute*62}:0.21:0}"
+    rows:
+      - db.query.text: "SELECT id, status, total_cents FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT ?"
+        db.namespace: shop
+        postgresql.queryid: "3649855304915468931"
+        postgresql.calls: "{count:420:0.2:0}"
+        postgresql.rows: "{count:3400:0.2:0}"
+        postgresql.total_exec_time: "{spent:1.3:0.25:4}"
+        postgresql.shared_blks_hit: "{count:2500:0.24:0}"
+        postgresql.shared_blks_read: "{lognorm:9:0.7:0}"
+        postgresql.shared_blks_dirtied: "0"
+        postgresql.shared_blks_written: "0"
+      - db.query.text: "UPDATE orders SET status = ? updated_at = now ( ) WHERE id = ?"
+        db.namespace: shop
+        postgresql.queryid: "7411250952166348322"
+        postgresql.calls: "{count:180:0.2:0}"
+        postgresql.rows: "{count:180:0.2:0}"
+        postgresql.total_exec_time: "{spent:0.6:0.25:4}"
+        postgresql.shared_blks_hit: "{count:1100:0.24:0}"
+        postgresql.shared_blks_read: "{lognorm:4:0.7:0}"
+        postgresql.shared_blks_dirtied: "{count:220:0.3:0}"
+        postgresql.shared_blks_written: "{lognorm:7:0.7:0}"
+    attrs:
+      postgresql.rolname: [app]
+      postgresql.userid: ["16384"]
+      postgresql.temp_blks_read: ["0"]
+      postgresql.temp_blks_written: ["0"]
+      postgresql.total_plan_time: ["0"]       # pg_stat_statements.track_planning is off
+      # The plan is in db.server.query_plan: with that event on, the receiver
+      # takes it off this one.
+      postgresql.query_plan: []
+
+  # The plan of each of those statements, reported with it: the generic plan
+  # EXPLAIN (FORMAT JSON) gives, after the receiver's obfuscator. That keeps
+  # what the planner chose and estimated, rewrites conditions the way it
+  # rewrites statements, and puts "?" for what it does not know (Operation).
+  db.server.query_plan:
+    every: 1m
+    at: 50s
+    per: row
+    from_topology:
+      db.namespace: namespace
+      postgresql.queryid: id_number
+    cases:
+      # A plan suits its statement: by what the statement does, then for the
+      # statements known here by what they are. A later case that fits
+      # replaces an earlier one.
+      - values:
+          postgresql.query_plan: '[{"Plan":{"Node Type":"Index Scan","Parallel Aware":false,"Async Capable":false,"Scan Direction":"Forward","Index Name":"{collection}_pkey","Relation Name":"{collection}","Alias":"{collection}","Startup Cost":0.29,"Total Cost":8.30,"Plan Rows":1,"Plan Width":96,"Index Cond":"( id = ? )"}}]'
+      - when: {operation: [UPDATE, DELETE]}
+        values:
+          postgresql.query_plan: '[{"Plan":{"Node Type":"ModifyTable","Operation":"?","Parallel Aware":false,"Async Capable":false,"Relation Name":"{collection}","Alias":"{collection}","Startup Cost":0.29,"Total Cost":8.31,"Plan Rows":0,"Plan Width":0,"Plans":[{"Node Type":"Index Scan","Parent Relationship":"Outer","Parallel Aware":false,"Async Capable":false,"Scan Direction":"Forward","Index Name":"{collection}_pkey","Relation Name":"{collection}","Alias":"{collection}","Startup Cost":0.29,"Total Cost":8.31,"Plan Rows":1,"Plan Width":10,"Index Cond":"( id = ? )"}]}}]'
+      - when: {operation: INSERT}
+        values:
+          postgresql.query_plan: '[{"Plan":{"Node Type":"ModifyTable","Operation":"?","Parallel Aware":false,"Async Capable":false,"Relation Name":"{collection}","Alias":"{collection}","Startup Cost":0.00,"Total Cost":0.01,"Plan Rows":0,"Plan Width":0,"Plans":[{"Node Type":"Result","Parent Relationship":"Outer","Parallel Aware":false,"Async Capable":false,"Startup Cost":0.00,"Total Cost":0.01,"Plan Rows":1,"Plan Width":52}]}}]'
+      # No index serves the listing: it reads every product, keeps a
+      # category's and sorts them.
+      - when: {statement: "*WHERE category_id = $1 ORDER BY rank LIMIT*"}
+        values:
+          postgresql.query_plan: '[{"Plan":{"Node Type":"Limit","Parallel Aware":false,"Async Capable":false,"Startup Cost":183.33,"Total Cost":183.39,"Plan Rows":24,"Plan Width":72,"Plans":[{"Node Type":"Sort","Parent Relationship":"Outer","Parallel Aware":false,"Async Capable":false,"Startup Cost":183.33,"Total Cost":183.93,"Plan Rows":240,"Plan Width":72,"Sort Key":["rank"],"Plans":[{"Node Type":"Seq Scan","Parent Relationship":"Outer","Parallel Aware":false,"Async Capable":false,"Relation Name":"{collection}","Alias":"{collection}","Startup Cost":0.00,"Total Cost":173.84,"Plan Rows":240,"Plan Width":72,"Filter":"( category_id = ? )"}]}]}}]'
+      - when: {statement: "*WHERE sku = ANY($1) FOR UPDATE"}
+        values:
+          postgresql.query_plan: '[{"Plan":{"Node Type":"LockRows","Parallel Aware":false,"Async Capable":false,"Startup Cost":0.29,"Total Cost":41.82,"Plan Rows":10,"Plan Width":26,"Plans":[{"Node Type":"Index Scan","Parent Relationship":"Outer","Parallel Aware":false,"Async Capable":false,"Scan Direction":"Forward","Index Name":"{collection}_pkey","Relation Name":"{collection}","Alias":"{collection}","Startup Cost":0.29,"Total Cost":41.72,"Plan Rows":10,"Plan Width":26,"Index Cond":"( sku = ANY ( ? ) )"}]}}]'
+      - when: {statement: "UPDATE stock_levels SET reserved = *"}
+        values:
+          postgresql.query_plan: '[{"Plan":{"Node Type":"ModifyTable","Operation":"?","Parallel Aware":false,"Async Capable":false,"Relation Name":"{collection}","Alias":"{collection}","Startup Cost":0.29,"Total Cost":8.31,"Plan Rows":0,"Plan Width":0,"Plans":[{"Node Type":"Index Scan","Parent Relationship":"Outer","Parallel Aware":false,"Async Capable":false,"Scan Direction":"Forward","Index Name":"{collection}_pkey","Relation Name":"{collection}","Alias":"{collection}","Startup Cost":0.29,"Total Cost":8.31,"Plan Rows":1,"Plan Width":10,"Index Cond":"( sku = ? )"}]}}]'
+    rows:
+      - db.namespace: shop
+        postgresql.queryid: "3649855304915468931"
+        postgresql.query_plan: '[{"Plan":{"Node Type":"Limit","Parallel Aware":false,"Async Capable":false,"Startup Cost":0.43,"Total Cost":12.71,"Plan Rows":2,"Plan Width":20,"Plans":[{"Node Type":"Index Scan","Parent Relationship":"Outer","Parallel Aware":false,"Async Capable":false,"Scan Direction":"Backward","Index Name":"orders_created_at_idx","Relation Name":"orders","Alias":"orders","Startup Cost":0.43,"Total Cost":122.60,"Plan Rows":20,"Plan Width":20,"Filter":"( customer_id = ? )"}]}}]'
+    attrs:
+      postgresql.rolname: [app]
+      postgresql.userid: ["16384"]
+
+  # What sessions were doing when the receiver looked at pg_stat_activity,
+  # every ten seconds: it reports a session that is busy, and one that is
+  # idle if its last statement began since the last look. Behind a
+  # connection pool that is most of them: the statement is over and the
+  # session waits for the client.
+  db.server.query_sample:
+    rate: 0.6
+    from_topology:
+      db.query.text: obfuscated
+      db.namespace: namespace
+      postgresql.application_name: client
+      network.peer.address: client_address     # one of that service's pods
+      postgresql.query_id: id_number
+    rows:
+      - {db.query.text: "SELECT id, status, total_cents FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT ?", db.namespace: shop, postgresql.application_name: order-service, network.peer.address: 10.244.2.17, postgresql.query_id: "3649855304915468931"}
+    keep:
+      ago: "{float:0.01:10:3}"      # seconds since an idle session's last statement began
+      open: "{int:4:45}"            # seconds a transaction has been left open
+    sets:
+      # A session's state goes with what it waits for, when its statement
+      # began and whether it is in a transaction. The times are the server's
+      # own text for them: query_start as a timestamptz prints, the
+      # transaction's start to the second.
+      state:
+        - &idle
+          postgresql.state: idle
+          postgresql.wait_event: ClientRead
+          postgresql.wait_event_type: Client
+          postgresql.query_start: "{time:-ago:date} {time:-ago:hms}.{time:-ago:us}+00"
+          postgresql.total_exec_time: "{took:2.8:0.6:3}"          # ms the statement took
+          postgresql.blocking.transaction.start_time: ""          # it is in none
+        - *idle
+        - *idle
+        - *idle
+        - *idle
+        - *idle
+        - *idle
+        - &busy
+          postgresql.state: active
+          postgresql.wait_event: ""
+          postgresql.wait_event_type: ""
+          postgresql.query_start: "{time:date} {time:hms}.{time:us}+00"
+          postgresql.total_exec_time: "{took:1.2:0.8:3}"          # ms it has run so far
+          postgresql.blocking.transaction.start_time: "{time:iso}"
+        - *busy
+        - postgresql.state: active
+          postgresql.wait_event: DataFileRead
+          postgresql.wait_event_type: IO
+          postgresql.query_start: "{time:date} {time:hms}.{time:us}+00"
+          postgresql.total_exec_time: "{took:3.5:0.8:3}"
+          postgresql.blocking.transaction.start_time: "{time:iso}"
+        - postgresql.state: active
+          postgresql.wait_event: WALSync
+          postgresql.wait_event_type: IO
+          postgresql.query_start: "{time:date} {time:hms}.{time:us}+00"
+          postgresql.total_exec_time: "{took:2.2:0.8:3}"
+          postgresql.blocking.transaction.start_time: "{time:iso}"
+        - postgresql.state: idle in transaction
+          postgresql.wait_event: ClientRead
+          postgresql.wait_event_type: Client
+          postgresql.query_start: "{time:-open:date} {time:-open:hms}.{time:-open:us}+00"
+          postgresql.total_exec_time: "{took:2.8:0.6:3}"
+          postgresql.blocking.transaction.start_time: "{time:-open:iso}"
+    attrs:
+      user.name: [app]
+      postgresql.backend.type: [client backend]
+      postgresql.backend.connection.start: ["{time:-14400:iso}"]
+      network.peer.port: ["{int:32768:60999}"]
+      postgresql.client_hostname: [""]         # empty unless log_hostname is on
+      # Nothing is in these sessions' way: the receiver reports that as an
+      # empty list of processes and nothing else.
+      postgresql.blocking.pids: ["{}"]
+      postgresql.blocking.start_time: [""]
+      postgresql.blocking.wait_duration: ["0"]
+      postgresql.blocking.lock.mode: [""]
+      postgresql.blocking.lock.type: [""]
+      postgresql.blocking.lock.relation: [""]
+
+  # A session that waits for a lock another holds: a second rule for the
+  # same event (what follows # is a label). There is hardly ever one while
+  # all is well; an incident that saturates the server brings them on, with
+  # the lock waits and the deadlocks the metrics count.
+  db.server.query_sample#blocked:
+    rate: 0.0005
+    surge: 0.12               # a dozen of them at every look
+    per: calls
+    role: saturation
+    from_topology:
+      db.query.text: obfuscated
+      db.namespace: namespace
+      postgresql.application_name: client
+      network.peer.address: client_address
+      postgresql.query_id: id_number
+    # What waits for another transaction is a write or a SELECT that locks
+    # its rows; a plain SELECT waits for nobody.
+    where: {statement: ["UPDATE*", "DELETE*", "*FOR UPDATE"]}
+    rows:
+      - {db.query.text: "UPDATE orders SET status = ? updated_at = now ( ) WHERE id = ?", db.namespace: shop, postgresql.application_name: order-service, network.peer.address: 10.244.2.17, postgresql.query_id: "7411250952166348322"}
+    attrs:
+      user.name: [app]
+      postgresql.backend.type: [client backend]
+      postgresql.backend.connection.start: ["{time:-14400:iso}"]
+      network.peer.port: ["{int:32768:60999}"]
+      postgresql.client_hostname: [""]
+      postgresql.state: [active]
+      postgresql.wait_event: [transactionid]
+      postgresql.wait_event_type: [Lock]
+      postgresql.query_start: ["{time:-waited:date} {time:-waited:hms}.{time:-waited:us}+00"]
+      postgresql.total_exec_time: ["{waited}000"]              # ms: as long as it has waited
+      postgresql.blocking.pids: ["{{int:1000:65000}}"]         # the process in its way
+      postgresql.blocking.start_time: ["{time:-waited:iso}"]
+      postgresql.blocking.wait_duration: ["{waited=int:1:28}"] # seconds; its statement began then
+      postgresql.blocking.lock.mode: [ShareLock]
+      postgresql.blocking.lock.type: [transactionid]
+      postgresql.blocking.lock.relation: [""]                  # a transaction, not a table
+      postgresql.blocking.transaction.start_time: ["{time:-waited:iso}"]

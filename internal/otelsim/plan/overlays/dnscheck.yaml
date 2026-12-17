@@ -1,0 +1,50 @@
+# The collector's dnscheck receiver, run in the cluster: every minute it asks
+# two resolvers, the cluster's DNS service and the VPC's resolver, for the A
+# records of the shop's public names. One resource per resolver and name.
+#
+# All is well: every query is answered NOERROR with the load balancer's three
+# addresses (www is an alias of the same load balancer), in a millisecond or
+# two. When an incident makes the resolvers fail, they refuse the queries:
+# the status is 0 and the error 1, with the resolver library's error text.
+unit: dnscheck
+
+entities:
+  query:
+    attrs:
+      # As written in the receiver's configuration.
+      dns.server: ["172.20.0.10:53", "10.0.0.2:53"]
+      dns.domain: [shop.example.com, www.shop.example.com]
+      dns.record.type: [A]
+
+defaults:
+  entity: query
+
+metrics:
+  # The status and the error turn over together, once an incident adds more
+  # than one failure in twelve. (Ratios, because a whole-number ratio is
+  # rounded to the nearest: a query does not fail in one metric and succeed
+  # in the other.)
+  dnscheck.status:
+    model: ratio
+    base: 1
+    max: 1
+    load: 0
+    noise: 0
+    surge: -6
+    role: errors
+    attrs:
+      dns.rcode: [0]
+      dns.resolved.ip: [203.0.113.24]
+      dns.resolved.all.ips: ["203.0.113.24,203.0.113.87,203.0.113.141"]
+  # Whole milliseconds; both resolvers answer from their cache.
+  dnscheck.duration: {model: level, base: 1.4, spread: 0.25, load: 0, noise: 0.3, role: latency}
+  dnscheck.error:
+    model: ratio
+    base: 0
+    max: 1
+    load: 0
+    noise: 0
+    surge: 6
+    role: errors
+    attrs:
+      error.message: ["read udp 10.244.1.17:48211->{dns.server}: read: connection refused"]

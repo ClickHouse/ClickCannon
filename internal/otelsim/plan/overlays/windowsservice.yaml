@@ -1,0 +1,51 @@
+# The collector's Windows service receiver: the state of each service it is
+# told to watch, as the number the service control manager gives it
+# (1 stopped, 2 start pending, 3 stop pending, 4 running, 7 paused), with the
+# service's key name and its start type.
+#
+# One instance per server: the two domain controllers of corp.example.com,
+# DUB-DC10 and DUB-DC11. The services watched are the ones a domain
+# controller cannot do without, and three that are meant not to run: the
+# volume shadow copy and Windows Update services start on demand, and the
+# print spooler is disabled on domain controllers.
+#
+# A service is running or it is not, so nothing here moves with load. When
+# things fail, DFS Replication stops on DUB-DC11 (`i: 1`), the controller
+# on the host that is in trouble, and stays down until the trouble is over.
+unit: windowsservice
+instances: 2
+
+resource:
+  host.name: DUB-DC1{i}.corp.example.com
+
+metrics:
+  windows.service.status:
+    model: constant
+    value: 4                                            # running
+    rows:
+      - {name: NTDS, startup_mode: auto_start}          # Active Directory Domain Services
+      - {name: DNS, startup_mode: auto_start}           # DNS Server
+      - {name: Kdc, startup_mode: auto_start}           # Kerberos Key Distribution Center
+      - {name: Netlogon, startup_mode: auto_start}
+      - {name: W32Time, startup_mode: auto_start}       # Windows Time
+      - {name: DFSR, startup_mode: auto_start}          # DFS Replication (SYSVOL)
+      - {name: ADWS, startup_mode: auto_start}          # Active Directory Web Services
+      - {name: IsmServ, startup_mode: auto_start}       # Intersite Messaging
+      - {name: EventLog, startup_mode: auto_start}      # Windows Event Log
+      - {name: WinRM, startup_mode: auto_start}         # Windows Remote Management
+      - {name: VSS, startup_mode: demand_start}         # Volume Shadow Copy
+      - {name: wuauserv, startup_mode: demand_start}    # Windows Update
+      - {name: Spooler, startup_mode: disabled}         # Print Spooler
+    cases:
+      - {when: {name: [VSS, wuauserv, Spooler]}, value: 1}      # stopped
+      # Running to stopped with nothing between: the surge is far more than
+      # the distance, so the state changes in the incident's first second.
+      - when: {i: 1, name: DFSR}
+        model: level
+        base: 4
+        load: 0
+        noise: 0
+        min: 1
+        max: 4
+        surge: -100000
+        role: errors

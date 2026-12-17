@@ -1,0 +1,267 @@
+package catalog
+
+import (
+	"bytes"
+	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/goccy/go-yaml"
+)
+
+//go:embed all:data unitmap.yaml
+var embedded embed.FS
+
+// Catalog is the full set of definitions otelsim can generate, plus the
+// logical units built from them.
+type Catalog struct {
+	Lock   Lock
+	Groups []*Group // sorted by ID
+	Units  []*Unit  // sorted by ID
+	// Categories orders the unit categories, as unitmap.yaml lists them.
+	Categories []string
+
+	groupByID map[string]*Group
+	unitByID  map[string]*Unit
+}
+
+// Group returns the source group with the given id, or nil.
+func (c *Catalog) Group(id string) *Group { return c.groupByID[id] }
+
+// Unit returns the logical unit with the given id, or nil.
+func (c *Catalog) Unit(id string) *Unit { return c.unitByID[id] }
+
+var (
+	embeddedOnce sync.Once
+	embeddedCat  *Catalog
+	embeddedErr  error
+)
+
+// Load returns the catalog compiled into the binary. It is parsed once.
+func Load() (*Catalog, error) {
+	embeddedOnce.Do(func() {
+		sub, err := fs.Sub(embedded, "data")
+		if err != nil {
+			embeddedErr = err
+			return
+		}
+		um, err := embedded.ReadFile("unitmap.yaml")
+		if err != nil {
+			embeddedErr = err
+			return
+		}
+		embeddedCat, embeddedErr = loadFS(sub, um)
+	})
+	return embeddedCat, embeddedErr
+}
+
+// LoadDir loads a catalog from a data directory on disk (as written by
+// otelsim-sync), so a newer sync can be used without rebuilding. If the
+// directory's parent holds a unitmap.yaml it is used; otherwise the built-in
+// unit map applies.
+func LoadDir(dir string) (*Catalog, error) {
+	um, err := ReadUnitMap(dir)
+	if err != nil {
+		return nil, err
+	}
+	c, err := loadGroups(os.DirFS(dir))
+	if err != nil {
+		return nil, err
+	}
+	if err := c.BuildUnits(um); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// ReadUnitMap returns the unit map that goes with a data directory: the
+// unitmap.yaml in the directory's parent if there is one, otherwise the
+// built-in one.
+func ReadUnitMap(dir string) (*UnitMap, error) {
+	path := filepath.Join(filepath.Dir(filepath.Clean(dir)), "unitmap.yaml")
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		path = "the built-in unitmap.yaml"
+		if data, err = embedded.ReadFile("unitmap.yaml"); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, err
+	}
+	um, err := ParseUnitMap(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return um, nil
+}
+
+// LoadGroupsDir loads only the lock and groups from a data directory, without
+// building units. A missing or empty directory yields an empty catalog; it is
+// what the sync uses to diff against the previous state.
+func LoadGroupsDir(dir string) (*Catalog, error) {
+	if _, err := os.Stat(filepath.Join(dir, "lock.yaml")); err != nil {
+		return &Catalog{groupByID: map[string]*Group{}, unitByID: map[string]*Unit{}}, nil
+	}
+	return loadGroups(os.DirFS(dir))
+}
+
+func loadFS(fsys fs.FS, unitMap []byte) (*Catalog, error) {
+	c, err := loadGroups(fsys)
+	if err != nil {
+		return nil, err
+	}
+	um, err := ParseUnitMap(unitMap)
+	if err != nil {
+		return nil, fmt.Errorf("unitmap.yaml: %w", err)
+	}
+	if err := c.BuildUnits(um); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func loadGroups(fsys fs.FS) (*Catalog, error) {
+	c := &Catalog{groupByID: map[string]*Group{}, unitByID: map[string]*Unit{}}
+
+	lock, err := fs.ReadFile(fsys, "lock.yaml")
+	if err != nil {
+		return nil, fmt.Errorf("catalog has no lock.yaml (run otelsim-sync): %w", err)
+	}
+	if err := yaml.Unmarshal(lock, &c.Lock); err != nil {
+		return nil, fmt.Errorf("lock.yaml: %w", err)
+	}
+
+	err = fs.WalkDir(fsys, "groups", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(p, ".yaml") {
+			return nil
+		}
+		data, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return err
+		}
+		g := &Group{}
+		if err := yaml.Unmarshal(data, g); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if g.ID == "" {
+			return fmt.Errorf("%s: group has no id", p)
+		}
+		if _, dup := c.groupByID[g.ID]; dup {
+			return fmt.Errorf("%s: duplicate group id %q", p, g.ID)
+		}
+		c.groupByID[g.ID] = g
+		c.Groups = append(c.Groups, g)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(c.Groups, func(i, j int) bool { return c.Groups[i].ID < c.Groups[j].ID })
+	return c, nil
+}
+
+// NewFromGroups builds an in-memory catalog (no units) from parsed groups.
+func NewFromGroups(lock Lock, groups []*Group) (*Catalog, error) {
+	c := &Catalog{Lock: lock, groupByID: map[string]*Group{}, unitByID: map[string]*Unit{}}
+	for _, g := range groups {
+		if _, dup := c.groupByID[g.ID]; dup {
+			return nil, fmt.Errorf("duplicate group id %q", g.ID)
+		}
+		c.groupByID[g.ID] = g
+		c.Groups = append(c.Groups, g)
+	}
+	sort.Slice(c.Groups, func(i, j int) bool { return c.Groups[i].ID < c.Groups[j].ID })
+	return c, nil
+}
+
+const generatedHeader = "# Generated by otelsim-sync. DO NOT EDIT: re-run the sync instead.\n"
+
+// WriteDir writes the lock and groups to dir, replacing whatever group files
+// were there. The output is deterministic: the same catalog always produces
+// byte-identical files, so a sync with no upstream change leaves a clean diff.
+func (c *Catalog) WriteDir(dir string) error {
+	groupsDir := filepath.Join(dir, "groups")
+	want := map[string][]byte{}
+	for _, g := range c.Groups {
+		rel := groupFile(g.ID)
+		if rel == "" {
+			return fmt.Errorf("group id %q is not of the form <prefix>/<name>", g.ID)
+		}
+		body, err := yaml.MarshalWithOptions(g, yaml.Indent(2), yaml.IndentSequence(true))
+		if err != nil {
+			return fmt.Errorf("%s: %w", g.ID, err)
+		}
+		header := fmt.Sprintf("%s# Source: %s %s\n", generatedHeader, sourceOf(g), g.Version)
+		want[rel] = append([]byte(header), body...)
+	}
+
+	// Remove group files that no longer exist upstream.
+	if _, err := os.Stat(groupsDir); err == nil {
+		err := filepath.WalkDir(groupsDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(p, ".yaml") {
+				return nil
+			}
+			rel, _ := filepath.Rel(groupsDir, p)
+			if _, keep := want[filepath.ToSlash(rel)]; !keep {
+				return os.Remove(p)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	for rel, data := range want {
+		p := filepath.Join(groupsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err
+		}
+		if old, err := os.ReadFile(p); err == nil && bytes.Equal(old, data) {
+			continue
+		}
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			return err
+		}
+	}
+
+	lock, err := yaml.MarshalWithOptions(c.Lock, yaml.Indent(2), yaml.IndentSequence(true))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "lock.yaml"), append([]byte(generatedHeader), lock...), 0o644)
+}
+
+// groupFile maps "receiver/postgresql" to "receiver/postgresql.yaml".
+func groupFile(id string) string {
+	prefix, name := path.Split(id)
+	if prefix == "" || name == "" || strings.Contains(strings.TrimSuffix(prefix, "/"), "/") {
+		return ""
+	}
+	return prefix + name + ".yaml"
+}
+
+func sourceOf(g *Group) string {
+	if g.Kind == KindReceiver {
+		return "opentelemetry-collector-contrib/" + g.Path
+	}
+	if strings.HasPrefix(g.ID, "genai/") {
+		return "semantic-conventions-genai (resolved registry)"
+	}
+	return "semantic-conventions (resolved registry)"
+}

@@ -1,0 +1,86 @@
+# Messaging client telemetry of the simulated services.
+#
+# The four metrics of this unit (sent and consumed messages, client operation
+# and process durations) are planned from the service topology, and the trace
+# generator writes messaging.send.exception and messaging.process.exception
+# on the spans that fail. What is left to this overlay are the exception
+# events of the three operations the traces do not show: create, receive and
+# settle.
+#
+# Who has those operations: receive (a Kafka poll, a RabbitMQ receive) and
+# settle (an offset commit, an ack) belong to the consumers. In the default
+# topology the consumers are the two Python services, order-service (Kafka
+# topic "orders") and notification-service (RabbitMQ queue
+# "order.notifications"), which is what the languages filter selects:
+# checkout-service only publishes. With another topology, set `languages` to
+# the languages of its consumers.
+#
+# One overlay gives every reporting service the same rows, and the two
+# consumers use different client libraries (confluent-kafka and pika), so the
+# events are written the way the services word their own failures in the
+# traces (RuntimeError, "<what it was doing> failed: <reason>"), with reasons
+# that hold for either broker and no stack trace: a traceback would name one
+# library and one service's package.
+unit: messaging
+emitter: service
+languages: [python]
+uses: messaging
+# Recorded by the services' own code around the consumer loop, not by a
+# client library's instrumentation.
+scope_family: app
+
+events:
+  # Failures per operation the service handles, so that they stay rare beside
+  # the process failures in the traces (0.2 % and 0.4 % of the messages) and
+  # scale with traffic: about four a day between the three pods at 5 requests
+  # a second. While a consumer is failing they come every few minutes: most
+  # of what fails then is the processing, which the traces show, and now and
+  # then the connection.
+  messaging.receive.exception:
+    rate: 0.00006
+    surge: 0.02
+    per: calls
+    load: 1
+    severity: error
+    role: errors
+    rows:
+      - &reset {exception.message: "receiving messages failed: connection reset by peer"}
+      - *reset
+      - *reset
+      - *reset
+      - &closed {exception.message: "receiving messages failed: connection closed by the broker"}
+      - *closed
+      - {exception.message: "receiving messages failed: no response from the broker after {int:30000:30120} ms"}
+    attrs:
+      exception.type: [RuntimeError]
+      exception.stacktrace: []
+
+  # An ack or an offset commit that arrives too late: the connection is gone,
+  # or the broker has already handed the message to another consumer (a
+  # Kafka rebalance, a RabbitMQ channel that was closed and its deliveries
+  # requeued).
+  messaging.settle.exception:
+    rate: 0.00004
+    surge: 0.012
+    per: calls
+    load: 1
+    severity: error
+    role: errors
+    rows:
+      - &reassigned {exception.message: "acknowledging a message failed: the message has been reassigned to another consumer"}
+      - *reassigned
+      - *reassigned
+      - *reassigned
+      - &ackreset {exception.message: "acknowledging a message failed: connection reset by peer"}
+      - *ackreset
+      - {exception.message: "acknowledging a message failed: broken pipe"}
+    attrs:
+      exception.type: [RuntimeError]
+      exception.stacktrace: []
+
+  # Nothing here has a create operation: both publishers send one message at
+  # a time (the "send orders" and "publish order.notifications" spans), and
+  # the conventions keep create for batches. Switched off rather than
+  # reported by services that would not have it.
+  messaging.create.exception:
+    rate: 0

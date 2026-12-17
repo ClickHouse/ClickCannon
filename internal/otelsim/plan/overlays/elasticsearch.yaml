@@ -1,0 +1,1093 @@
+# Elasticsearch, as the collector's elasticsearch receiver reports it, plus the
+# logs its nodes write.
+#
+# One receiver scrapes the cluster through its HTTP endpoint (`nodes: _all`,
+# the receiver's usual deployment), so this is one instance with three nodes
+# inside it, not three instances: cluster health, shard counts and index
+# totals are then reported once, and the node figures add up to them. (Three
+# instances would each report the cluster and the index again, with numbers
+# that do not agree.) Each node writes its own log, under its own resource;
+# the price is that the three share the instance's host.
+#
+# The cluster is named after the namespace of the services' search spans (for
+# Elasticsearch, db.namespace is the cluster name) and its indices are the
+# ones they search. Each index has three primary shards and one replica of
+# each, so every node holds two shards: a primary and a replica. Nodes have
+# 4 CPUs, 8 GiB of memory, a 4 GiB heap (G1) and a 30 GiB data volume.
+#
+# Rates are per search the services send (`per: calls`). A search is three
+# shard queries; the catalogue sync that keeps the index fresh is counted per
+# search as well, so that it follows the same daily cycle.
+unit: elasticsearch
+instances: 1
+
+entities:
+  cluster:
+    attrs:
+      elasticsearch.cluster.name: {topology: namespaces, default: ["es-{env}"]}
+  # The three nodes, with what only their log lines say about them: node id,
+  # transport address, process id, the shard each holds as primary, the peer
+  # that holds its replica, and where three weeks of uptime have brought its
+  # count of collections and of the seconds its GC monitor has ticked. No
+  # metric has attributes of these names, so none of them is reported: they
+  # are there for the nodes' log lines to use.
+  member:
+    in: cluster
+    point: true
+    rows:
+      - {es.node: es-node-0, es.id: kQ3fB1xWT6S8mVdPz0aRuw, es.ip: 10.0.21.37, es.pid: "1872", es.shard: "0", es.peer: es-node-1, es.peer.id: Zt8cN4hJQpWbY2eLxG7sAg, es.peer.ip: 10.0.22.114, es.gc: "59873", es.tick: "1712304"}
+      - {es.node: es-node-1, es.id: Zt8cN4hJQpWbY2eLxG7sAg, es.ip: 10.0.22.114, es.pid: "1904", es.shard: "1", es.peer: es-node-2, es.peer.id: D1vMq9oXRu6kTn3HfW5yJQ, es.peer.ip: 10.0.23.58, es.gc: "59310", es.tick: "1711927"}
+      - {es.node: es-node-2, es.id: D1vMq9oXRu6kTn3HfW5yJQ, es.ip: 10.0.23.58, es.pid: "1851", es.shard: "2", es.peer: es-node-0, es.peer.id: kQ3fB1xWT6S8mVdPz0aRuw, es.peer.ip: 10.0.21.37, es.gc: "59581", es.tick: "1711562"}
+  node:
+    in: member
+    attrs:
+      elasticsearch.node.name: ["{es.node}"]
+      elasticsearch.node.version: ["{version}"]
+  # The elected master, for the lines only the master writes: the same
+  # resource as es-node-0.
+  master:
+    in: cluster
+    rows:
+      - {elasticsearch.node.name: es-node-0, elasticsearch.node.version: "{version}"}
+  index:
+    in: cluster
+    attrs:
+      elasticsearch.index.name: {topology: collections, default: [products-v7]}
+  # A node's caches, told apart by cache_name on the data point. The query
+  # cache comes first, so that a figure without a cache_name
+  # (node.cache.size) is the query cache's.
+  cache:
+    in: node
+    point: true
+    attrs:
+      cache_name: [query, fielddata]
+  # A node's ingest pipelines, told apart by name on the data point. The one
+  # that does the work comes first, so that the node's ingest totals (no
+  # name) are that pipeline's figures.
+  pipeline:
+    in: node
+    point: true
+    attrs:
+      name: [products-normalize, "logs@default-pipeline"]
+  # A node's part of each index, for the lines that name an index without
+  # being about a search the services sent. Not reported either.
+  shard:
+    in: node
+    point: true
+    attrs:
+      es.index: {topology: collections, default: [products-v7]}
+
+scopes:
+  - {prefix: elasticsearch.index., entity: index}
+  # Named cluster.*, but read from each node's own statistics.
+  - {prefix: elasticsearch.cluster.state_update., entity: node}
+  - {prefix: elasticsearch.cluster.state_queue, entity: node}
+  - {prefix: elasticsearch.cluster.published_states., entity: node}
+  - {prefix: elasticsearch.cluster., entity: cluster}
+
+dimensions:
+  operation: [index, delete, get, query, fetch, scroll, suggest, merge, refresh, flush, warmer]
+  # The pools an operator charts, of the forty-odd a node has.
+  thread_pool_name: [search, write, get, generic, management, refresh, flush, warmer]
+
+defaults:
+  entity: node
+  role: none          # the heuristics take evictions and the like for errors
+
+metrics:
+  # ---- the cluster: health and shard counts
+  elasticsearch.cluster.nodes: {model: constant, value: 3}
+  elasticsearch.cluster.data_nodes: {model: constant, value: 3}
+  # Green, with all six shard copies active. A node that is short of memory
+  # for long enough fails the replica it holds: from a saturation of about a
+  # half one copy is unassigned and the cluster is yellow. The four numbers
+  # are whole, so each turns over at once, and all at the same moment: a
+  # saturated ratio goes 97% of the way to its maximum, and -0.97 takes the
+  # other two as far down.
+  elasticsearch.cluster.health:
+    model: ratio
+    base: 0
+    max: 1
+    load: 0
+    noise: 0
+    cases:
+      - when: {status: green}
+        base: 1
+        surge: -0.97
+        role: saturation
+      - when: {status: yellow}
+        role: saturation
+  elasticsearch.cluster.shards:
+    model: constant
+    value: 1
+    weights: {state: {active: 6, active_primary: 3, relocating: 0, initializing: 0, unassigned: 0, unassigned_delayed: 0}}
+    cases:
+      - when: {state: active}
+        model: ratio
+        base: 6
+        max: 6
+        load: 0
+        noise: 0
+        surge: -0.97
+        role: saturation
+      - when: {state: unassigned}
+        model: ratio
+        base: 0
+        max: 1
+        load: 0
+        noise: 0
+        role: saturation
+  # The master's queue is empty at most scrapes; a master that is slow to
+  # publish has a handful of tasks waiting.
+  elasticsearch.cluster.pending_tasks: {model: level, base: 0.04, load: 0.5, noise: 1, role: saturation, surge: 6}
+  elasticsearch.cluster.in_flight_fetch: {model: constant, value: 0}
+  # Cached filters go when the segment they were built on is merged away.
+  elasticsearch.cluster.indices.cache.evictions:
+    model: rate
+    base: 0.024
+    per: calls
+    load: 1
+    noise: 0.3
+    weights: {cache_name: {query: 1, fielddata: 0}}
+
+  # ---- cluster state: computed by the master, received by every node
+  # Every node reports these counters, and only the elected master, es-node-0,
+  # has anything to count.
+  elasticsearch.cluster.state_update.count:
+    model: rate
+    base: 0.004               # one change every four minutes; three times as many attempts change nothing
+    load: 0.2
+    noise: 0.2
+    attrs: {state: [success, unchanged, failure]}
+    weights: {state: {success: 1, unchanged: 3, failure: 0}}
+    cases:
+      - when: {elasticsearch.node.name: [es-node-1, es-node-2]}
+        base: 0
+  # The ms each of those updates took, by what they went on: `each` is one
+  # update's.
+  elasticsearch.cluster.state_update.time:
+    model: rate
+    base: 0.004
+    load: 0.2
+    noise: 0.2
+    twin: elasticsearch.cluster.state_update.count
+    each: 1
+    sigma: 0.3
+    rows:
+      - {state: unchanged, type: computation}
+      - {state: unchanged, type: notification}
+      - {state: success, type: computation}
+      - {state: success, type: context_construction}
+      - {state: success, type: commit}
+      - {state: success, type: completion}
+      - {state: success, type: master_apply}
+      - {state: success, type: notification}
+      - {state: failure, type: computation}
+      - {state: failure, type: context_construction}
+      - {state: failure, type: commit}
+      - {state: failure, type: completion}
+      - {state: failure, type: master_apply}
+      - {state: failure, type: notification}
+    weights: {state: {success: 1, unchanged: 3, failure: 0}}
+    cases:
+      - {when: {type: computation}, each: 3}
+      - {when: {type: context_construction}, each: 1}
+      - {when: {type: commit}, each: 12}
+      - {when: {type: completion}, each: 25}
+      - {when: {type: master_apply}, each: 8}
+      - {when: {type: notification}, each: 0.5}
+      - {when: {state: unchanged, type: computation}, each: 0.4}
+      - {when: {state: unchanged, type: notification}, each: 0.07}
+      - when: {elasticsearch.node.name: [es-node-1, es-node-2]}
+        base: 0
+  elasticsearch.cluster.state_queue: {model: constant, value: 0}
+  elasticsearch.cluster.published_states.full: {model: constant, value: 1}
+  elasticsearch.cluster.published_states.differences:
+    model: rate
+    base: 0.004
+    load: 0.2
+    noise: 0.2
+    weights: {state: {compatible: 1, incompatible: 0}}
+
+  # ---- per index: three primaries and their replicas
+  elasticsearch.index.documents:
+    model: level
+    base: 7237158
+    load: 0
+    noise: 0
+    growth: 0.001
+    weights: {state: {active: 1, deleted: 0.069}, aggregation: {total: 1, primary_shards: 0.5}}
+  elasticsearch.index.shards.size:
+    model: level
+    base: 19237154148
+    load: 0
+    noise: 0
+    growth: 0.001
+    weights: {aggregation: {total: 1, primary_shards: 0.5}}
+  elasticsearch.index.segments.count:
+    model: level
+    base: 132
+    load: 0.2
+    noise: 0.06
+    weights: {aggregation: {total: 1, primary_shards: 0.5}}
+  # Lucene 9 no longer accounts for the heap its segments use: Elasticsearch 8
+  # reports 0 here and for the terms and doc values below. There are no nested
+  # documents, so no bit sets either: what is left is the indexing buffer.
+  elasticsearch.index.segments.size: {model: constant, value: 0}
+  elasticsearch.index.segments.memory:
+    model: level
+    base: 5.2M
+    load: 0.5
+    noise: 0.2
+    weights: {object: {term: 0, doc_value: 0, index_writer: 1, fixed_bit_set: 0}, aggregation: {total: 1, primary_shards: 0.5}}
+  # Per search: 3 shard queries and nearly as many fetches. Per search, the
+  # catalogue sync indexes 3.9 documents (half of them on replicas), which
+  # brings refreshes, merges and a flush of each shard about once a minute.
+  # Nothing scrolls or asks for suggestions.
+  elasticsearch.index.operations.completed:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.05
+    weights:
+      operation: {index: 3.9, delete: 0.05, get: 0.6, query: 3, fetch: 2.85, scroll: 0, suggest: 0, merge: 0.34, refresh: 2.9, flush: 0.12, warmer: 2.8}
+      aggregation: {total: 1, primary_shards: 0.5}
+  # The ms those operations took: `each` is one operation's, so that time is
+  # only spent when something completes. What the services wait for (searches,
+  # and the indexing behind them) is what a slow-down slows.
+  elasticsearch.index.operations.time:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.05
+    twin: elasticsearch.index.operations.completed
+    each: 1
+    sigma: 0.5
+    weights:
+      operation: {index: 3.9, delete: 0.05, get: 0.6, query: 3, fetch: 2.85, scroll: 0, suggest: 0, merge: 0.34, refresh: 2.9, flush: 0.12, warmer: 2.8}
+      aggregation: {total: 1, primary_shards: 0.5}
+    cases:
+      - {when: {operation: query}, each: 3.2, role: latency}
+      - {when: {operation: fetch}, each: 0.8, role: latency}
+      - {when: {operation: index}, each: 0.9, role: latency}
+      - {when: {operation: get}, each: 0.12, role: latency}
+      - {when: {operation: delete}, each: 0.25, sigma: 0.3}
+      - {when: {operation: merge}, each: 44, sigma: 0.3}
+      - {when: {operation: refresh}, each: 4.5}
+      - {when: {operation: flush}, each: 28, sigma: 0.3}
+      - {when: {operation: warmer}, each: 0.15}
+  # Merges and the translog are only reported for the index as a whole. A
+  # merge writes some fifty documents, 137 kB, into a new segment.
+  elasticsearch.index.operations.merge.current: {model: level, base: 0.02, per: calls, load: 1, noise: 0.5, attrs: {aggregation: [total]}}
+  elasticsearch.index.operations.merge.docs_count: {model: rate, base: 0.34, per: calls, load: 1, noise: 0.3, each: 51, sigma: 0.3, attrs: {aggregation: [total]}}
+  elasticsearch.index.operations.merge.size:
+    model: rate
+    base: 0.34
+    per: calls
+    load: 1
+    noise: 0.3
+    each: 137k
+    sigma: 0.35
+    twin: elasticsearch.index.operations.merge.docs_count
+    attrs: {aggregation: [total]}
+  # What was indexed since each shard's last flush: half a minute's worth, at
+  # 2.9 kB an operation.
+  elasticsearch.index.translog.size: {model: level, base: 340k, per: calls, load: 1, noise: 0.4, min: 330, attrs: {aggregation: [total]}}
+  # The receiver declares the translog's operations a sum that only goes up,
+  # and reports Elasticsearch's own figure under it: what is in the translog
+  # now, which falls at every flush (`not_monotonic`).
+  elasticsearch.index.translog.operations:
+    model: level
+    not_monotonic: true
+    base: 117
+    per: calls
+    load: 1
+    noise: 0.4
+    twin: elasticsearch.index.translog.size
+    attrs: {aggregation: [total]}
+  elasticsearch.index.cache.memory.usage:
+    model: level
+    base: 84343296           # three times a node's
+    load: 0.15
+    noise: 0.01
+    weights: {cache_name: {query: 1, fielddata: 0.22}, aggregation: {total: 1, primary_shards: 0.5}}
+  elasticsearch.index.cache.size:
+    model: level
+    base: 1840
+    load: 0.15
+    noise: 0.03
+    weights: {aggregation: {total: 1, primary_shards: 0.5}}
+  elasticsearch.index.cache.evictions:
+    model: rate
+    base: 0.024
+    per: calls
+    load: 1
+    noise: 0.3
+    attrs: {cache_name: [query]}
+    weights: {aggregation: {total: 1, primary_shards: 0.5}}
+
+  # ---- per node: what it holds
+  elasticsearch.node.documents:
+    model: level
+    base: 2412386
+    spread: 0.001
+    load: 0
+    noise: 0
+    growth: 0.001
+    weights: {state: {active: 1, deleted: 0.069}}
+  # Nothing is partially mounted, so the data set is what is on disk.
+  elasticsearch.node.shards.size: {model: level, base: 6412384716, load: 0, noise: 0.0005, growth: 0.001}
+  elasticsearch.node.shards.data_set.size: {model: level, base: 6412384716, load: 0, noise: 0.0005, growth: 0.001, twin: elasticsearch.node.shards.size}
+  elasticsearch.node.shards.reserved.size: {model: constant, value: 0}
+  # An XFS volume: nothing is held back for root, so available equals free.
+  elasticsearch.node.fs.disk.total: {model: constant, value: 32145145856}
+  elasticsearch.node.fs.disk.free: {model: level, base: 25.4G, load: 0, noise: 0.00015, growth: -0.00025}
+  elasticsearch.node.fs.disk.available: {model: level, base: 25.4G, load: 0, noise: 0.00015, growth: -0.00025, twin: elasticsearch.node.fs.disk.free}
+  # Cumulative, in KiB: translog, flushed segments and merges going out, the
+  # little the page cache does not already hold coming in.
+  elasticsearch.node.disk.io.write: {model: rate, base: 80, per: calls, load: 0.7, noise: 0.1}
+  elasticsearch.node.disk.io.read: {model: rate, base: 22, per: calls, load: 0.7, noise: 0.2}
+  elasticsearch.node.open_files: {model: level, base: 412, spread: 0.04, load: 0.1, noise: 0.03}
+  elasticsearch.node.segments.memory:
+    model: level
+    base: 1.73M
+    load: 0.5
+    noise: 0.2
+    weights: {object: {term: 0, doc_value: 0, index_writer: 1, fixed_bit_set: 0}}
+  elasticsearch.node.translog.size: {model: level, base: 340k, per: calls, load: 1, noise: 0.4, min: 110}
+  elasticsearch.node.translog.uncommitted.size: {model: level, base: 340k, per: calls, load: 1, noise: 0.4, min: 110, twin: elasticsearch.node.translog.size}
+  # (A reading under a counter's declaration: see elasticsearch.index.translog.operations.)
+  elasticsearch.node.translog.operations: {model: level, not_monotonic: true, base: 117, per: calls, load: 1, noise: 0.4, twin: elasticsearch.node.translog.size}
+
+  # ---- per node: operations (each node does a third of the index's)
+  elasticsearch.node.operations.completed:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.05
+    weights:
+      operation: {index: 3.9, delete: 0.05, get: 0.6, query: 3, fetch: 2.85, scroll: 0, suggest: 0, merge: 0.34, refresh: 2.9, flush: 0.12, warmer: 2.8}
+  elasticsearch.node.operations.time:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.05
+    twin: elasticsearch.node.operations.completed
+    each: 1
+    sigma: 0.5
+    weights:
+      operation: {index: 3.9, delete: 0.05, get: 0.6, query: 3, fetch: 2.85, scroll: 0, suggest: 0, merge: 0.34, refresh: 2.9, flush: 0.12, warmer: 2.8}
+    cases:
+      - {when: {operation: query}, each: 3.2, role: latency}
+      - {when: {operation: fetch}, each: 0.8, role: latency}
+      - {when: {operation: index}, each: 0.9, role: latency}
+      - {when: {operation: get}, each: 0.12, role: latency}
+      - {when: {operation: delete}, each: 0.25, sigma: 0.3}
+      - {when: {operation: merge}, each: 44, sigma: 0.3}
+      - {when: {operation: refresh}, each: 4.5}
+      - {when: {operation: flush}, each: 28, sigma: 0.3}
+      - {when: {operation: warmer}, each: 0.15}
+  # The receiver reports only the queries in flight: hardly ever one at the
+  # moment of a scrape, and one on nearly every busy search thread of a
+  # saturated node (thread_pool.threads below).
+  elasticsearch.node.operations.current: {model: level, base: 0.014, load: 1, noise: 0.5, role: saturation, surge: 6, max: 7, attrs: {operation: [query]}}
+  elasticsearch.node.operations.get.completed: {model: rate, base: 0.6, per: calls, load: 1, noise: 0.05, weights: {result: {hit: 0.97, miss: 0.03}}}
+  elasticsearch.node.operations.get.time:
+    model: rate
+    base: 0.6
+    per: calls
+    load: 1
+    noise: 0.05
+    role: latency
+    twin: elasticsearch.node.operations.get.completed
+    each: 0.12
+    sigma: 0.5
+    weights: {result: {hit: 0.97, miss: 0.03}}
+    cases:
+      - {when: {result: miss}, each: 0.08, role: none}     # too few for a slow-down to show
+
+  # ---- per node: caches
+  # The receiver reports the query cache's memory twice: as cache.size and as
+  # cache.memory.usage{cache_name=query}.
+  elasticsearch.node.cache.memory.usage:
+    entity: cache
+    model: level
+    base: 28114432
+    load: 0.15
+    noise: 0.015
+    weights: {cache_name: {query: 1, fielddata: 0.22}}
+  elasticsearch.node.cache.size:
+    entity: cache
+    model: level
+    base: 28114432
+    load: 0.15
+    noise: 0.015
+    twin: elasticsearch.node.cache.memory.usage
+  # Cumulative lookups of filters in the query cache: 40 a search.
+  elasticsearch.node.cache.count: {model: rate, base: 40, per: calls, load: 1, noise: 0.05, weights: {type: {hit: 0.8, miss: 0.2}}}
+  elasticsearch.node.cache.evictions:
+    model: rate
+    base: 0.024
+    per: calls
+    load: 1
+    noise: 0.3
+    weights: {cache_name: {query: 1, fielddata: 0}}
+
+  # ---- per node: thread pools
+  # Pool sizes for 4 processors; a thread is seldom busy at the moment of a
+  # scrape. Searches are what the services send, so it is the search pool an
+  # incident fills: its threads, then its queue of a thousand.
+  elasticsearch.node.thread_pool.threads:
+    model: share
+    by: state
+    total: 1
+    shares: {active: 0.06}
+    slack: idle
+    load: 1
+    noise: 0.9
+    weights: {thread_pool_name: {search: 7, write: 4, get: 7, generic: 9, management: 3, refresh: 2, flush: 2, warmer: 2}}
+    cases:
+      - when: {thread_pool_name: search}
+        role: saturation
+  elasticsearch.node.thread_pool.tasks.queued:
+    model: level
+    base: 0.15
+    load: 1
+    noise: 0.8
+    role: saturation
+    weights: {thread_pool_name: {search: 1, write: 0.5, get: 0.1, generic: 0.2, management: 0.1, refresh: 0, flush: 0, warmer: 0}}
+    cases:
+      - when: {thread_pool_name: search}
+        model: ratio
+        base: 0.15
+        max: 1000
+        noise: 0.15
+  # Tasks per search. The generic and management pools also have work of
+  # their own, whatever the traffic: cluster state, statistics, housekeeping.
+  # Nothing is rejected until searches fail: a search that is turned away has
+  # lost all three shards on both their copies, six rejected tasks.
+  elasticsearch.node.thread_pool.tasks.finished:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.05
+    weights:
+      thread_pool_name: {search: 5.85, write: 4.2, get: 0.6, generic: 14, management: 4.4, refresh: 2.9, flush: 0.2, warmer: 2.8}
+      state: {completed: 1, rejected: 0}
+    cases:
+      - when: {thread_pool_name: generic, state: completed}
+        base: 3
+        plus: 3
+      - when: {thread_pool_name: management, state: completed}
+        base: 0.8
+        plus: 1
+      - when: {thread_pool_name: search, state: rejected}
+        base: 0
+        surge: 6
+        role: errors
+
+  # ---- per node: circuit breakers and indexing pressure, sized by the heap
+  # The limits are 95, 60, 40, 100, 50 and 50 per cent of 4 GiB.
+  elasticsearch.breaker.memory.limit:
+    model: constant
+    value: 1
+    attrs: {name: [parent, request, fielddata, inflight_requests, model_inference, eql_sequence]}
+    weights: {name: {parent: 4080218931, request: 2576980377, fielddata: 1717986918, inflight_requests: 4294967296, model_inference: 2147483648, eql_sequence: 2147483648}}
+  # The parent breaker measures the heap in use: the same number as
+  # jvm.memory.heap.used, point for point. The others estimate what they
+  # guard: the fielddata cache, the requests on the wire, and the arrays of
+  # searches in flight, which are only there in numbers when searches pile up.
+  elasticsearch.breaker.memory.estimated:
+    model: level
+    base: 0
+    load: 0
+    noise: 0
+    twin: jvm.memory.heap.used
+    attrs: {name: [parent, request, fielddata, inflight_requests, model_inference, eql_sequence]}
+    cases:
+      - when: {name: parent}
+        model: ratio
+        base: 2233382994
+        max: 4294967296
+        min: 858993459
+        load: 0.2
+        noise: 0.08933
+        role: saturation
+      - when: {name: fielddata}
+        base: 6185175
+        noise: 0.015
+      - when: {name: inflight_requests}
+        base: 3520
+        load: 1
+        noise: 0.5
+        role: latency
+      - when: {name: request}
+        model: ratio
+        max: 96M
+        noise: 0.1
+        role: saturation
+  # A request is only turned away for memory when the heap is nearly full.
+  elasticsearch.breaker.tripped:
+    model: rate
+    base: 0
+    load: 0
+    role: saturation
+    attrs: {name: [parent, request, fielddata, inflight_requests, model_inference, eql_sequence]}
+    cases:
+      - when: {name: parent}
+        surge: 0.04
+  # A tenth of the heap. The catalogue sync is far too small to come near it:
+  # no bulk request is ever rejected for it, saturated or not.
+  elasticsearch.indexing_pressure.memory.limit: {model: constant, value: 429496729}
+  elasticsearch.memory.indexing_pressure:
+    model: level
+    base: 4000
+    per: calls
+    load: 1
+    noise: 0.9
+    role: saturation
+    weights: {stage: {coordinating: 1, primary: 1, replica: 0.9}}
+  elasticsearch.indexing_pressure.memory.total.primary_rejections: {model: constant, value: 0}
+  elasticsearch.indexing_pressure.memory.total.replica_rejections: {model: constant, value: 0}
+
+  # ---- per node: HTTP, transport, ingest, scripts
+  # Slow answers keep more of the services' connections busy at once.
+  elasticsearch.node.http.connections: {model: level, base: 6, spread: 0.1, load: 0.3, noise: 0.08, min: 2, role: latency}
+  # 13 transport connections from each of the two other nodes.
+  elasticsearch.node.cluster.connections: {model: constant, value: 26}
+  # Shard requests and replication per search, and the nodes' own checks and
+  # statistics besides.
+  elasticsearch.node.cluster.io:
+    model: rate
+    base: 25k
+    per: calls
+    plus: 1500
+    load: 0.8
+    noise: 0.05
+    weights: {direction: {received: 1, sent: 1}}
+  # The index's default pipeline sees every document once, on the node that
+  # takes the bulk request: 1.95 documents a search, of which one in 2400
+  # fails (a bad document, whatever state the cluster is in). The bases are
+  # twice that, because a node's two pipelines halve its searches between
+  # them. A node's totals are its pipelines' added up, which here is the one
+  # pipeline's figure again.
+  elasticsearch.node.pipeline.ingest.documents.preprocessed:
+    entity: pipeline
+    model: rate
+    base: 3.9
+    per: calls
+    load: 1
+    noise: 0.05
+    weights: {name: {products-normalize: 1, "logs@default-pipeline": 0}}
+  elasticsearch.node.ingest.documents:
+    entity: pipeline
+    model: rate
+    base: 3.9
+    per: calls
+    load: 1
+    noise: 0.05
+    twin: elasticsearch.node.pipeline.ingest.documents.preprocessed
+  elasticsearch.node.pipeline.ingest.operations.failed:
+    entity: pipeline
+    model: rate
+    base: 0.0016
+    per: calls
+    load: 1
+    weights: {name: {products-normalize: 1, "logs@default-pipeline": 0}}
+  elasticsearch.node.ingest.operations.failed:
+    entity: pipeline
+    model: rate
+    base: 0.0016
+    per: calls
+    load: 1
+    twin: elasticsearch.node.pipeline.ingest.operations.failed
+  elasticsearch.node.pipeline.ingest.documents.current: {entity: pipeline, model: constant, value: 0}
+  elasticsearch.node.ingest.documents.current: {entity: pipeline, model: constant, value: 0}
+  elasticsearch.node.script.compilations: {model: constant, value: 23, spread: 0.15}
+  elasticsearch.node.script.cache_evictions: {model: constant, value: 0}
+  elasticsearch.node.script.compilation_limit_triggered: {model: constant, value: 0}
+
+  # ---- per node: operating system and process
+  # The process's share of the machine and the machine's own figure move
+  # together, and the load averages follow the same ups and downs: about one
+  # runnable thread at rest, and three per CPU at the most. cpu.time is the
+  # process's share of 4 CPUs in ms. It is a counter, and a counter cannot
+  # follow a ratio: when a node is saturated the usage goes to 97% whatever
+  # the traffic, and a rate is multiplied. The surge and the ceiling keep the
+  # two within about a tenth of each other on a node that is hard pressed.
+  elasticsearch.os.cpu.usage: {model: ratio, base: 22, max: 100, load: 0.6, noise: 0.25, role: saturation}
+  elasticsearch.process.cpu.usage: {model: ratio, base: 0.194, load: 0.6, noise: 0.25, role: saturation, twin: elasticsearch.os.cpu.usage}
+  elasticsearch.process.cpu.time: {model: rate, base: 776, load: 0.6, noise: 0.05, role: saturation, surge: 650, max: 3420}
+  elasticsearch.os.cpu.load_avg.1m: {model: ratio, base: 0.95, max: 12, load: 0.6, noise: 0.25, role: saturation, twin: elasticsearch.os.cpu.usage}
+  elasticsearch.os.cpu.load_avg.5m: {model: ratio, base: 0.93, max: 12, load: 0.6, noise: 0.1, role: saturation, twin: elasticsearch.os.cpu.usage}
+  elasticsearch.os.cpu.load_avg.15m: {model: ratio, base: 0.92, max: 12, load: 0.6, noise: 0.04, role: saturation, twin: elasticsearch.os.cpu.usage}
+  # The page cache fills whatever the heap leaves.
+  elasticsearch.os.memory:
+    model: share
+    by: state
+    total: 8Gi
+    shares: {used: 0.962}
+    slack: free
+    load: 0
+    noise: 0.004
+  elasticsearch.process.memory.virtual: {model: level, base: 17.3G, spread: 0.02, load: 0, noise: 0.002}
+
+  # ---- per node: JVM
+  jvm.memory.heap.max: {model: constant, value: 4Gi}
+  jvm.memory.heap.committed: {model: constant, value: 4Gi}
+  # Used and utilization are one number in two units.
+  jvm.memory.heap.used: {model: ratio, base: 2233382994, max: 4294967296, min: 858993459, load: 0.2, noise: 0.08933, role: saturation}
+  jvm.memory.heap.utilization: {model: ratio, base: 0.52, min: 0.2, load: 0.2, noise: 0.08933, role: saturation, twin: jvm.memory.heap.used}
+  jvm.memory.nonheap.committed: {model: level, base: 236978176, spread: 0.02, load: 0, noise: 0.004}
+  jvm.memory.nonheap.used: {model: level, base: 224559104, spread: 0.02, load: 0, noise: 0.004, twin: jvm.memory.nonheap.committed}
+  # The three pools are the heap in use, and add up to it at every scrape:
+  # their bases add up to its base, their maxima to its maximum, and their
+  # swings (the old generation hardly moves, Eden fills and empties) to its
+  # swing. The rule is the survivor space; the cases are the other two.
+  jvm.memory.pool.used:
+    model: ratio
+    base: 43M
+    max: 100M
+    load: 0.2
+    noise: 0.1
+    role: saturation
+    twin: jvm.memory.heap.used
+    attrs: {name: [young, survivor, old]}
+    cases:
+      - when: {name: young}
+        base: 350M
+        max: 850M
+        noise: 0.4
+      - when: {name: old}
+        base: 1840382994
+        max: 3344967296
+        noise: 0.03
+  # G1 gives only the old generation a maximum.
+  jvm.memory.pool.max:
+    model: constant
+    value: 4Gi
+    attrs: {name: [young, survivor, old]}
+    weights: {name: {young: 0, survivor: 0, old: 1}}
+  # A young collection of 14 ms every half minute, and more of them under
+  # pressure. A full collection, close on two seconds, is what a heap that
+  # stays full comes to: none otherwise.
+  jvm.gc.collections.count:
+    model: rate
+    base: 0.035
+    load: 0.6
+    noise: 0.1
+    role: saturation
+    attrs: {name: [young, old]}
+    weights: {name: {young: 1, old: 0}}
+    cases:
+      - when: {name: old}
+        base: 0
+        surge: 0.01
+  jvm.gc.collections.elapsed:
+    model: rate
+    base: 0.035
+    load: 0.6
+    noise: 0.1
+    role: saturation
+    twin: jvm.gc.collections.count
+    each: 14
+    sigma: 0.3
+    attrs: {name: [young, old]}
+    weights: {name: {young: 1, old: 0}}
+    cases:
+      - when: {name: old}
+        base: 0
+        surge: 0.01
+        each: 1800
+        sigma: 0.25
+  jvm.classes.loaded: {model: constant, value: 31480, spread: 0.003}
+  jvm.threads.count: {model: level, base: 118, spread: 0.03, load: 0.1, noise: 0.02}
+
+
+# The lines the nodes write into the files that log4j2.properties and
+# jvm.options name. Each is in the log of the node that writes it (`resource:
+# entity`): the master's lines are in es-node-0's.
+logs:
+  # ---- gc.log (-Xlog:gc*,gc+age=trace,safepoint with utctime, pid, level and
+  # tags): the line that sums up each young collection, the busiest log a node
+  # has. These are the collections jvm.gc.collections.count counts, numbered
+  # on from where three weeks of them had got to.
+  - rate: 0.035
+    load: 0.6
+    role: saturation
+    severity: info
+    entity: node
+    resource: entity
+    body: "[{time:date}T{time:clock}+0000][{es.pid}][info ][gc          ] GC({seq:{es.gc}}) Pause Young ({pick:Normal|Normal|Normal|Normal|Normal|Normal|Normal|Normal|Normal|Normal|Normal|Normal|Normal|Normal|Normal|Normal|Concurrent Start|Prepare Mixed|Mixed|Mixed}) (G1 Evacuation Pause) {int:2440:2760}M->{int:1845:1925}M(4096M) {lognorm:13:0.3:3}ms"
+    attrs: {log.file.name: gc.log}
+
+  # ---- the server log: what a healthy cluster says
+  # Snapshots to the repository s3-backups, about one an hour.
+  - rate: 0.000278
+    load: 0
+    severity: info
+    entity: master
+    resource: entity
+    body: "[{time:date}T{time:hms},{time:ms}][INFO ][o.e.s.SnapshotsService   ] [{elasticsearch.node.name}] snapshot [s3-backups:catalogue-snap-{time:year}.{time:month}.{time:day}-{hex:22}/{hex:5}Q{hex:4}T{hex:6}Kw{hex:2}A] completed with state [SUCCESS]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+  # A document brings a field the mapping does not have yet.
+  - rate: 0.00003
+    load: 0
+    severity: info
+    entity: master
+    resource: entity
+    from_topology: {index: collection}
+    rows:
+      - {index: products-v7}
+    body: "[{time:date}T{time:hms},{time:ms}][INFO ][o.e.c.m.MetadataMappingService] [{elasticsearch.node.name}] [{index}/pQ2x8hXCT5K0V0b1dJ7nPw] update_mapping [_doc]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+  # The cluster still has the log4j2.properties it had before 8.0, with
+  # `logger.action.level = debug`: failed bulk items and failed searches, which
+  # 8.x logs at DEBUG, are therefore in the server log. This one is a document
+  # of the catalogue sync whose price is not a number.
+  - rate: 0.0003
+    per: calls
+    severity: debug
+    entity: shard
+    resource: entity
+    rows:
+      - {name: Trail Running Shoe, brand: Northwind}
+      - {name: Merino Crew Sock, brand: Alder & Pine}
+      - {name: Insulated Bottle 750ml, brand: Kettlebrook}
+      - {name: Packable Rain Jacket, brand: Northwind}
+      - {name: Canvas Tote Bag, brand: Farrow}
+      - {name: Enamel Camp Mug, brand: Kettlebrook}
+    body: "[{time:date}T{time:hms},{time:ms}][DEBUG][o.e.a.b.TransportShardBulkAction] [{es.node}] [{es.index}][{es.shard}] failed to execute bulk item (index) index {[{es.index}][SKU-{sku=int:100000:999999}], source[{\"sku\":\"SKU-{sku}\",\"name\":\"{name}\",\"brand\":\"{brand}\",\"price\":\"{bad=pick:N/A|TBD|12,99|n/a}\",\"currency\":\"EUR\",\"in_stock\":{pick:true|true|false},\"updated_at\":\"{time:-30:iso}\"}]}\n\
+      org.elasticsearch.index.mapper.DocumentParsingException: [1:{int:96:131}] failed to parse field [price] of type [float] in document with id 'SKU-{sku}'. Preview of field's value: '{bad}'\n\
+      \tat org.elasticsearch.index.mapper.FieldMapper.rethrowAsDocumentParsingException(FieldMapper.java:241) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.FieldMapper.parse(FieldMapper.java:194) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.DocumentParser.parseValue(DocumentParser.java:802) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.DocumentParser.innerParseObject(DocumentParser.java:428) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.DocumentParser.parseObjectOrNested(DocumentParser.java:388) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.DocumentParser.internalParseDocument(DocumentParser.java:136) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.DocumentParser.parseDocument(DocumentParser.java:91) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.DocumentMapper.parse(DocumentMapper.java:112) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.shard.IndexShard.prepareIndex(IndexShard.java:1085) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.shard.IndexShard.applyIndexOperation(IndexShard.java:1024) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.shard.IndexShard.applyIndexOperationOnPrimary(IndexShard.java:964) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.action.bulk.TransportShardBulkAction.executeBulkItemRequest(TransportShardBulkAction.java:382) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.action.bulk.TransportShardBulkAction$2.doRun(TransportShardBulkAction.java:240) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.common.util.concurrent.AbstractRunnable.run(AbstractRunnable.java:27) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.action.bulk.TransportShardBulkAction.performOnPrimary(TransportShardBulkAction.java:306) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.action.bulk.TransportShardBulkAction.dispatchedShardOperationOnPrimary(TransportShardBulkAction.java:156) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.action.bulk.TransportShardBulkAction.dispatchedShardOperationOnPrimary(TransportShardBulkAction.java:83) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.action.support.replication.TransportWriteAction$1.doRun(TransportWriteAction.java:220) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.common.util.concurrent.ThreadContext$ContextPreservingAbstractRunnable.doRun(ThreadContext.java:1023) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.common.util.concurrent.AbstractRunnable.run(AbstractRunnable.java:27) ~[elasticsearch-{version}.jar:?]\n\
+      \tat java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1095) ~[?:?]\n\
+      \tat java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:619) ~[?:?]\n\
+      \tat java.lang.Thread.run(Thread.java:1447) ~[?:?]\n\
+      Caused by: java.lang.NumberFormatException: For input string: \"{bad}\"\n\
+      \tat jdk.internal.math.FloatingDecimal.readJavaFormatString(FloatingDecimal.java:2054) ~[?:?]\n\
+      \tat jdk.internal.math.FloatingDecimal.parseFloat(FloatingDecimal.java:122) ~[?:?]\n\
+      \tat java.lang.Float.parseFloat(Float.java:556) ~[?:?]\n\
+      \tat org.elasticsearch.xcontent.support.AbstractXContentParser.floatValue(AbstractXContentParser.java:211) ~[elasticsearch-x-content-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.NumberFieldMapper$NumberType$2.parse(NumberFieldMapper.java:604) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.NumberFieldMapper$NumberType$2.parse(NumberFieldMapper.java:581) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.NumberFieldMapper.value(NumberFieldMapper.java:2001) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.NumberFieldMapper.parseCreateField(NumberFieldMapper.java:1974) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.index.mapper.FieldMapper.parse(FieldMapper.java:192) ~[elasticsearch-{version}.jar:?]\n\
+      \t... 21 more"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+
+  # ---- the server log: a heap that stays full. None of this is written
+  # while the cluster is well. JvmGcMonitorService looks every second and
+  # warns when more than half the time since it last looked went on
+  # collecting: once for every full collection, the ones
+  # jvm.gc.collections.count{name=old} counts.
+  - rate: 0
+    surge: 0.01
+    role: saturation
+    severity: warn
+    entity: node
+    resource: entity
+    rows:
+      - {spent: "1.{int:3:9}s", last: "{pick:2s|2.1s|2.2s|2.3s}"}
+      - {spent: "1.{int:3:9}s", last: "{pick:2s|2.1s|2.2s|2.3s}"}
+      - {spent: "1.{int:3:9}s", last: "{pick:2s|2.1s|2.2s|2.3s}"}
+      - {spent: "{pick:2s|2.1s|2.2s|2.3s}", last: "2.{int:5:8}s"}
+    body: "[{time:date}T{time:hms},{time:ms}][WARN ][o.e.m.j.JvmGcMonitorService] [{es.node}] [gc][{seq:{es.tick}}] overhead, spent [{spent}] collecting in the last [{last}]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+  # The heap in use passes the parent breaker's limit and the breaker asks
+  # for a collection. If that brings it back down no request fails; if not,
+  # the request that was being checked is the next one turned away
+  # (elasticsearch.breaker.tripped).
+  - rate: 0
+    surge: 0.02
+    role: saturation
+    severity: info
+    entity: node
+    resource: entity
+    body: "[{time:date}T{time:hms},{time:ms}][INFO ][o.e.i.b.HierarchyCircuitBreakerService] [{es.node}] GC did bring memory usage down, before [{int:4081000000:4190000000}], after [{int:1900000000:3100000000}], allocations [{int:1:6}], duration [{int:9:58}]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+  - rate: 0
+    surge: 0.012
+    role: saturation
+    severity: info
+    entity: node
+    resource: entity
+    body: "[{time:date}T{time:hms},{time:ms}][INFO ][o.e.i.b.HierarchyCircuitBreakerService] [{es.node}] GC did not bring memory usage down, before [{int:4081000000:4129999999}], after [{int:4130000000:4199999999}], allocations [{int:1:6}], duration [{int:9:58}]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+
+  # ---- the server log: slow requests
+  # Only when the cluster is slow. X-Opaque-Id is the calling service, as in
+  # the slow logs below, and the remote address one of its pods.
+  - rate: 0
+    surge: 0.01
+    per: calls
+    role: latency
+    severity: warn
+    entity: node
+    resource: entity
+    from_topology: {index: collection, client: client, remote: client_address}
+    rows:
+      - {index: products-v7, client: search-service, remote: 10.0.31.12}
+    body: "[{time:date}T{time:hms},{time:ms}][WARN ][o.e.h.AbstractHttpServerTransport] [{es.node}] handling request [{client}][POST][/{index}/_search][Netty4HttpChannel{localAddress=/{es.ip}:9200, remoteAddress=/{remote}:{int:32768:60999}}] took [{int:5004:9800}ms] which is above the warn threshold of [5000ms]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+
+  # ---- the server log: failed searches
+  # None while the cluster is well. A search thread pool with a full queue
+  # turns shard requests away, and a search that loses every shard on both
+  # its copies is answered with a 429. Logged at DEBUG by the node that
+  # coordinates the search (see logger.action above): once per shard copy,
+  # which are the tasks thread_pool.tasks.finished counts as rejected, then
+  # once for the search, which is the failed call in the services' traces.
+  - rate: 0
+    surge: 6
+    per: calls
+    role: errors
+    severity: debug
+    entity: node
+    resource: entity
+    from_topology: {index: collection, source: statement}
+    rows:
+      - {index: products-v7, source: '{"query":{"multi_match":{"query":"?","fields":["name^3","description","brand"]}},"size":"?"}'}
+    body: "[{time:date}T{time:hms},{time:ms}][DEBUG][o.e.a.s.TransportSearchAction] [{es.node}] [{es.peer.id}][{index}][{es.shard}]: Failed to execute [SearchRequest{searchType=QUERY_THEN_FETCH, indices=[{index}], indicesOptions=IndicesOptions[ignore_unavailable=false, allow_no_indices=true, expand_wildcards_open=true, expand_wildcards_closed=false, expand_wildcards_hidden=false, allow_aliases_to_multiple_indices=true, forbid_closed_indices=true, ignore_aliases=false, ignore_throttled=true], routing='null', preference='null', requestCache=null, scroll=null, maxConcurrentShardRequests=0, batchedReduceSize=512, preFilterShardSize=null, allowPartialSearchResults=true, localClusterAlias=null, getOrCreateAbsoluteStartMillis=-1, ccsMinimizeRoundtrips=true, source={source}}] lastShard [{pick:true|false}]\n\
+      org.elasticsearch.transport.RemoteTransportException: [{es.peer}][{es.peer.ip}:9300][indices:data/read/search[phase/query]]\n\
+      Caused by: org.elasticsearch.common.util.concurrent.EsRejectedExecutionException: rejected execution of TimedRunnable{original=ActionRunnable#wrap[org.elasticsearch.search.SearchService$$Lambda/0x000078e5c4a81c18@{hex:8}], creationTimeNanos={int:1640000:1990000}{int:100000000:999999999}, startTimeNanos=0, finishTimeNanos=-1, failedOrRejected=false} on TaskExecutionTimeTrackingEsThreadPoolExecutor[name = {es.peer}/search, queue capacity = 1000, task execution EWMA = {int:18:95}.{int:1:9}ms, total task execution time = 2.{int:1:9}h, org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor@{hex:8}[Running, pool size = 7, active threads = 7, queued tasks = 1000, completed tasks = {int:2600000:3200000}]]\n\
+      \tat org.elasticsearch.common.util.concurrent.EsRejectedExecutionHandler.newRejectedException(EsRejectedExecutionHandler.java:40) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.common.util.concurrent.EsAbortPolicy.rejectedExecution(EsAbortPolicy.java:34) ~[elasticsearch-{version}.jar:?]\n\
+      \tat java.util.concurrent.ThreadPoolExecutor.reject(ThreadPoolExecutor.java:841) ~[?:?]\n\
+      \tat java.util.concurrent.ThreadPoolExecutor.execute(ThreadPoolExecutor.java:1376) ~[?:?]\n\
+      \tat org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor.execute(EsThreadPoolExecutor.java:72) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.search.SearchService.runAsync(SearchService.java:711) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.search.SearchService.executeQueryPhase(SearchService.java:689) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.action.search.SearchTransportService.lambda$registerRequestHandler$13(SearchTransportService.java:482) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.RequestHandlerRegistry.processMessageReceived(RequestHandlerRegistry.java:76) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundHandler.handleRequest(InboundHandler.java:288) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundHandler.messageReceived(InboundHandler.java:121) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundHandler.inboundMessage(InboundHandler.java:96) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.TcpTransport.inboundMessage(TcpTransport.java:821) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.forwardFragments(InboundPipeline.java:124) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.doHandleBytes(InboundPipeline.java:96) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.handleBytes(InboundPipeline.java:61) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.netty4.Netty4MessageInboundHandler.channelRead(Netty4MessageInboundHandler.java:48) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:444) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.fireChannelRead(AbstractChannelHandlerContext.java:412) ~[?:?]\n\
+      \tat io.netty.handler.logging.LoggingHandler.channelRead(LoggingHandler.java:280) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:442) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.fireChannelRead(AbstractChannelHandlerContext.java:412) ~[?:?]\n\
+      \tat io.netty.channel.DefaultChannelPipeline$HeadContext.channelRead(DefaultChannelPipeline.java:1357) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:440) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.DefaultChannelPipeline.fireChannelRead(DefaultChannelPipeline.java:868) ~[?:?]\n\
+      \tat io.netty.channel.nio.AbstractNioByteChannel$NioByteUnsafe.read(AbstractNioByteChannel.java:166) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKey(NioEventLoop.java:788) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKeysPlain(NioEventLoop.java:689) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKeys(NioEventLoop.java:652) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.run(NioEventLoop.java:562) ~[?:?]\n\
+      \tat io.netty.util.concurrent.SingleThreadEventExecutor$4.run(SingleThreadEventExecutor.java:997) ~[?:?]\n\
+      \tat io.netty.util.internal.ThreadExecutorMap$2.run(ThreadExecutorMap.java:74) ~[?:?]\n\
+      \tat java.lang.Thread.run(Thread.java:1447) ~[?:?]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+  - rate: 0
+    surge: 1
+    per: calls
+    role: errors
+    severity: debug
+    entity: node
+    resource: entity
+    body: "[{time:date}T{time:hms},{time:ms}][DEBUG][o.e.a.s.TransportSearchAction] [{es.node}] All shards failed for phase: [query]\n\
+      org.elasticsearch.common.util.concurrent.EsRejectedExecutionException: rejected execution of TimedRunnable{original=ActionRunnable#wrap[org.elasticsearch.search.SearchService$$Lambda/0x000078e5c4a81c18@{hex:8}], creationTimeNanos={int:1640000:1990000}{int:100000000:999999999}, startTimeNanos=0, finishTimeNanos=-1, failedOrRejected=false} on TaskExecutionTimeTrackingEsThreadPoolExecutor[name = {es.peer}/search, queue capacity = 1000, task execution EWMA = {int:18:95}.{int:1:9}ms, total task execution time = 2.{int:1:9}h, org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor@{hex:8}[Running, pool size = 7, active threads = 7, queued tasks = 1000, completed tasks = {int:2600000:3200000}]]\n\
+      \tat org.elasticsearch.common.util.concurrent.EsRejectedExecutionHandler.newRejectedException(EsRejectedExecutionHandler.java:40) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.common.util.concurrent.EsAbortPolicy.rejectedExecution(EsAbortPolicy.java:34) ~[elasticsearch-{version}.jar:?]\n\
+      \tat java.util.concurrent.ThreadPoolExecutor.reject(ThreadPoolExecutor.java:841) ~[?:?]\n\
+      \tat java.util.concurrent.ThreadPoolExecutor.execute(ThreadPoolExecutor.java:1376) ~[?:?]\n\
+      \tat org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor.execute(EsThreadPoolExecutor.java:72) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.search.SearchService.runAsync(SearchService.java:711) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.search.SearchService.executeQueryPhase(SearchService.java:689) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.action.search.SearchTransportService.lambda$registerRequestHandler$13(SearchTransportService.java:482) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.RequestHandlerRegistry.processMessageReceived(RequestHandlerRegistry.java:76) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundHandler.handleRequest(InboundHandler.java:288) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundHandler.messageReceived(InboundHandler.java:121) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundHandler.inboundMessage(InboundHandler.java:96) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.TcpTransport.inboundMessage(TcpTransport.java:821) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.forwardFragments(InboundPipeline.java:124) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.doHandleBytes(InboundPipeline.java:96) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.handleBytes(InboundPipeline.java:61) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.netty4.Netty4MessageInboundHandler.channelRead(Netty4MessageInboundHandler.java:48) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:444) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.fireChannelRead(AbstractChannelHandlerContext.java:412) ~[?:?]\n\
+      \tat io.netty.handler.logging.LoggingHandler.channelRead(LoggingHandler.java:280) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:442) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.fireChannelRead(AbstractChannelHandlerContext.java:412) ~[?:?]\n\
+      \tat io.netty.channel.DefaultChannelPipeline$HeadContext.channelRead(DefaultChannelPipeline.java:1357) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:440) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.DefaultChannelPipeline.fireChannelRead(DefaultChannelPipeline.java:868) ~[?:?]\n\
+      \tat io.netty.channel.nio.AbstractNioByteChannel$NioByteUnsafe.read(AbstractNioByteChannel.java:166) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKey(NioEventLoop.java:788) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKeysPlain(NioEventLoop.java:689) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKeys(NioEventLoop.java:652) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.run(NioEventLoop.java:562) ~[?:?]\n\
+      \tat io.netty.util.concurrent.SingleThreadEventExecutor$4.run(SingleThreadEventExecutor.java:997) ~[?:?]\n\
+      \tat io.netty.util.internal.ThreadExecutorMap$2.run(ThreadExecutorMap.java:74) ~[?:?]\n\
+      \tat java.lang.Thread.run(Thread.java:1447) ~[?:?]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+  # A node whose heap is at the parent breaker's limit turns away what the
+  # others send it. A shard request that is refused goes to the shard's other
+  # copy, so the search itself need not fail...
+  - rate: 0
+    surge: 0.02
+    role: saturation
+    severity: debug
+    entity: node
+    resource: entity
+    from_topology: {index: collection, source: statement}
+    rows:
+      - {index: products-v7, source: '{"query":{"multi_match":{"query":"?","fields":["name^3","description","brand"]}},"size":"?"}'}
+    body: "[{time:date}T{time:hms},{time:ms}][DEBUG][o.e.a.s.TransportSearchAction] [{es.node}] [{es.peer.id}][{index}][{es.shard}]: Failed to execute [SearchRequest{searchType=QUERY_THEN_FETCH, indices=[{index}], indicesOptions=IndicesOptions[ignore_unavailable=false, allow_no_indices=true, expand_wildcards_open=true, expand_wildcards_closed=false, expand_wildcards_hidden=false, allow_aliases_to_multiple_indices=true, forbid_closed_indices=true, ignore_aliases=false, ignore_throttled=true], routing='null', preference='null', requestCache=null, scroll=null, maxConcurrentShardRequests=0, batchedReduceSize=512, preFilterShardSize=null, allowPartialSearchResults=true, localClusterAlias=null, getOrCreateAbsoluteStartMillis=-1, ccsMinimizeRoundtrips=true, source={source}}] lastShard [false]\n\
+      org.elasticsearch.transport.RemoteTransportException: [{es.peer}][{es.peer.ip}:9300][indices:data/read/search[phase/query]]\n\
+      Caused by: org.elasticsearch.common.breaker.CircuitBreakingException: [parent] Data too large, data for [<transport_request>] would be [4{r=int:100000:119000}{n=int:210:980}/3.8gb], which is larger than the limit of [4080218931/3.7gb], real usage: [4{r}000/3.8gb], new bytes reserved: [{n}/{n}b], usages [model_inference=0/0b, inflight_requests={n}/{n}b, request={pick:71303168/68mb|73400320/70mb|75497472/72mb|77594624/74mb}, fielddata={int:6082000:6133000}/5.8mb, eql_sequence=0/0b]\n\
+      \tat org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService.checkParentLimit(HierarchyCircuitBreakerService.java:414) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.addEstimateBytesAndMaybeBreak(ChildMemoryCircuitBreaker.java:109) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundAggregator.checkBreaker(InboundAggregator.java:215) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundAggregator.finishAggregation(InboundAggregator.java:119) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.forwardFragments(InboundPipeline.java:147) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.doHandleBytes(InboundPipeline.java:121) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.handleBytes(InboundPipeline.java:86) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.netty4.Netty4MessageInboundHandler.channelRead(Netty4MessageInboundHandler.java:48) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:444) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.fireChannelRead(AbstractChannelHandlerContext.java:412) ~[?:?]\n\
+      \tat io.netty.handler.logging.LoggingHandler.channelRead(LoggingHandler.java:280) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:442) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.fireChannelRead(AbstractChannelHandlerContext.java:412) ~[?:?]\n\
+      \tat io.netty.channel.DefaultChannelPipeline$HeadContext.channelRead(DefaultChannelPipeline.java:1357) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:440) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.DefaultChannelPipeline.fireChannelRead(DefaultChannelPipeline.java:868) ~[?:?]\n\
+      \tat io.netty.channel.nio.AbstractNioByteChannel$NioByteUnsafe.read(AbstractNioByteChannel.java:166) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKey(NioEventLoop.java:788) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKeysPlain(NioEventLoop.java:689) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKeys(NioEventLoop.java:652) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.run(NioEventLoop.java:562) ~[?:?]\n\
+      \tat io.netty.util.concurrent.SingleThreadEventExecutor$4.run(SingleThreadEventExecutor.java:997) ~[?:?]\n\
+      \tat io.netty.util.internal.ThreadExecutorMap$2.run(ThreadExecutorMap.java:74) ~[?:?]\n\
+      \tat java.lang.Thread.run(Thread.java:1447) ~[?:?]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+  # ...and so does the master's half-minutely request for its statistics.
+  - rate: 0
+    surge: 0.012
+    role: saturation
+    severity: warn
+    entity: master
+    resource: entity
+    rows:
+      - {peer: es-node-1, peer.id: Zt8cN4hJQpWbY2eLxG7sAg, peer.ip: 10.0.22.114, request: 71303168/68mb}
+      - {peer: es-node-1, peer.id: Zt8cN4hJQpWbY2eLxG7sAg, peer.ip: 10.0.22.114, request: 75497472/72mb}
+      - {peer: es-node-2, peer.id: D1vMq9oXRu6kTn3HfW5yJQ, peer.ip: 10.0.23.58, request: 73400320/70mb}
+      - {peer: es-node-2, peer.id: D1vMq9oXRu6kTn3HfW5yJQ, peer.ip: 10.0.23.58, request: 77594624/74mb}
+    body: "[{time:date}T{time:hms},{time:ms}][WARN ][o.e.c.InternalClusterInfoService] [{elasticsearch.node.name}] failed to retrieve stats for node [{peer.id}]\n\
+      org.elasticsearch.transport.RemoteTransportException: [{peer}][{peer.ip}:9300][cluster:monitor/nodes/stats[n]]\n\
+      Caused by: org.elasticsearch.common.breaker.CircuitBreakingException: [parent] Data too large, data for [<transport_request>] would be [4{r=int:100000:119000}{n=int:210:980}/3.8gb], which is larger than the limit of [4080218931/3.7gb], real usage: [4{r}000/3.8gb], new bytes reserved: [{n}/{n}b], usages [model_inference=0/0b, inflight_requests={n}/{n}b, request={request}, fielddata={int:6082000:6133000}/5.8mb, eql_sequence=0/0b]\n\
+      \tat org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService.checkParentLimit(HierarchyCircuitBreakerService.java:414) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.addEstimateBytesAndMaybeBreak(ChildMemoryCircuitBreaker.java:109) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundAggregator.checkBreaker(InboundAggregator.java:215) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundAggregator.finishAggregation(InboundAggregator.java:119) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.forwardFragments(InboundPipeline.java:147) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.doHandleBytes(InboundPipeline.java:121) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.InboundPipeline.handleBytes(InboundPipeline.java:86) ~[elasticsearch-{version}.jar:?]\n\
+      \tat org.elasticsearch.transport.netty4.Netty4MessageInboundHandler.channelRead(Netty4MessageInboundHandler.java:48) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:444) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.fireChannelRead(AbstractChannelHandlerContext.java:412) ~[?:?]\n\
+      \tat io.netty.handler.logging.LoggingHandler.channelRead(LoggingHandler.java:280) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:442) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.fireChannelRead(AbstractChannelHandlerContext.java:412) ~[?:?]\n\
+      \tat io.netty.channel.DefaultChannelPipeline$HeadContext.channelRead(DefaultChannelPipeline.java:1357) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:440) ~[?:?]\n\
+      \tat io.netty.channel.AbstractChannelHandlerContext.invokeChannelRead(AbstractChannelHandlerContext.java:420) ~[?:?]\n\
+      \tat io.netty.channel.DefaultChannelPipeline.fireChannelRead(DefaultChannelPipeline.java:868) ~[?:?]\n\
+      \tat io.netty.channel.nio.AbstractNioByteChannel$NioByteUnsafe.read(AbstractNioByteChannel.java:166) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKey(NioEventLoop.java:788) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKeysPlain(NioEventLoop.java:689) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.processSelectedKeys(NioEventLoop.java:652) ~[?:?]\n\
+      \tat io.netty.channel.nio.NioEventLoop.run(NioEventLoop.java:562) ~[?:?]\n\
+      \tat io.netty.util.concurrent.SingleThreadEventExecutor$4.run(SingleThreadEventExecutor.java:997) ~[?:?]\n\
+      \tat io.netty.util.internal.ThreadExecutorMap$2.run(ThreadExecutorMap.java:74) ~[?:?]\n\
+      \tat java.lang.Thread.run(Thread.java:1447) ~[?:?]"
+    attrs: {log.file.name: "{elasticsearch.cluster.name}.log"}
+
+  # ---- the slow logs (ECS JSON since 8.0): one line per shard that was slow.
+  # index.search.slowlog.threshold.query is 250ms for info and 1s for warn,
+  # index.indexing.slowlog.threshold.index.info is 250ms: now and then one at
+  # rest, many when the cluster is slow. The source is the search the services
+  # send, as their db spans carry it; Elasticsearch writes it as an escaped
+  # string, which a placeholder cannot do, so it is embedded as the JSON it is.
+  - rate: 0.0015
+    surge: 0.08
+    per: calls
+    role: latency
+    severity: info
+    entity: node
+    resource: entity
+    from_topology: {index: collection, source: statement, client: client}
+    rows:
+      - {index: products-v7, client: search-service, source: '{"query":{"multi_match":{"query":"?","fields":["name^3","description","brand"]}},"size":"?"}'}
+    body: '{"@timestamp":"{time}", "log.level": "INFO", "elasticsearch.slowlog.id":"{client}","elasticsearch.slowlog.message":"[{index}][{es.shard}]","elasticsearch.slowlog.search_type":"QUERY_THEN_FETCH","elasticsearch.slowlog.source":{source},"elasticsearch.slowlog.stats":"[]","elasticsearch.slowlog.took":"{ms=int:250:990}.{int:1:9}ms","elasticsearch.slowlog.took_millis":{ms},"elasticsearch.slowlog.total_hits":"{int:40:9800} hits","elasticsearch.slowlog.total_shards":3, "ecs.version": "1.2.0","service.name":"ES_ECS","event.dataset":"elasticsearch.index_search_slowlog","process.thread.name":"elasticsearch[{es.node}][search][T#{int:1:7}]","log.logger":"index.search.slowlog.query","elasticsearch.cluster.uuid":"q9T3fKXzQ0mVb7WcLd2rJA","elasticsearch.node.id":"{es.id}","elasticsearch.node.name":"{es.node}","elasticsearch.cluster.name":"{elasticsearch.cluster.name}"}'
+    attrs: {log.file.name: "{elasticsearch.cluster.name}_index_search_slowlog.json"}
+  - rate: 0.0002
+    surge: 0.01
+    per: calls
+    role: latency
+    severity: warn
+    entity: node
+    resource: entity
+    from_topology: {index: collection, source: statement, client: client}
+    rows:
+      - {index: products-v7, client: search-service, source: '{"query":{"multi_match":{"query":"?","fields":["name^3","description","brand"]}},"size":"?"}'}
+    body: '{"@timestamp":"{time}", "log.level": "WARN", "elasticsearch.slowlog.id":"{client}","elasticsearch.slowlog.message":"[{index}][{es.shard}]","elasticsearch.slowlog.search_type":"QUERY_THEN_FETCH","elasticsearch.slowlog.source":{source},"elasticsearch.slowlog.stats":"[]","elasticsearch.slowlog.took":"{s=int:1:3}.{d=int:1:9}s","elasticsearch.slowlog.took_millis":{s}{d}{int:10:99},"elasticsearch.slowlog.total_hits":"{int:40:9800} hits","elasticsearch.slowlog.total_shards":3, "ecs.version": "1.2.0","service.name":"ES_ECS","event.dataset":"elasticsearch.index_search_slowlog","process.thread.name":"elasticsearch[{es.node}][search][T#{int:1:7}]","log.logger":"index.search.slowlog.query","elasticsearch.cluster.uuid":"q9T3fKXzQ0mVb7WcLd2rJA","elasticsearch.node.id":"{es.id}","elasticsearch.node.name":"{es.node}","elasticsearch.cluster.name":"{elasticsearch.cluster.name}"}'
+    attrs: {log.file.name: "{elasticsearch.cluster.name}_index_search_slowlog.json"}
+  - rate: 0.0004
+    surge: 0.004
+    per: calls
+    role: latency
+    severity: info
+    entity: shard
+    resource: entity
+    rows:
+      - {name: Trail Running Shoe, brand: Northwind, text: "Light and quick to dry, with a sole that grips on wet rock."}
+      - {name: Merino Crew Sock, brand: Alder & Pine, text: "A merino blend that stays warm when wet."}
+      - {name: Insulated Bottle 750ml, brand: Kettlebrook, text: "Keeps drinks cold for a day."}
+      - {name: Packable Rain Jacket, brand: Northwind, text: "Folds into its own pocket."}
+      - {name: Canvas Tote Bag, brand: Farrow, text: "Heavy cotton canvas with a zipped inner pocket."}
+      - {name: Enamel Camp Mug, brand: Kettlebrook, text: "Enamelled steel, at home on a camp stove."}
+    body: '{"@timestamp":"{time}", "log.level": "INFO", "elasticsearch.slowlog.id":"SKU-{sku=int:100000:999999}","elasticsearch.slowlog.message":"[{es.index}/pQ2x8hXCT5K0V0b1dJ7nPw]","elasticsearch.slowlog.source":"{\"sku\":\"SKU-{sku}\",\"name\":\"{name}\",\"brand\":\"{brand}\",\"description\":\"{text}\",\"price\":{int:5:480}.{int:10:99},\"currency\":\"EUR\",\"in_stock\":{pick:true|true|true|false},\"updated_at\":\"{time:-20:iso}\"}","elasticsearch.slowlog.took":"{ms=int:250:990}.{int:1:9}ms","elasticsearch.slowlog.took_millis":"{ms}", "ecs.version": "1.2.0","service.name":"ES_ECS","event.dataset":"elasticsearch.index_indexing_slowlog","process.thread.name":"elasticsearch[{es.node}][write][T#{int:1:4}]","log.logger":"index.indexing.slowlog.index","elasticsearch.cluster.uuid":"q9T3fKXzQ0mVb7WcLd2rJA","elasticsearch.node.id":"{es.id}","elasticsearch.node.name":"{es.node}","elasticsearch.cluster.name":"{elasticsearch.cluster.name}"}'
+    attrs: {log.file.name: "{elasticsearch.cluster.name}_index_indexing_slowlog.json"}

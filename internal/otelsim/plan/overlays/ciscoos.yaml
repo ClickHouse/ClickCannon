@@ -1,0 +1,245 @@
+# The collector's ciscoos receiver: it logs in to a Cisco device over SSH,
+# runs the show commands and reports the device's CPU and memory, and for
+# every interface its status, bytes, errors, drops and the broadcast and
+# multicast packets received.
+#
+# One instance per device: the two Catalyst 9300 switches of the Dublin
+# server room (dub-core-sw10 and 11, IOS XE 17.9, management addresses
+# 10.20.10.50 and .51). Each has the three ESXi hosts on its 10 Gb uplink
+# module (vmnic0 to the first switch, vmnic1 to the second), a link to the
+# firewall and one to the other switch, and a few copper ports. The collector
+# that polls them runs on dub-otelcol10 (10.20.10.35).
+#
+# Interface attributes are what the receiver reads from `show interfaces`:
+# the description as configured, the address in Cisco's dotted form, and the
+# speed where the link is up. Port 48 has no cable.
+#
+# The switches are not alike: the first has the hosts' vmnic0 (the VMs' and
+# management traffic) and the active firewall, the second their vmnic1
+# (vSAN, some fifteen times as much) and the standby firewall.
+#
+# The link to the firewall (TenGigabitEthernet1/1/7) is the one that is not
+# like the others. It is where the site's traffic leaves, so on the first
+# switch it is the port that fills and drops when the switches are
+# saturated, and the optic there takes a CRC error now and then. When the
+# switches fail it is this link that takes errors by the hundred and flaps.
+#
+# Nothing here is driven by the shop's traffic: no `per: calls`.
+unit: ciscoos
+instances: 2
+
+resource:
+  host.name: dub-otelcol10.corp.example.com
+  host.ip: '["10.20.10.5{i}"]'
+  hw.type: network
+  os.name: IOS XE
+
+entities:
+  interface:
+    point: true
+    rows:
+      - {network.interface.name: GigabitEthernet0/0, network.interface.description: OOB management, network.interface.mac: "f87b.20a{i}.4e00", network.interface.speed: 1000 Mb/s}
+      - {network.interface.name: GigabitEthernet1/0/1, network.interface.description: "dub-esx1{i} iDRAC", network.interface.mac: "f87b.20a{i}.4e01", network.interface.speed: 1000 Mb/s}
+      - {network.interface.name: GigabitEthernet1/0/2, network.interface.description: "dub-media1{i} embedded NIC 1", network.interface.mac: "f87b.20a{i}.4e02", network.interface.speed: 1000 Mb/s}
+      - {network.interface.name: GigabitEthernet1/0/48, network.interface.description: "", network.interface.mac: "f87b.20a{i}.4e30", network.interface.speed: ""}
+      - {network.interface.name: TenGigabitEthernet1/1/1, network.interface.description: "dub-esx10 vmnic{i}", network.interface.mac: "f87b.20a{i}.4e31", network.interface.speed: 10 Gb/s}
+      - {network.interface.name: TenGigabitEthernet1/1/2, network.interface.description: "dub-esx11 vmnic{i}", network.interface.mac: "f87b.20a{i}.4e32", network.interface.speed: 10 Gb/s}
+      - {network.interface.name: TenGigabitEthernet1/1/3, network.interface.description: "dub-esx12 vmnic{i}", network.interface.mac: "f87b.20a{i}.4e33", network.interface.speed: 10 Gb/s}
+      - {network.interface.name: TenGigabitEthernet1/1/7, network.interface.description: "Uplink to dub-fw1{i}", network.interface.mac: "f87b.20a{i}.4e37", network.interface.speed: 10 Gb/s}
+      - {network.interface.name: TenGigabitEthernet1/1/8, network.interface.description: Inter-switch link, network.interface.mac: "f87b.20a{i}.4e38", network.interface.speed: 10 Gb/s}
+      - {network.interface.name: Vlan10, network.interface.description: Server management, network.interface.mac: "f87b.20a{i}.4e47", network.interface.speed: ""}
+
+scopes:
+  - {prefix: system.network., entity: interface}
+
+metrics:
+  # ---- the device ----
+  cisco.device.up: {model: constant, value: 1}
+  # Fractions of one. A switch forwards in hardware: its CPU idles until
+  # something makes the control plane work.
+  system.cpu.utilization: {model: ratio, base: 0.07, max: 1, load: 0.25, noise: 0.18, role: saturation}
+  system.memory.utilization: {model: ratio, base: 0.42, max: 1, load: 0, noise: 0.004, role: none}
+
+  # ---- its interfaces ----
+  # Up, but for the port without a cable. The link to the firewall goes down
+  # and comes back while the switch is failing.
+  system.network.interface.status:
+    model: constant
+    value: 1
+    weights: {network.interface.name: {GigabitEthernet1/0/48: 0}}
+    cases:
+      - when: {network.interface.name: TenGigabitEthernet1/1/7}
+        model: level
+        base: 1
+        load: 0
+        noise: 0
+        min: 0
+        surge: -2.5
+        role: errors
+  # Bytes a second through the port, about as much in as out. A host's port
+  # carries what the vcenter and nsxt units report for the uplink at the
+  # other end (vmnic0 on the first switch, vmnic1 on the second), and a media
+  # server's what the hw unit reports for its embedded NIC. None of that
+  # changes when the switches are saturated: what does is the site's traffic,
+  # gigabits of it through the active firewall's link and a part of it on
+  # across the link between the switches. A 10 Gb port carries no more than
+  # 1.25 GB a second.
+  system.network.io:
+    model: rate
+    base: 1
+    weights:
+      network.interface.name:
+        GigabitEthernet0/0: 1800
+        GigabitEthernet1/0/1: 1400
+        GigabitEthernet1/0/2: 153000
+        GigabitEthernet1/0/48: 0
+        TenGigabitEthernet1/1/1: 792000
+        TenGigabitEthernet1/1/2: 206000
+        TenGigabitEthernet1/1/3: 836000
+        TenGigabitEthernet1/1/7: 640000
+        TenGigabitEthernet1/1/8: 210000
+        Vlan10: 2600
+      network.io.direction: {receive: 0.97, transmit: 1.03}
+    load: 0.5
+    noise: 0.08
+    role: none
+    cases:
+      # What a media server sends, and what it receives.
+      - {when: {network.interface.name: GigabitEthernet1/0/2, network.io.direction: receive}, base: 126000}
+      - {when: {network.interface.name: GigabitEthernet1/0/2, network.io.direction: transmit}, base: 180000}
+      # The second switch: vSAN on the hosts' ports, most of it dub-esx12's.
+      - {when: {i: 1, network.interface.name: TenGigabitEthernet1/1/1}, base: 12050000}
+      - {when: {i: 1, network.interface.name: TenGigabitEthernet1/1/2}, base: 12290000}
+      - {when: {i: 1, network.interface.name: TenGigabitEthernet1/1/3}, base: 16350000}
+      # The standby firewall: keepalives and state sync.
+      - {when: {i: 1, network.interface.name: TenGigabitEthernet1/1/7}, base: 58000}
+      - {when: {i: 0, network.interface.name: TenGigabitEthernet1/1/7}, role: saturation, surge: 1100000000, max: 1250000000}
+      - {when: {network.interface.name: TenGigabitEthernet1/1/8}, role: saturation, surge: 350000000, max: 1250000000}
+  # Broadcast and multicast packets received, a second.
+  system.network.packet.count:
+    model: rate
+    base: 1
+    weights:
+      network.interface.name:
+        GigabitEthernet0/0: 0.9
+        GigabitEthernet1/0/1: 0.05
+        GigabitEthernet1/0/2: 0.2
+        GigabitEthernet1/0/48: 0
+        TenGigabitEthernet1/1/1: 0.7
+        TenGigabitEthernet1/1/2: 0.6
+        TenGigabitEthernet1/1/3: 0.8
+        TenGigabitEthernet1/1/7: 1.5
+        TenGigabitEthernet1/1/8: 2.4
+        Vlan10: 3.1
+      network.packet.type: {broadcast: 1, multicast: 2.3}
+    load: 0.2
+    noise: 0.1
+  # Input errors. A healthy port counts none; the optic towards the active
+  # firewall takes a CRC error or two an hour. Nothing is counted on output.
+  system.network.errors:
+    model: rate
+    base: 0
+    load: 0
+    noise: 0.3
+    role: errors
+    cases:
+      - when: {network.interface.name: TenGigabitEthernet1/1/7, network.io.direction: receive}
+        surge: 40
+      - when: {i: 0, network.interface.name: TenGigabitEthernet1/1/7, network.io.direction: receive}
+        base: 0.0004
+  # Output drops, where a port's queue overruns: none at rest but a few an
+  # hour on the active firewall's link; hundreds a second there when the
+  # site's traffic fills it, and some on the link between the switches.
+  # Hardly anything is dropped on input.
+  system.network.packet.dropped:
+    model: rate
+    base: 0
+    load: 1
+    noise: 0.3
+    role: saturation
+    cases:
+      - {when: {i: 0, network.interface.name: TenGigabitEthernet1/1/7, network.io.direction: transmit}, base: 0.003, surge: 320}
+      - {when: {i: 0, network.interface.name: TenGigabitEthernet1/1/7, network.io.direction: receive}, surge: 1.3}
+      - {when: {network.interface.name: TenGigabitEthernet1/1/8, network.io.direction: transmit}, surge: 10}
+
+# What the switch sends to the syslog server: the message counter, the
+# switch's name (logging origin-id hostname) and the time to the millisecond
+# with its zone (service timestamps log datetime msec show-timezone), then
+# the message. The priority is local7 with the message's own severity.
+logs:
+  # login on-success log: the collector logs in for every scrape.
+  - rate: 0.0167
+    load: 0
+    severity: info
+    body: '<189>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: %SEC_LOGIN-5-LOGIN_SUCCESS: Login Success [user: svc-otelcol] [Source: 10.20.10.35] [localport: 22] at {time:hms} UTC {time:weekday} {time:mon} {time:day} {time:year}'
+  # The network team, a few times a day, each from their own workstation.
+  - rate: 0.00006
+    load: 1
+    severity: info
+    body: '<189>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: %SEC_LOGIN-5-LOGIN_SUCCESS: Login Success [user: {user}] [Source: {source}] [localport: 22] at {time:hms} UTC {time:weekday} {time:mon} {time:day} {time:year}'
+    rows:
+      - {user: netadmin, source: 10.20.10.41}
+      - {user: akelly, source: 10.20.10.42}
+      - {user: sgupta, source: 10.20.10.57}
+  - rate: 0.00003
+    load: 1
+    severity: info
+    body: '<189>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: %SYS-5-CONFIG_I: Configured from console by {user} on vty{int:1:3} ({source})'
+    rows:
+      - {user: netadmin, source: 10.20.10.41}
+      - {user: akelly, source: 10.20.10.42}
+      - {user: sgupta, source: 10.20.10.57}
+  # A mistyped password, or the vulnerability scanner trying the defaults.
+  - rate: 0.00003
+    load: 0.5
+    severity: warn
+    body: '<188>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: %SEC_LOGIN-4-LOGIN_FAILED: Login failed [user: {user}] [Source: {source}] [localport: 22] [Reason: Login Authentication Failed] at {time:hms} UTC {time:weekday} {time:mon} {time:day} {time:year}'
+    rows:
+      - {user: akelly, source: 10.20.10.42}
+      - {user: sgupta, source: 10.20.10.57}
+      - {user: admin, source: 10.20.10.118}
+      - {user: cisco, source: 10.20.10.118}
+  # A server port going down and coming back: a restart, about once a day.
+  - rate: 0.000012
+    load: 0
+    severity: error
+    body: '<187>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: %LINK-3-UPDOWN: Interface {pick:GigabitEthernet1/0/1|GigabitEthernet1/0/2}, changed state to {pick:down|up}'
+  - rate: 0.000012
+    load: 0
+    severity: info
+    body: '<189>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: %LINEPROTO-5-UPDOWN: Line protocol on Interface {pick:GigabitEthernet1/0/1|GigabitEthernet1/0/2}, changed state to {pick:down|up}'
+
+  # ---- only when the switch is failing: the link to the firewall flaps ----
+  - rate: 0
+    surge: 0.02
+    role: errors
+    load: 0
+    severity: error
+    body: '<187>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: %LINK-3-UPDOWN: Interface TenGigabitEthernet1/1/7, changed state to {pick:down|up}'
+  - rate: 0
+    surge: 0.02
+    role: errors
+    load: 0
+    severity: info
+    body: '<189>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: %LINEPROTO-5-UPDOWN: Line protocol on Interface TenGigabitEthernet1/1/7, changed state to {pick:down|up}'
+  - rate: 0
+    surge: 0.006
+    role: errors
+    load: 0
+    severity: warn
+    body: '<188>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: {message}'
+    rows:
+      - {message: "%PM-4-ERR_DISABLE: link-flap error detected on Te1/1/7, putting Te1/1/7 in err-disable state"}
+      - {message: "%PM-4-ERR_RECOVER: Attempting to recover from link-flap err-disable state on Te1/1/7"}
+
+  # ---- only when it is saturated: the CPU crosses its threshold
+  # (process cpu threshold type total rising 75 interval 5) ----
+  - rate: 0
+    surge: 0.01
+    role: saturation
+    load: 0
+    severity: error
+    body: '<185>{seq}: dub-core-sw1{i}: {time:syslog}.{time:ms} UTC: %SYS-1-CPURISINGTHRESHOLD: Threshold: Total CPU Utilization(Total/Intr): {int:76:93}%/{int:2:9}%, Top 3 processes(Pid/Util):  {pids}'
+    rows:
+      - {pids: "118/{int:38:52}%, 139/{int:11:19}%, 244/{int:2:6}%"}
+      - {pids: "139/{int:31:44}%, 118/{int:14:22}%, 577/{int:3:8}%"}

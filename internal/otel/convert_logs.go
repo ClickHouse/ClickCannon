@@ -24,6 +24,8 @@ type logsBuilder struct {
 	groups map[logsGroupKey]*logspb.ResourceLogs
 	order  []*logspb.ResourceLogs
 	count  int
+	// types restores the types of attribute values; nil exports strings.
+	types AttrTypes
 }
 
 func newLogsBuilder() *logsBuilder {
@@ -58,13 +60,13 @@ func (b *logsBuilder) add(r *block.LogRow) {
 	rl := b.groups[key]
 	if rl == nil {
 		rl = &logspb.ResourceLogs{
-			Resource:  buildResource(r.ServiceName, r.ResourceAttrs),
+			Resource:  buildResource(r.ServiceName, r.ResourceAttrs, b.types),
 			SchemaUrl: r.ResourceSchemaURL,
 			ScopeLogs: []*logspb.ScopeLogs{{
 				Scope: &commonpb.InstrumentationScope{
 					Name:       r.ScopeName,
 					Version:    r.ScopeVersion,
-					Attributes: attrsFromKV(r.ScopeAttrs),
+					Attributes: attrsFromKV(r.ScopeAttrs, b.types),
 				},
 				SchemaUrl: r.ScopeSchemaURL,
 			}},
@@ -74,17 +76,23 @@ func (b *logsBuilder) add(r *block.LogRow) {
 	}
 
 	ts := nano(r.Timestamp)
-	rl.ScopeLogs[0].LogRecords = append(rl.ScopeLogs[0].LogRecords, &logspb.LogRecord{
+	rec := &logspb.LogRecord{
 		TimeUnixNano:         ts,
 		ObservedTimeUnixNano: ts,
 		SeverityNumber:       logspb.SeverityNumber(r.SeverityNumber),
 		SeverityText:         r.SeverityText,
-		Body:                 stringValue(r.Body),
-		Attributes:           attrsFromKV(r.LogAttrs),
+		Attributes:           attrsFromKV(r.LogAttrs, b.types),
 		Flags:                r.TraceFlags,
 		TraceId:              decodeID(r.TraceID),
 		SpanId:               decodeID(r.SpanID),
-	})
+		EventName:            r.EventName,
+	}
+	// An event says what happened in its name and attributes; it has a body
+	// only if one was written.
+	if r.Body != "" || r.EventName == "" {
+		rec.Body = stringValue(r.Body)
+	}
+	rl.ScopeLogs[0].LogRecords = append(rl.ScopeLogs[0].LogRecords, rec)
 	b.count++
 }
 

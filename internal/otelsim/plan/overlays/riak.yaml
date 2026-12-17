@@ -1,0 +1,312 @@
+# Riak KV, as the collector's riak receiver reports it (each node's /stats),
+# plus what a node writes to console.log and to its HTTP access log.
+#
+# Nothing in the shop's default topology calls Riak, so this is a deployment
+# that would sit beside it: a five-node cluster (ring size 64, n_val 3) that
+# keeps the web sessions in the bucket `sessions`, on the LevelDB backend with
+# a secondary index on the user id so that all of a user's sessions can be
+# found and revoked. The session middleware talks to the HTTP API.
+#
+# Every instance is one node and is scraped on its own. Rates are per call
+# (`per: calls`): with nothing in the topology using Riak that is the
+# stand-in load, about ten a second for every node. A page view fans out
+# into about five API requests, each of which reads the session, and about a
+# third of them change it; the load balancer spreads them over the five
+# nodes. So a node coordinates about five reads and one and a half writes a
+# second by day (half a read per call), and every request it coordinates is
+# three vnode operations somewhere in the cluster, so each node's vnodes do
+# three times what the node coordinates.
+unit: riak
+
+instances: 5
+
+# One request in ten thousand times out on a good day (the 503s of the
+# access log).
+usual_failures: 0.0001
+
+resource:
+  riak.node.name: "riak@{address}"
+
+defaults:
+  # The receiver reports everything under the node; nothing is per part.
+  entity: instance
+
+metrics:
+  # node_gets_total and node_puts_total: requests this node coordinated.
+  riak.node.operation.count:
+    base: 0.5
+    per: calls
+    weights: {request: {get: 1, put: 0.3}}
+  # vnode_gets_total and vnode_puts_total: n_val (3) replicas per request,
+  # on whichever nodes hold them, so not three for each of this node's own.
+  riak.vnode.operation.count:
+    base: 1.5
+    per: calls
+    weights: {request: {get: 1, put: 0.3}}
+  # node_get_fsm_time_mean and node_put_fsm_time_mean, in microseconds.
+  riak.node.operation.time.mean:
+    model: level
+    base: 1350
+    load: 0.2
+    noise: 0.12
+    min: 300
+    role: latency
+    weights: {request: {get: 1, put: 2.9}}
+  # read_repairs_total: about one read in five hundred finds a stale replica;
+  # many more do when nodes have been failing.
+  riak.node.read_repair.count: {base: 0.001, per: calls, role: errors}
+  # vnode_index_writes, _reads and _deletes: counts over the last minute. A
+  # vnode put writes the user-id index entry; removing a session deletes it;
+  # an index query is read by a third of the vnodes.
+  riak.vnode.index.operation.count:
+    model: level
+    base: 27
+    per: calls
+    load: 1
+    noise: 0.08
+    weights: {operation: {write: 1, delete: 0.067, read: 0.02}}
+  # mem_allocated: what memsup counts as in use on the node's machine, which
+  # is everything but MemFree, so the page cache that LevelDB fills counts.
+  riak.memory.limit: {model: level, base: 0.93, per: memory, load: 0, noise: 0.001}
+
+logs:
+  # ---- the HTTP access log (webmachine). One line per request the node
+  # coordinates, so its GETs and PUTs are node_gets and node_puts above. The
+  # peers are the pods of whatever service uses Riak; with none in the
+  # topology, the session middleware's. A line is for a request that is
+  # answered (`per: successes`): what an incident makes fail has a 503 or a
+  # 500 line, further down, in its place.
+  - rate: 0.455
+    per: successes
+    severity: info
+    body: '{peer} - - [{time:clf}] "GET /buckets/sessions/keys/{key=hex:32} HTTP/1.1" 200 {size=int:420:6200} "" "axios/1.7.9"'
+    from_topology: {peer: client_address}
+    rows: &session_pods
+      - {peer: 10.244.0.21}
+      - {peer: 10.244.1.23}
+      - {peer: 10.244.2.21}
+      - {peer: 10.244.3.22}
+      - {peer: 10.244.1.24}
+      - {peer: 10.244.2.25}
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: "/buckets/sessions/keys/{key}"
+      http.response.status_code: "200"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: axios/1.7.9
+  # A request without a session yet, or with one that has expired.
+  - rate: 0.045
+    per: successes
+    severity: info
+    body: '{peer} - - [{time:clf}] "GET /buckets/sessions/keys/{key=hex:32} HTTP/1.1" 404 10 "" "axios/1.7.9"'
+    from_topology: {peer: client_address}
+    rows: *session_pods
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: "/buckets/sessions/keys/{key}"
+      http.response.status_code: "404"
+      http.response.body.size: "10"
+      client.address: "{peer}"
+      user_agent.original: axios/1.7.9
+  - rate: 0.14
+    per: successes
+    severity: info
+    body: '{peer} - - [{time:clf}] "PUT /buckets/sessions/keys/{key=hex:32} HTTP/1.1" 204 0 "" "axios/1.7.9"'
+    from_topology: {peer: client_address}
+    rows: *session_pods
+    attrs:
+      log.file.name: access.log
+      http.request.method: PUT
+      url.path: "/buckets/sessions/keys/{key}"
+      http.response.status_code: "204"
+      http.response.body.size: "0"
+      client.address: "{peer}"
+      user_agent.original: axios/1.7.9
+  - rate: 0.01
+    per: successes
+    severity: info
+    body: '{peer} - - [{time:clf}] "DELETE /buckets/sessions/keys/{key=hex:32} HTTP/1.1" 204 0 "" "axios/1.7.9"'
+    from_topology: {peer: client_address}
+    rows: *session_pods
+    attrs:
+      log.file.name: access.log
+      http.request.method: DELETE
+      url.path: "/buckets/sessions/keys/{key}"
+      http.response.status_code: "204"
+      http.response.body.size: "0"
+      client.address: "{peer}"
+      user_agent.original: axios/1.7.9
+  # Revoking a user's sessions: a secondary-index query.
+  - rate: 0.0004
+    per: successes
+    severity: info
+    body: '{peer} - - [{time:clf}] "GET /buckets/sessions/index/user_bin/{user=int:100000:999999} HTTP/1.1" 200 {size=int:20:400} "" "axios/1.7.9"'
+    from_topology: {peer: client_address}
+    rows: *session_pods
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: "/buckets/sessions/index/user_bin/{user}"
+      http.response.status_code: "200"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: axios/1.7.9
+  # The load balancer's health check (from its node in each zone) and the
+  # collector's own scrape.
+  - rate: 0.2
+    load: 0
+    severity: info
+    body: '{peer=pick:10.0.10.4|10.0.11.4|10.0.12.4} - - [{time:clf}] "GET /ping HTTP/1.1" 200 2 "" "ELB-HealthChecker/2.0"'
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: /ping
+      http.response.status_code: "200"
+      http.response.body.size: "2"
+      client.address: "{peer}"
+      user_agent.original: ELB-HealthChecker/2.0
+  - rate: 0.0167
+    load: 0
+    severity: info
+    body: '10.244.2.31 - - [{time:clf}] "GET /stats HTTP/1.1" 200 {size=int:9480:9640} "" "Go-http-client/1.1"'
+    attrs:
+      log.file.name: access.log
+      http.request.method: GET
+      url.path: /stats
+      http.response.status_code: "200"
+      http.response.body.size: "{size}"
+      client.address: 10.244.2.31
+      user_agent.original: Go-http-client/1.1
+  # What a failing cluster looks like from here. A request that got no
+  # answer from enough replicas in time is a 503 ("request timed out"): one
+  # in ten thousand on a good day, and most of what an incident makes fail
+  # (this line and the next are together the 0.65 requests of a call, at an
+  # added error ratio of 1).
+  - rate: 0.55
+    per: failures
+    severity: info
+    body: '{peer} - - [{time:clf}] "{method=pick:GET|GET|GET|PUT} /buckets/sessions/keys/{key=hex:32} HTTP/1.1" 503 18 "" "axios/1.7.9"'
+    from_topology: {peer: client_address}
+    rows: *session_pods
+    attrs:
+      log.file.name: access.log
+      http.request.method: "{method}"
+      url.path: "/buckets/sessions/keys/{key}"
+      http.response.status_code: "503"
+      http.response.body.size: "18"
+      client.address: "{peer}"
+      user_agent.original: axios/1.7.9
+  # ...and one whose coordinator crashed is a 500 with webmachine's error page.
+  - rate: 0
+    surge: 0.1
+    per: calls
+    role: errors
+    severity: info
+    body: '{peer} - - [{time:clf}] "{method=pick:GET|GET|GET|PUT} /buckets/sessions/keys/{key=hex:32} HTTP/1.1" 500 {size=int:259:412} "" "axios/1.7.9"'
+    from_topology: {peer: client_address}
+    rows: *session_pods
+    attrs:
+      log.file.name: access.log
+      http.request.method: "{method}"
+      url.path: "/buckets/sessions/keys/{key}"
+      http.response.status_code: "500"
+      http.response.body.size: "{size}"
+      client.address: "{peer}"
+      user_agent.original: axios/1.7.9
+
+  # ---- console.log (lager)
+  # The system monitor's reports of long garbage collections and large heaps
+  # are the routine noise of a busy node. `rows` keep the process and the
+  # function it was in together.
+  - rate: 0.004
+    severity: info
+    role: latency
+    body: '{time:date} {time:hms}.{time:ms} [info] <0.89.0>@riak_core_sysmon_handler:handle_event:92 monitor long_gc <0.{int:400:32000}.{int:0:40}> [{initial_call,{{call},init,1}},{almost_current_function,{{fn}}},{message_queue_len,{int:0:6}}] [{timeout,{int:101:310}},{old_heap_block_size,0},{heap_block_size,{pick:233|610|1598|4185|10958|28690|75113}},{mbuf_size,0},{stack_size,{int:12:60}},{old_heap_size,0},{heap_size,{int:120:52000}}]'
+    rows:
+      - {call: riak_core_vnode, fn: "gen_fsm,loop,7"}
+      - {call: riak_core_vnode, fn: "gen_fsm,loop,7"}
+      - {call: riak_core_vnode, fn: "eleveldb,async_get,4"}
+      - {call: riak_kv_get_fsm, fn: "riak_object,from_binary,3"}
+      - {call: riak_kv_put_fsm, fn: "riak_object,to_binary,2"}
+      - {call: riak_kv_index_hashtree, fn: "hashtree,should_insert,3"}
+    attrs: {log.file.name: console.log}
+  - rate: 0.0012
+    severity: info
+    body: '{time:date} {time:hms}.{time:ms} [info] <0.89.0>@riak_core_sysmon_handler:handle_event:92 monitor large_heap <0.{int:400:32000}.{int:0:40}> [{initial_call,{{call},init,1}},{almost_current_function,{{fn}}},{message_queue_len,{int:0:3}}] [{old_heap_block_size,0},{heap_block_size,{pick:22177879|27722349|34652936|43316170}},{mbuf_size,0},{stack_size,{int:12:40}},{old_heap_size,0},{heap_size,{int:5200000:21000000}}]'
+    rows:
+      - {call: riak_kv_get_fsm, fn: "riak_object,from_binary,3"}
+      - {call: riak_kv_index_fsm, fn: "lists,reverse,1"}
+      - {call: riak_kv_index_hashtree, fn: "hashtree,compare,5"}
+    attrs: {log.file.name: console.log}
+  # A process that waited for a scheduler: now and then at rest, all the time
+  # on a node that has more to do than it has cores for.
+  - rate: 0.0006
+    surge: 0.4
+    role: saturation
+    severity: info
+    body: '{time:date} {time:hms}.{time:ms} [info] <0.89.0>@riak_core_sysmon_handler:handle_event:92 monitor long_schedule <0.{int:400:32000}.{int:0:40}> [{initial_call,{{call},init,1}},{almost_current_function,{{fn}}},{message_queue_len,{int:0:90}}] [{timeout,{int:101:880}},{in,{{fn}}},{out,{{fn}}}]'
+    rows:
+      - {call: riak_core_vnode, fn: "gen_fsm,loop,7"}
+      - {call: riak_core_vnode, fn: "eleveldb,async_write,4"}
+      - {call: riak_kv_index_hashtree, fn: "eleveldb,iterator_move,2"}
+    attrs: {log.file.name: console.log}
+  # Active anti-entropy: an exchange between two replicas of a partition
+  # found and repaired a difference. `rows` keep the three indexes of the
+  # ring together: the partition, and two of the three vnodes that hold it.
+  - rate: 0.0015
+    load: 0.3
+    severity: info
+    body: "{time:date} {time:hms}.{time:ms} [info] <0.{int:400:32000}.{int:0:40}>@riak_kv_exchange_fsm:key_exchange:263 Repaired {pick:1|1|1|1|2|2|3|5} keys during active anti-entropy exchange of {{part},3} between {{mine},'riak@{address}'} and {{theirs},'riak@riak-{pick:0|1|2|3|4}.{env}.internal'}"
+    rows:
+      - {part: "68507889249886074290797726533575766546371837952", mine: "114179815416476790484662877555959610910619729920", theirs: "68507889249886074290797726533575766546371837952"}
+      - {part: "251195593916248939066258330623111144003363405824", mine: "274031556999544297163190906134303066185487351808", theirs: "296867520082839655260123481645494988367611297792"}
+      - {part: "433883298582611803841718934712646521460354973696", mine: "479555224749202520035584085735030365824602865664", theirs: "433883298582611803841718934712646521460354973696"}
+      - {part: "502391187832497878132516661246222288006726811648", mine: "548063113999088594326381812268606132370974703616", theirs: "502391187832497878132516661246222288006726811648"}
+      - {part: "685078892498860742907977265335757665463718379520", mine: "707914855582156101004909840846949587645842325504", theirs: "730750818665451459101842416358141509827966271488"}
+      - {part: "867766597165223607683437869425293042920709947392", mine: "890602560248518965780370444936484965102833893376", theirs: "913438523331814323877303020447676887284957839360"}
+      - {part: "1004782375664995756265033322492444576013453623296", mine: "1027618338748291114361965898003636498195577569280", theirs: "1004782375664995756265033322492444576013453623296"}
+      - {part: "1187470080331358621040493926581979953470445191168", mine: "1210306043414653979137426502093171875652569137152", theirs: "1187470080331358621040493926581979953470445191168"}
+      - {part: "1301649895747835411525156804137939564381064921088", mine: "1324485858831130769622089379649131486563188867072", theirs: "1347321821914426127719021955160323408745312813056"}
+      - {part: "1392993748081016843912887106182707253109560705024", mine: "1438665674247607560106752257205091097473808596992", theirs: "1392993748081016843912887106182707253109560705024"}
+    attrs: {log.file.name: console.log}
+  # A distribution port that cannot drain: the sign that a peer, or the
+  # network between the nodes, is saturated. Never on a healthy cluster.
+  - rate: 0
+    surge: 0.5
+    role: saturation
+    severity: info
+    body: '{time:date} {time:hms}.{time:ms} [info] <0.89.0>@riak_core_sysmon_handler:handle_event:92 monitor busy_dist_port <0.{int:400:32000}.{int:0:40}> [{initial_call,{riak_core_vnode,init,1}},{almost_current_function,{gen_fsm,loop,7}},{message_queue_len,{int:0:40}}] {#Port<0.{int:9000:9400}>,''riak@riak-{pick:0|1|2|3|4}.{env}.internal''}'
+    attrs: {log.file.name: console.log}
+  # Hinted handoff: after a node has been away, the nodes that took its
+  # writes hand them back, a few dozen transfers for each time a node was
+  # lost. One record for a transfer, its two lines as far apart as it took.
+  # Four sizes of transfer, each a line of its own so that what was sent, how
+  # long it took and the speed agree.
+  - rate: 0
+    surge: 0.02
+    role: errors
+    severity: info
+    body: "{time:-took:date} {time:-took:hms}.{time:-took:ms} [info] <0.{pid=int:400:32000}.{gen=int:0:40}>@riak_core_handoff_sender:start_fold:148 Starting hinted_handoff transfer of riak_kv_vnode from 'riak@{address}' {idx=pick:114179815416476790484662877555959610910619729920|616571003248974668617179538802181898917346541568|1050454301831586472458898473514828420377701515264} to 'riak@riak-{to=pick:0|1|2|3|4}.{env}.internal' {idx}\n{time:date} {time:hms}.{time:ms} [info] <0.{pid}.{gen}>@riak_core_handoff_sender:start_fold:236 hinted_handoff transfer of riak_kv_vnode from 'riak@{address}' {idx} to 'riak@riak-{to}.{env}.internal' {idx} completed: sent 207.36 KB bytes in 64 of 64 objects in {took=pick:0.11} seconds (1.84 MB/second)"
+    attrs: {log.file.name: console.log}
+  - rate: 0
+    surge: 0.016
+    role: errors
+    severity: info
+    body: "{time:-took:date} {time:-took:hms}.{time:-took:ms} [info] <0.{pid=int:400:32000}.{gen=int:0:40}>@riak_core_handoff_sender:start_fold:148 Starting hinted_handoff transfer of riak_kv_vnode from 'riak@{address}' {idx=pick:319703483166135013357056057156686910549735243776|753586781748746817198774991869333432010090217472|1324485858831130769622089379649131486563188867072} to 'riak@riak-{to=pick:0|1|2|3|4}.{env}.internal' {idx}\n{time:date} {time:hms}.{time:ms} [info] <0.{pid}.{gen}>@riak_core_handoff_sender:start_fold:236 hinted_handoff transfer of riak_kv_vnode from 'riak@{address}' {idx} to 'riak@riak-{to}.{env}.internal' {idx} completed: sent 748.44 KB bytes in 231 of 231 objects in {took=pick:0.36} seconds (2.03 MB/second)"
+    attrs: {log.file.name: console.log}
+  - rate: 0
+    surge: 0.014
+    role: errors
+    severity: info
+    body: "{time:-took:date} {time:-took:hms}.{time:-took:ms} [info] <0.{pid=int:400:32000}.{gen=int:0:40}>@riak_core_handoff_sender:start_fold:148 Starting hinted_handoff transfer of riak_kv_vnode from 'riak@{address}' {idx=pick:205523667749658222872393179600727299639115513856|936274486415109681974235595958868809467081785344|1141798154164767904846628775559596109106197299200} to 'riak@riak-{to=pick:0|1|2|3|4}.{env}.internal' {idx}\n{time:date} {time:hms}.{time:ms} [info] <0.{pid}.{gen}>@riak_core_handoff_sender:start_fold:236 hinted_handoff transfer of riak_kv_vnode from 'riak@{address}' {idx} to 'riak@riak-{to}.{env}.internal' {idx} completed: sent 1.52 MB bytes in 488 of 488 objects in {took=pick:0.71} seconds (2.14 MB/second)"
+    attrs: {log.file.name: console.log}
+  - rate: 0
+    surge: 0.01
+    role: errors
+    severity: info
+    body: "{time:-took:date} {time:-took:hms}.{time:-took:ms} [info] <0.{pid=int:400:32000}.{gen=int:0:40}>@riak_core_handoff_sender:start_fold:148 Starting hinted_handoff transfer of riak_kv_vnode from 'riak@{address}' {idx=pick:456719261665907161938651510223838443642478919680|822094670998632891489572718402909198556462055424|1438665674247607560106752257205091097473808596992} to 'riak@riak-{to=pick:0|1|2|3|4}.{env}.internal' {idx}\n{time:date} {time:hms}.{time:ms} [info] <0.{pid}.{gen}>@riak_core_handoff_sender:start_fold:236 hinted_handoff transfer of riak_kv_vnode from 'riak@{address}' {idx} to 'riak@riak-{to}.{env}.internal' {idx} completed: sent 6.90 MB bytes in 2209 of 2209 objects in {took=pick:2.87} seconds (2.40 MB/second)"
+    attrs: {log.file.name: console.log}
+

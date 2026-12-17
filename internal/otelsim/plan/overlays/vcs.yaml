@@ -1,0 +1,320 @@
+# GitHub, as the collector's github receiver scrapes it: the organisation the
+# shop's code lives in, one repository per service.
+#
+# The scraper is limited to the service repositories (search_query
+# "org:example-shop topic:service"), so vcs.repository.count is their number,
+# looks seven days back for merged pull requests (merged_pr_lookback_days: 7)
+# and has the optional vcs.contributor.count switched on. It reports what the
+# real one does:
+#   per repository   its branches, contributors, and pull requests open and merged
+#   per branch       other than main that has changes of its own: age, commits
+#                    and lines apart from main
+#   per open pull request     how long it has been open and, once a reviewer
+#                             has approved it, how long that took
+#   per merged pull request   how long it took to merge
+# The numbers agree with each other: a repository's count of open and merged
+# pull requests is the number of them listed here, and its branches are main,
+# the ones listed and, in four repositories, one just created that has no
+# changes yet (which the scraper counts but reports nothing else about).
+#
+# A receiver cannot learn the service names from the topology, so the
+# repositories are listed here: they are the default topology's services.
+# The cicd overlay's workflow runs build these repositories and branches.
+unit: vcs
+
+resource:
+  vcs.provider.name: github
+  vcs.owner.name: example-shop
+
+entities:
+  repository:
+    point: true
+    rows:
+      - {vcs.repository.name: frontend, vcs.repository.url.full: "https://github.com/example-shop/frontend"}
+      - {vcs.repository.name: api-gateway, vcs.repository.url.full: "https://github.com/example-shop/api-gateway"}
+      - {vcs.repository.name: catalog-service, vcs.repository.url.full: "https://github.com/example-shop/catalog-service"}
+      - {vcs.repository.name: cart-service, vcs.repository.url.full: "https://github.com/example-shop/cart-service"}
+      - {vcs.repository.name: checkout-service, vcs.repository.url.full: "https://github.com/example-shop/checkout-service"}
+      - {vcs.repository.name: inventory-service, vcs.repository.url.full: "https://github.com/example-shop/inventory-service"}
+      - {vcs.repository.name: fraud-service, vcs.repository.url.full: "https://github.com/example-shop/fraud-service"}
+      - {vcs.repository.name: payment-service, vcs.repository.url.full: "https://github.com/example-shop/payment-service"}
+      - {vcs.repository.name: user-service, vcs.repository.url.full: "https://github.com/example-shop/user-service"}
+      - {vcs.repository.name: order-service, vcs.repository.url.full: "https://github.com/example-shop/order-service"}
+      - {vcs.repository.name: notification-service, vcs.repository.url.full: "https://github.com/example-shop/notification-service"}
+      - {vcs.repository.name: search-service, vcs.repository.url.full: "https://github.com/example-shop/search-service"}
+      - {vcs.repository.name: recommendation-service, vcs.repository.url.full: "https://github.com/example-shop/recommendation-service"}
+      - {vcs.repository.name: assistant-service, vcs.repository.url.full: "https://github.com/example-shop/assistant-service"}
+
+  # The branches other than main: each has an open pull request.
+  branch:
+    point: true
+    rows:
+      - {vcs.repository.name: frontend, vcs.repository.url.full: "https://github.com/example-shop/frontend", vcs.ref.head.name: feature/SHOP-2291-gift-card-redemption}
+      - {vcs.repository.name: frontend, vcs.repository.url.full: "https://github.com/example-shop/frontend", vcs.ref.head.name: dependabot/npm_and_yarn/express-4.21.2}
+      - {vcs.repository.name: api-gateway, vcs.repository.url.full: "https://github.com/example-shop/api-gateway", vcs.ref.head.name: fix/SHOP-2317-retry-budget}
+      - {vcs.repository.name: catalog-service, vcs.repository.url.full: "https://github.com/example-shop/catalog-service", vcs.ref.head.name: feature/SHOP-2254-variant-swatches}
+      - {vcs.repository.name: cart-service, vcs.repository.url.full: "https://github.com/example-shop/cart-service", vcs.ref.head.name: fix/SHOP-2302-rounding-on-discount}
+      - {vcs.repository.name: checkout-service, vcs.repository.url.full: "https://github.com/example-shop/checkout-service", vcs.ref.head.name: feature/SHOP-2188-split-payments}
+      - {vcs.repository.name: checkout-service, vcs.repository.url.full: "https://github.com/example-shop/checkout-service", vcs.ref.head.name: renovate/spring-boot-3.5.x}
+      - {vcs.repository.name: inventory-service, vcs.repository.url.full: "https://github.com/example-shop/inventory-service", vcs.ref.head.name: chore/SHOP-2275-testcontainers-migration}
+      - {vcs.repository.name: fraud-service, vcs.repository.url.full: "https://github.com/example-shop/fraud-service", vcs.ref.head.name: feature/SHOP-2284-velocity-rule-tuning}
+      - {vcs.repository.name: payment-service, vcs.repository.url.full: "https://github.com/example-shop/payment-service", vcs.ref.head.name: feature/SHOP-2296-paylane-3ds2}
+      - {vcs.repository.name: user-service, vcs.repository.url.full: "https://github.com/example-shop/user-service", vcs.ref.head.name: dependabot/nuget/Microsoft.Data.SqlClient-6.0.2}
+      - {vcs.repository.name: order-service, vcs.repository.url.full: "https://github.com/example-shop/order-service", vcs.ref.head.name: fix/SHOP-2311-duplicate-order-events}
+      - {vcs.repository.name: notification-service, vcs.repository.url.full: "https://github.com/example-shop/notification-service", vcs.ref.head.name: dependabot/pip/jinja2-3.1.6}
+      - {vcs.repository.name: search-service, vcs.repository.url.full: "https://github.com/example-shop/search-service", vcs.ref.head.name: feature/SHOP-2240-synonym-expansion}
+      - {vcs.repository.name: recommendation-service, vcs.repository.url.full: "https://github.com/example-shop/recommendation-service", vcs.ref.head.name: experiment/SHOP-2263-embedding-cache}
+      - {vcs.repository.name: assistant-service, vcs.repository.url.full: "https://github.com/example-shop/assistant-service", vcs.ref.head.name: feature/SHOP-2307-order-status-tool}
+      - {vcs.repository.name: assistant-service, vcs.repository.url.full: "https://github.com/example-shop/assistant-service", vcs.ref.head.name: chore/bump-anthropic-sdk}
+    # What each of them is: a branch, with a pull request that is open. Said
+    # here and not under dimensions, the age of a branch and the time its
+    # pull request has been open differ in no attribute of their own, and
+    # can be twins.
+    attrs:
+      vcs.ref.head.type: [branch]
+      vcs.change.state: [open]
+
+  # The open pull requests a reviewer has approved.
+  approved:
+    point: true
+    rows:
+      - {vcs.repository.name: frontend, vcs.repository.url.full: "https://github.com/example-shop/frontend", vcs.ref.head.name: feature/SHOP-2291-gift-card-redemption}
+      - {vcs.repository.name: cart-service, vcs.repository.url.full: "https://github.com/example-shop/cart-service", vcs.ref.head.name: fix/SHOP-2302-rounding-on-discount}
+      - {vcs.repository.name: checkout-service, vcs.repository.url.full: "https://github.com/example-shop/checkout-service", vcs.ref.head.name: renovate/spring-boot-3.5.x}
+      - {vcs.repository.name: inventory-service, vcs.repository.url.full: "https://github.com/example-shop/inventory-service", vcs.ref.head.name: chore/SHOP-2275-testcontainers-migration}
+      - {vcs.repository.name: payment-service, vcs.repository.url.full: "https://github.com/example-shop/payment-service", vcs.ref.head.name: feature/SHOP-2296-paylane-3ds2}
+      - {vcs.repository.name: order-service, vcs.repository.url.full: "https://github.com/example-shop/order-service", vcs.ref.head.name: fix/SHOP-2311-duplicate-order-events}
+      - {vcs.repository.name: search-service, vcs.repository.url.full: "https://github.com/example-shop/search-service", vcs.ref.head.name: feature/SHOP-2240-synonym-expansion}
+
+  # The pull requests merged in the last seven days; a branch is deleted when
+  # its pull request is merged.
+  merged:
+    point: true
+    rows:
+      - {vcs.repository.name: frontend, vcs.repository.url.full: "https://github.com/example-shop/frontend", vcs.ref.head.name: fix/SHOP-2298-cart-badge-count}
+      - {vcs.repository.name: frontend, vcs.repository.url.full: "https://github.com/example-shop/frontend", vcs.ref.head.name: feature/SHOP-2259-wishlist-sharing}
+      - {vcs.repository.name: frontend, vcs.repository.url.full: "https://github.com/example-shop/frontend", vcs.ref.head.name: dependabot/npm_and_yarn/vite-6.0.5}
+      - {vcs.repository.name: frontend, vcs.repository.url.full: "https://github.com/example-shop/frontend", vcs.ref.head.name: chore/SHOP-2301-eslint-flat-config}
+      - {vcs.repository.name: api-gateway, vcs.repository.url.full: "https://github.com/example-shop/api-gateway", vcs.ref.head.name: feature/SHOP-2231-rate-limit-headers}
+      - {vcs.repository.name: api-gateway, vcs.repository.url.full: "https://github.com/example-shop/api-gateway", vcs.ref.head.name: fix/SHOP-2306-grpc-keepalive}
+      - {vcs.repository.name: api-gateway, vcs.repository.url.full: "https://github.com/example-shop/api-gateway", vcs.ref.head.name: dependabot/go_modules/google.golang.org/grpc-1.68.1}
+      - {vcs.repository.name: catalog-service, vcs.repository.url.full: "https://github.com/example-shop/catalog-service", vcs.ref.head.name: fix/SHOP-2289-null-brand-facet}
+      - {vcs.repository.name: catalog-service, vcs.repository.url.full: "https://github.com/example-shop/catalog-service", vcs.ref.head.name: feature/SHOP-2262-bulk-price-import}
+      - {vcs.repository.name: cart-service, vcs.repository.url.full: "https://github.com/example-shop/cart-service", vcs.ref.head.name: fix/SHOP-2295-merge-guest-cart}
+      - {vcs.repository.name: checkout-service, vcs.repository.url.full: "https://github.com/example-shop/checkout-service", vcs.ref.head.name: fix/SHOP-2305-idempotency-key-ttl}
+      - {vcs.repository.name: checkout-service, vcs.repository.url.full: "https://github.com/example-shop/checkout-service", vcs.ref.head.name: feature/SHOP-2244-address-validation}
+      - {vcs.repository.name: checkout-service, vcs.repository.url.full: "https://github.com/example-shop/checkout-service", vcs.ref.head.name: chore/SHOP-2299-flyway-baseline}
+      - {vcs.repository.name: inventory-service, vcs.repository.url.full: "https://github.com/example-shop/inventory-service", vcs.ref.head.name: feature/SHOP-2219-backorder-flag}
+      - {vcs.repository.name: inventory-service, vcs.repository.url.full: "https://github.com/example-shop/inventory-service", vcs.ref.head.name: fix/SHOP-2303-negative-stock-guard}
+      - {vcs.repository.name: fraud-service, vcs.repository.url.full: "https://github.com/example-shop/fraud-service", vcs.ref.head.name: chore/SHOP-2280-ruleset-2026-12}
+      - {vcs.repository.name: payment-service, vcs.repository.url.full: "https://github.com/example-shop/payment-service", vcs.ref.head.name: fix/SHOP-2312-webhook-signature-skew}
+      - {vcs.repository.name: payment-service, vcs.repository.url.full: "https://github.com/example-shop/payment-service", vcs.ref.head.name: feature/SHOP-2268-refund-partial-capture}
+      - {vcs.repository.name: payment-service, vcs.repository.url.full: "https://github.com/example-shop/payment-service", vcs.ref.head.name: dependabot/npm_and_yarn/mysql2-3.11.5}
+      - {vcs.repository.name: user-service, vcs.repository.url.full: "https://github.com/example-shop/user-service", vcs.ref.head.name: feature/SHOP-2270-passkey-login}
+      - {vcs.repository.name: user-service, vcs.repository.url.full: "https://github.com/example-shop/user-service", vcs.ref.head.name: fix/SHOP-2300-email-case-fold}
+      - {vcs.repository.name: order-service, vcs.repository.url.full: "https://github.com/example-shop/order-service", vcs.ref.head.name: feature/SHOP-2246-warehouse-export-feed}
+      - {vcs.repository.name: order-service, vcs.repository.url.full: "https://github.com/example-shop/order-service", vcs.ref.head.name: fix/SHOP-2308-kafka-rebalance-timeout}
+      - {vcs.repository.name: notification-service, vcs.repository.url.full: "https://github.com/example-shop/notification-service", vcs.ref.head.name: fix/SHOP-2293-unsubscribe-footer}
+      - {vcs.repository.name: search-service, vcs.repository.url.full: "https://github.com/example-shop/search-service", vcs.ref.head.name: renovate/elasticsearch-8.x}
+      - {vcs.repository.name: search-service, vcs.repository.url.full: "https://github.com/example-shop/search-service", vcs.ref.head.name: fix/SHOP-2297-stopword-regression}
+      - {vcs.repository.name: recommendation-service, vcs.repository.url.full: "https://github.com/example-shop/recommendation-service", vcs.ref.head.name: feature/SHOP-2257-cold-start-fallback}
+      - {vcs.repository.name: assistant-service, vcs.repository.url.full: "https://github.com/example-shop/assistant-service", vcs.ref.head.name: fix/SHOP-2309-tool-timeout}
+      - {vcs.repository.name: assistant-service, vcs.repository.url.full: "https://github.com/example-shop/assistant-service", vcs.ref.head.name: feature/SHOP-2285-streaming-responses}
+      - {vcs.repository.name: assistant-service, vcs.repository.url.full: "https://github.com/example-shop/assistant-service", vcs.ref.head.name: chore/SHOP-2304-prompt-cache-breakpoints}
+      - {vcs.repository.name: assistant-service, vcs.repository.url.full: "https://github.com/example-shop/assistant-service", vcs.ref.head.name: fix/SHOP-2314-empty-search-results}
+
+scopes:
+  - {prefix: vcs.ref.count, entity: repository}
+  - {prefix: vcs.ref., entity: branch}
+  - {prefix: vcs.change.duration, entity: branch}
+  - {prefix: vcs.change.time_to_approval, entity: approved}
+  - {prefix: vcs.change.time_to_merge, entity: merged}
+
+dimensions:
+  # The scraper only looks at branches, and compares each with the default one.
+  vcs.ref.type: [branch]
+  vcs.ref.base.name: [main]
+  vcs.ref.base.type: [branch]
+
+defaults:
+  entity: repository
+  # Nothing that happens to the shop's own systems changes what GitHub says.
+  role: none
+
+metrics:
+  vcs.repository.count: {entity: instance, model: constant, value: 14}
+
+  # ---- per repository
+  # Open pull requests are the weight rounded, merged ones twice the weight.
+  vcs.change.count:
+    model: constant
+    value: 1
+    weights:
+      vcs.change.state: {open: 1, merged: 2}
+      vcs.repository.name:
+        frontend: 1.9
+        api-gateway: 1.25
+        catalog-service: 1.0
+        cart-service: 0.6
+        checkout-service: 1.5
+        inventory-service: 1.0
+        fraud-service: 0.6
+        payment-service: 1.25
+        user-service: 1.0
+        order-service: 1.0
+        notification-service: 0.6
+        search-service: 1.0
+        recommendation-service: 0.6
+        assistant-service: 1.9
+  # main, the branches above, and in four repositories one just created.
+  vcs.ref.count:
+    model: constant
+    value: 1
+    weights:
+      vcs.repository.name:
+        frontend: 4
+        api-gateway: 2
+        catalog-service: 3
+        cart-service: 2
+        checkout-service: 3
+        inventory-service: 2
+        fraud-service: 2
+        payment-service: 3
+        user-service: 2
+        order-service: 2
+        notification-service: 2
+        search-service: 2
+        recommendation-service: 3
+        assistant-service: 3
+  vcs.contributor.count: {model: constant, value: 6, spread: 0.35}
+
+  # ---- per branch
+  # Its age: the time since its first commit, which starts again when the
+  # branch is merged and the next piece of work takes its place. How long a
+  # branch lives depends on what it is for: a fix a few days, a dependency
+  # bump up to a week, a feature a fortnight or so.
+  vcs.ref.time:
+    model: age
+    period: 1382400
+    cases: &lifetimes
+      - {when: {vcs.ref.head.name: "fix/*"}, period: 345600}
+      - {when: {vcs.ref.head.name: ["dependabot/*", "renovate/*"]}, period: 604800}
+      - {when: {vcs.ref.head.name: "chore/*"}, period: 864000}
+      - {when: {vcs.ref.head.name: "experiment/*"}, period: 2592000}
+  # How long its pull request has been open: the bots open theirs with the
+  # branch, and the team opens a draft with the first push, so as long as the
+  # branch has existed.
+  vcs.change.duration:
+    model: age
+    period: 1382400
+    twin: vcs.ref.time
+    cases: *lifetimes
+  # Lines changed against main: the weights are hundreds of lines added. A
+  # dependency bump touches a manifest and a lock file, a feature far more.
+  vcs.ref.lines_delta:
+    model: constant
+    value: 100
+    spread: 0.3
+    weights:
+      vcs.line_change.type: {added: 1, removed: 0.4}
+      vcs.ref.head.name:
+        feature/SHOP-2291-gift-card-redemption: 4.2
+        dependabot/npm_and_yarn/express-4.21.2: 0.3
+        fix/SHOP-2317-retry-budget: 0.6
+        feature/SHOP-2254-variant-swatches: 3.1
+        fix/SHOP-2302-rounding-on-discount: 0.4
+        feature/SHOP-2188-split-payments: 8.8
+        renovate/spring-boot-3.5.x: 0.2
+        chore/SHOP-2275-testcontainers-migration: 2.4
+        feature/SHOP-2284-velocity-rule-tuning: 1.9
+        feature/SHOP-2296-paylane-3ds2: 5.4
+        dependabot/nuget/Microsoft.Data.SqlClient-6.0.2: 0.1
+        fix/SHOP-2311-duplicate-order-events: 0.9
+        dependabot/pip/jinja2-3.1.6: 0.03
+        feature/SHOP-2240-synonym-expansion: 3.6
+        experiment/SHOP-2263-embedding-cache: 6.7
+        feature/SHOP-2307-order-status-tool: 2.8
+        chore/bump-anthropic-sdk: 0.12
+  # Commits ahead of main (the weights) and behind it. The bots' branches
+  # carry one commit; the longer a branch lives the further main moves on,
+  # and it has moved at least one commit since each of these was cut.
+  vcs.ref.revisions_delta:
+    model: constant
+    value: 1
+    spread: 0.1
+    weights:
+      vcs.revision_delta.direction: {ahead: 1, behind: 0.65}
+      vcs.ref.head.name:
+        feature/SHOP-2291-gift-card-redemption: 7
+        dependabot/npm_and_yarn/express-4.21.2: 1
+        fix/SHOP-2317-retry-budget: 2
+        feature/SHOP-2254-variant-swatches: 5
+        fix/SHOP-2302-rounding-on-discount: 1
+        feature/SHOP-2188-split-payments: 12
+        renovate/spring-boot-3.5.x: 1
+        chore/SHOP-2275-testcontainers-migration: 5
+        feature/SHOP-2284-velocity-rule-tuning: 3
+        feature/SHOP-2296-paylane-3ds2: 7
+        dependabot/nuget/Microsoft.Data.SqlClient-6.0.2: 1
+        fix/SHOP-2311-duplicate-order-events: 3
+        dependabot/pip/jinja2-3.1.6: 1
+        feature/SHOP-2240-synonym-expansion: 6
+        experiment/SHOP-2263-embedding-cache: 5
+        feature/SHOP-2307-order-status-tool: 3
+        chore/bump-anthropic-sdk: 1
+
+  # ---- per approved open pull request: from opening to the approval (the
+  # weights are days). Minutes for a bot's bump, an hour or so for a fix, the
+  # better part of a day for the larger ones: well inside the time each has
+  # been open.
+  vcs.change.time_to_approval:
+    model: constant
+    value: 86400
+    weights:
+      vcs.ref.head.name:
+        feature/SHOP-2291-gift-card-redemption: 0.3
+        fix/SHOP-2302-rounding-on-discount: 0.06
+        renovate/spring-boot-3.5.x: 0.02
+        chore/SHOP-2275-testcontainers-migration: 0.45
+        feature/SHOP-2296-paylane-3ds2: 0.7
+        fix/SHOP-2311-duplicate-order-events: 0.03
+        feature/SHOP-2240-synonym-expansion: 0.2
+
+  # ---- per merged pull request: from opening to the merge (the weights are
+  # days).
+  vcs.change.time_to_merge:
+    model: constant
+    value: 86400
+    weights:
+      vcs.ref.head.name:
+        fix/SHOP-2298-cart-badge-count: 0.21
+        feature/SHOP-2259-wishlist-sharing: 4.6
+        dependabot/npm_and_yarn/vite-6.0.5: 0.8
+        chore/SHOP-2301-eslint-flat-config: 1.4
+        feature/SHOP-2231-rate-limit-headers: 3.4
+        fix/SHOP-2306-grpc-keepalive: 0.3
+        dependabot/go_modules/google.golang.org/grpc-1.68.1: 0.9
+        fix/SHOP-2289-null-brand-facet: 0.9
+        feature/SHOP-2262-bulk-price-import: 5.8
+        fix/SHOP-2295-merge-guest-cart: 1.2
+        fix/SHOP-2305-idempotency-key-ttl: 0.15
+        feature/SHOP-2244-address-validation: 6.4
+        chore/SHOP-2299-flyway-baseline: 0.7
+        feature/SHOP-2219-backorder-flag: 5.2
+        fix/SHOP-2303-negative-stock-guard: 0.4
+        chore/SHOP-2280-ruleset-2026-12: 1.1
+        fix/SHOP-2312-webhook-signature-skew: 0.34
+        feature/SHOP-2268-refund-partial-capture: 3.9
+        dependabot/npm_and_yarn/mysql2-3.11.5: 2.1
+        feature/SHOP-2270-passkey-login: 8.6
+        fix/SHOP-2300-email-case-fold: 0.5
+        feature/SHOP-2246-warehouse-export-feed: 2.3
+        fix/SHOP-2308-kafka-rebalance-timeout: 0.25
+        fix/SHOP-2293-unsubscribe-footer: 0.6
+        renovate/elasticsearch-8.x: 1.9
+        fix/SHOP-2297-stopword-regression: 0.45
+        feature/SHOP-2257-cold-start-fallback: 3.2
+        fix/SHOP-2309-tool-timeout: 0.11
+        feature/SHOP-2285-streaming-responses: 4.1
+        chore/SHOP-2304-prompt-cache-breakpoints: 0.9
+        fix/SHOP-2314-empty-search-results: 0.2

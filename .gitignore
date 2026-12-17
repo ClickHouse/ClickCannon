@@ -45,3 +45,12 @@ trace_data/*native*
 sync*.sh
 runloop.sh
 *.sql
+
+# otelsim: the catalog, overlays, topology and table definitions are embedded
+# in the binary, and the default spec is a deliverable. Keep these after the
+# patterns above: the last pattern that matches a file decides.
+!internal/otelsim/**/*.yaml
+!internal/otelsim/**/*.sql
+!otelsim.default.yaml
+!docker/**/*.yaml
+/otelsim-sync

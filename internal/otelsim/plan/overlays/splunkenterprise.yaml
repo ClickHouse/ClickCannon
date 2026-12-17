@@ -1,0 +1,607 @@
+# Splunk Enterprise, as the collector's splunkenterprise receiver reports it,
+# plus the logs Splunk writes about itself (metrics.log, splunkd.log,
+# scheduler.log, license_usage.log).
+#
+# No simulated service uses Splunk, so the deployment is made up, but it is one
+# an online shop would run beside its cluster: Splunk Enterprise 9.3.2 on five
+# EC2 hosts.
+#
+#   splunk-idx-01..03   an indexer cluster of three peers (replication factor
+#                       2, search factor 2, one pipeline set each)
+#   splunk-cm-01        the cluster manager, also license manager and
+#                       monitoring console
+#   splunk-sh-01        the search head (dashboards and 46 scheduled searches)
+#
+# The shop's logs arrive through the HTTP event collector: container logs of
+# the shop's services in `shop_app`, the web access log in `shop_web`, order
+# and payment audit events in `shop_orders`, the platform's own containers and
+# Kubernetes events in `k8s`, and what names no index in `main`. Together
+# with Splunk's own indexes that is 5.8 GB a day, 4.1 GB of it counted against
+# a 10 GB licence.
+#
+# One receiver reads the whole deployment, so every metric is under its one
+# resource, and the hosts are told apart by `splunk.host`. The logs are each
+# host's own files: a line is under the name of the host that wrote it.
+#
+# The receiver is given three endpoints, and what a metric describes follows
+# from the one it is read from:
+#   indexer (splunk-idx-01)   throughput, queues, data/indexes-extended: these
+#                             are the numbers of that one peer
+#   cluster manager           health report, KV store, licence, rolling restart
+#   search head               dispatch artifacts and the search probe; and the
+#                             searches the receiver runs over the last ten
+#                             minutes of _internal and _introspection, whose
+#                             results name a `splunk.host` or an index
+#
+# Some values are not in the unit the definitions give, because the receiver
+# passes on what Splunk returns: the scheduler's latency and run time are
+# seconds, the pipeline set count is a count, the average rate is KB a second.
+unit: splunkenterprise
+
+instances: 1
+
+entities:
+  # The three peers. `guid` and `p` are attributes of no metric, so they are
+  # never reported: the log lines use them (the peer's GUID and the leading
+  # digits of its thread ids).
+  indexer:
+    point: true
+    rows:
+      - {splunk.host: splunk-idx-01, guid: 7C2E5F4A-91B3-4D6E-8A0F-3B5C7D9E1F20, p: "35"}
+      - {splunk.host: splunk-idx-02, guid: B40D6E13-2F8A-47C5-9E61-0A3D5F7B9C42, p: "41"}
+      - {splunk.host: splunk-idx-03, guid: 19A7C3E5-6B8D-4F02-A4C6-E8D0B2F46A75, p: "29"}
+  # splunkd on each peer, on the search head and on the cluster manager. They
+  # report no metric: they are whose log a line is in.
+  peer:
+    in: indexer
+    rows:
+      - {host.name: "{splunk.host}"}
+  sh:
+    rows:
+      - {host.name: splunk-sh-01}
+  cm:
+    rows:
+      - {host.name: splunk-cm-01}
+  # The scheduler's searches report the `host` field of scheduler.log.
+  search_head:
+    point: true
+    rows:
+      - {splunk.host: splunk-sh-01}
+  # The dispatch artifacts carry the endpoint the receiver was given.
+  search_head_endpoint:
+    point: true
+    rows:
+      - {splunk.host: "https://splunk-sh-01.production.internal:8089"}
+  # The indexes with data in them.
+  index:
+    point: true
+    attrs:
+      splunk.index.name: [_audit, _internal, _introspection, _metrics, k8s, main, shop_app, shop_orders, shop_web]
+  # What the licence manager is told every minute: one line of
+  # license_usage.log per source, source type and index, with the bytes of
+  # that minute. Only the log uses these. license_usage.log calls the main
+  # index `default`.
+  license_source:
+    in: cm
+    point: true
+    rows:
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:api-gateway", lb: "{int:280142:379016}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:frontend", lb: "{int:214226:289836}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:catalog-service", lb: "{int:181268:245246}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:checkout-service", lb: "{int:148311:200656}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:cart-service", lb: "{int:131832:178360}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:search-service", lb: "{int:131832:178360}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:recommendation-service", lb: "{int:98874:133770}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:user-service", lb: "{int:98874:133770}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:order-service", lb: "{int:82395:111475}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:inventory-service", lb: "{int:82395:111475}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:payment-service", lb: "{int:65916:89180}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:fraud-service", lb: "{int:49437:66885}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:notification-service", lb: "{int:49437:66885}"}
+      - {lidx: shop_app, lsrc: "http:shop-app", lst: "kube:container:assistant-service", lb: "{int:32958:44590}"}
+      - {lidx: k8s, lsrc: "http:k8s-platform", lst: "kube:container:otel-collector", lb: "{int:216762:293266}"}
+      - {lidx: k8s, lsrc: "http:k8s-platform", lst: "kube:events", lb: "{int:102677:138915}"}
+      - {lidx: k8s, lsrc: "http:k8s-platform", lst: "kube:container:coredns", lb: "{int:96972:131198}"}
+      - {lidx: k8s, lsrc: "http:k8s-platform", lst: "kube:container:aws-node", lb: "{int:79859:108045}"}
+      - {lidx: k8s, lsrc: "http:k8s-platform", lst: "kube:container:kube-proxy", lb: "{int:74156:100328}"}
+      - {lidx: shop_web, lsrc: "http:shop-web", lst: "access_combined", lb: "{int:285213:385875}"}
+      - {lidx: shop_orders, lsrc: "http:shop-orders", lst: "shop:order:audit", lb: "{int:53239:72029}"}
+      - {lidx: shop_orders, lsrc: "http:shop-orders", lst: "shop:payment:audit", lb: "{int:22817:30871}"}
+      - {lidx: default, lsrc: "http:deploy-events", lst: "_json", lb: "{int:12676:17150}"}
+  # A dozen of the search head's scheduled searches, for scheduler.log: the
+  # name, the hash in its search ids, and how long it runs and how many
+  # results it returns.
+  saved_search:
+    in: sh
+    point: true
+    rows:
+      - {ss: "Checkout - error rate over threshold", rmd5: 5b9f3b4d6b0a4f6c, rt: "{lognorm:1.4:0.35:3}", rc: "{pick:0|0|0|0|0|0|0|1}"}
+      - {ss: "Payments - declined ratio", rmd5: e1c4a0b7d93f5a62, rt: "{lognorm:1.1:0.35:3}", rc: "{pick:0|0|0|0|0|0|0|1}"}
+      - {ss: "Orders - placed per minute", rmd5: 2f8d6a914c0e7b35, rt: "{lognorm:0.9:0.3:3}", rc: "{int:14:16}"}
+      - {ss: "Web - 5xx responses by route", rmd5: a47c19e05d2b8f63, rt: "{lognorm:2.3:0.4:3}", rc: "{int:0:6}"}
+      - {ss: "Web - p95 latency by route", rmd5: 93b05e7f1a6c4d28, rt: "{lognorm:4.8:0.4:3}", rc: "{int:18:24}"}
+      - {ss: "Inventory - stock sync failures", rmd5: 6d1f8a3c9e057b24, rt: "{lognorm:1.2:0.35:3}", rc: "{pick:0|0|0|0|0|0|1|2}"}
+      - {ss: "Fraud - high risk orders", rmd5: c85e2b7049f3a16d, rt: "{lognorm:1.7:0.35:3}", rc: "{int:0:4}"}
+      - {ss: "Search - zero result queries", rmd5: 0b9a4f6e3d7c1852, rt: "{lognorm:2.9:0.4:3}", rc: "{int:6:38}"}
+      - {ss: "Kafka - orders consumer lag", rmd5: 7e3c5d0a8b1f4926, rt: "{lognorm:0.8:0.3:3}", rc: "{pick:0|0|0|0|0|0|0|1}"}
+      - {ss: "K8s - container restarts", rmd5: f02a6c9d4e8b3175, rt: "{lognorm:1.9:0.4:3}", rc: "{int:0:3}"}
+      - {ss: "K8s - OOMKilled containers", rmd5: 48d7b1e3a05c9f62, rt: "{lognorm:1.5:0.35:3}", rc: "{pick:0|0|0|0|0|0|0|1}"}
+      - {ss: "Splunk - license usage by index", rmd5: d6a91c4f7b2e0358, rt: "{lognorm:3.6:0.4:3}", rc: "5"}
+
+scopes:
+  - {prefix: splunk.data.indexes.extended., entity: index}
+  - {prefix: splunk.indexes., entity: index}
+  - {prefix: splunk.scheduler., entity: search_head}
+  - {prefix: splunk.server.searchartifacts., entity: search_head_endpoint}
+
+dimensions:
+  # Every data point says which splunkd answered.
+  splunk.splunkd.version: ["9.3.2"]
+  splunk.splunkd.build: [d8bb32809498]
+
+metrics:
+  # ---- the indexers, as the search head's searches see them
+  # 5.78 GB a day is 70.1 KB a second for the ten calls a second that stand
+  # in for the shop's traffic: 7.01 KB a call, and each peer indexes a third.
+  # A third of the volume is Splunk's own logging, which does not follow the
+  # shop's day.
+  splunk.indexer.avg.rate: {entity: indexer, model: level, base: 7.015, per: calls, load: 0.7, noise: 0.08}
+  # metrics.log, group=pipeline, processor=indexer, summed over ten minutes.
+  splunk.indexer.cpu.time: {entity: indexer, model: level, base: 0.072, per: calls, load: 0.7, noise: 0.12}
+  splunk.indexer.raw.write.time: {entity: indexer, model: level, base: 0.198, per: calls, load: 0.7, noise: 0.12, role: latency}
+  # How full each queue is, in percent, over the last ten minutes. Next to
+  # nothing while the disks keep up. The queues hold half a megabyte to six,
+  # so when the disks fall behind the index queue is full within a minute
+  # and each queue before it soon after.
+  splunk.parse.queue.ratio: {entity: indexer, model: ratio, base: 0.15, max: 100, load: 0.6, noise: 0.1, role: saturation}
+  splunk.aggregation.queue.ratio: {entity: indexer, model: ratio, base: 0.25, max: 100, load: 0.6, noise: 0.1, role: saturation}
+  splunk.typing.queue.ratio: {entity: indexer, model: ratio, base: 0.38, max: 100, load: 0.6, noise: 0.1, role: saturation}
+  splunk.indexer.queue.ratio: {entity: indexer, model: ratio, base: 0.66, max: 100, load: 0.6, noise: 0.1, role: saturation}
+  splunk.pipeline.set.count: {entity: indexer, model: constant, value: 1}
+  # The bucket copies each peer holds, as the cluster manager counts them.
+  splunk.buckets.searchable.status:
+    entity: indexer
+    model: constant
+    value: 1
+    attrs: {splunk.indexer.searchable: ["Yes"]}
+    weights: {splunk.host: {splunk-idx-01: 393, splunk-idx-02: 401, splunk-idx-03: 386}}
+  # Reads and writes per sampling interval of the IOStats introspection, for
+  # every instance that sends _introspection. The indexers work their disks,
+  # volumes provisioned for 3000 operations a second, and saturated means
+  # that they are at that limit. The cluster manager and the search head
+  # hardly use theirs, whatever the indexers go through.
+  splunk.io.avg.iops:
+    model: ratio
+    base: 1400
+    max: 3000
+    load: 0.4
+    noise: 0.12
+    role: saturation
+    attrs: {splunk.host: [splunk-cm-01, splunk-idx-01, splunk-idx-02, splunk-idx-03, splunk-sh-01]}
+    cases:
+      - {when: {splunk.host: splunk-cm-01}, base: 182, role: none}
+      - {when: {splunk.host: splunk-sh-01}, base: 518, role: none}
+
+  # ---- splunk-idx-01, read directly
+  # average_KBps of that peer times 1000.
+  splunk.indexer.throughput:
+    model: level
+    base: 2338
+    per: calls
+    load: 0.7
+    noise: 0.1
+    attrs: {splunk.indexer.status: [normal]}
+  # A snapshot of every queue: the bytes waiting in it and how many entries
+  # that is. A queue holds half a megabyte unless a case says otherwise. The
+  # event collector's queue and the pipeline's have a few events in them, the
+  # one that receives what the search head and the cluster manager forward
+  # has none, and all of these fill when the peer cannot write fast enough.
+  # The others are not in the path of the shop's data and stay empty.
+  splunk.server.introspection.queues.current.bytes:
+    model: ratio
+    base: 0
+    max: 512000
+    load: 0.6
+    noise: 0.1
+    role: saturation
+    twin: splunk.server.introspection.queues.current
+    attrs:
+      splunk.queue.name: [AEQ, AQ, AuditQueue, aggQueue, fschangemanager_queue, httpInputQ, indexQueue, nullQueue, parsingQueue, rulesetQueue, splunktcpin, stashparsing, tcpin_cooked_pqueue, typingQueue]
+    cases:
+      - {when: {splunk.queue.name: [AEQ, AQ, AuditQueue, fschangemanager_queue, nullQueue, stashparsing, tcpin_cooked_pqueue]}, role: none}
+      - {when: {splunk.queue.name: httpInputQ}, base: 2760}
+      - {when: {splunk.queue.name: parsingQueue}, base: 9440, max: 6291456}
+      - {when: {splunk.queue.name: aggQueue}, base: 2620, max: 1048576}
+      - {when: {splunk.queue.name: typingQueue}, base: 1950}
+      - {when: {splunk.queue.name: rulesetQueue}, base: 1940}
+      - {when: {splunk.queue.name: indexQueue}, base: 3380}
+  # An entry is an event of some 480 bytes, or in the parsing queue a chunk
+  # of 2.4 KB, and what the event collector takes in comes to 690.
+  splunk.server.introspection.queues.current:
+    model: ratio
+    base: 0
+    max: 1067
+    load: 0.6
+    noise: 0.1
+    role: saturation
+    attrs:
+      splunk.queue.name: [AEQ, AQ, AuditQueue, aggQueue, fschangemanager_queue, httpInputQ, indexQueue, nullQueue, parsingQueue, rulesetQueue, splunktcpin, stashparsing, tcpin_cooked_pqueue, typingQueue]
+    cases:
+      - {when: {splunk.queue.name: [AEQ, AQ, AuditQueue, fschangemanager_queue, nullQueue, stashparsing, tcpin_cooked_pqueue]}, role: none}
+      - {when: {splunk.queue.name: httpInputQ}, base: 4, max: 742}
+      - {when: {splunk.queue.name: parsingQueue}, base: 4, max: 2666}
+      - {when: {splunk.queue.name: aggQueue}, base: 5, max: 2000}
+      - {when: {splunk.queue.name: typingQueue}, base: 4, max: 1050}
+      - {when: {splunk.queue.name: rulesetQueue}, base: 4, max: 1056}
+      - {when: {splunk.queue.name: indexQueue}, base: 7, max: 1060}
+
+  # ---- the indexes on splunk-idx-01 (data/indexes-extended). The endpoint
+  # gives megabytes and the receiver multiplies them out. Everything grows
+  # with the shop, by 0.08% a day.
+  splunk.data.indexes.extended.total.size:
+    model: constant
+    value: 1048576
+    growth: 0.0008
+    weights:
+      splunk.index.name: {_audit: 7581, _internal: 10212, _introspection: 1689, _metrics: 611, k8s: 9347, main: 2796, shop_app: 26871, shop_orders: 16402, shop_web: 11538}
+  # The compressed journal is roughly a third of what an index takes.
+  splunk.data.indexes.extended.raw.size:
+    model: constant
+    value: 1048576
+    growth: 0.0008
+    weights:
+      splunk.index.name: {_audit: 2527, _internal: 3177, _introspection: 439, _metrics: 262, k8s: 2804, main: 839, shop_app: 8061, shop_orders: 3579, shop_web: 3846}
+  splunk.data.indexes.extended.event.count:
+    model: constant
+    value: 1
+    growth: 0.0008
+    weights:
+      splunk.index.name: {_audit: 70655912, _internal: 99143870, _introspection: 3934561, _metrics: 12205733, k8s: 51584402, main: 19542688, shop_app: 181782469, shop_orders: 50437126, shop_web: 84724915}
+  # The same events by where their buckets are: homePath (hot and warm) is
+  # capped at about a third of every index, the rest has moved to coldPath,
+  # and nothing is thawed.
+  splunk.data.indexes.extended.bucket.event.count:
+    model: constant
+    value: 1
+    growth: 0.0008
+    attrs: {splunk.bucket.dir: [cold, home, thawed]}
+    weights:
+      splunk.index.name: {_audit: 70655912, _internal: 99143870, _introspection: 3934561, _metrics: 12205733, k8s: 51584402, main: 19542688, shop_app: 181782469, shop_orders: 50437126, shop_web: 84724915}
+      splunk.bucket.dir: {cold: 0.69, home: 0.31, thawed: 0}
+  splunk.data.indexes.extended.bucket.count:
+    model: constant
+    value: 1
+    weights:
+      splunk.index.name: {_audit: 58, _internal: 46, _introspection: 16, _metrics: 13, k8s: 42, main: 31, shop_app: 88, shop_orders: 52, shop_web: 47}
+  splunk.data.indexes.extended.bucket.hot.count:
+    model: constant
+    value: 1
+    attrs: {splunk.bucket.dir: [hot]}
+    weights:
+      splunk.index.name: {_audit: 2, _internal: 4, _introspection: 2, _metrics: 2, k8s: 3, main: 2, shop_app: 5, shop_orders: 2, shop_web: 3}
+  splunk.data.indexes.extended.bucket.warm.count:
+    model: constant
+    value: 1
+    attrs: {splunk.bucket.dir: [warm]}
+    weights:
+      splunk.index.name: {_audit: 16, _internal: 11, _introspection: 3, _metrics: 2, k8s: 10, main: 8, shop_app: 22, shop_orders: 14, shop_web: 12}
+
+  # ---- the indexes across the three peers (a search over data/indexes)
+  # The sum over the peers, their average, and the average as a share of
+  # maxTotalDataSizeMB, which is left at its default of 500 GB.
+  splunk.indexes.size:
+    model: constant
+    value: 1
+    growth: 0.0008
+    weights:
+      splunk.index.name: {_audit: 22.21, _internal: 29.92, _introspection: 4.95, _metrics: 1.79, k8s: 27.38, main: 8.19, shop_app: 78.72, shop_orders: 48.05, shop_web: 33.8}
+  splunk.indexes.avg.size:
+    model: constant
+    value: 1
+    growth: 0.0008
+    weights:
+      splunk.index.name: {_audit: 7.4, _internal: 9.97, _introspection: 1.65, _metrics: 0.6, k8s: 9.13, main: 2.73, shop_app: 26.24, shop_orders: 16.02, shop_web: 11.27}
+  splunk.indexes.avg.usage:
+    model: constant
+    value: 1
+    growth: 0.0008
+    weights:
+      splunk.index.name: {_audit: 1.52, _internal: 2.04, _introspection: 0.34, _metrics: 0.12, k8s: 1.87, main: 0.56, shop_app: 5.37, shop_orders: 3.28, shop_web: 2.31}
+  # Days back to the oldest event: the retention of the index, or for the
+  # indexes that keep everything the age of the deployment.
+  splunk.indexes.median.data.age:
+    model: constant
+    value: 1
+    weights:
+      splunk.index.name: {_audit: 412, _internal: 30, _introspection: 14, _metrics: 14, k8s: 30, main: 412, shop_app: 30, shop_orders: 365, shop_web: 90}
+  # Hot and warm buckets of the peer that answered last.
+  splunk.indexes.bucket.count:
+    model: constant
+    value: 1
+    weights:
+      splunk.index.name: {_audit: 18, _internal: 15, _introspection: 5, _metrics: 4, k8s: 13, main: 10, shop_app: 27, shop_orders: 16, shop_web: 15}
+
+  # ---- licence
+  # Bytes counted against the licence in the last ten minutes, by index: 5083
+  # bytes a call for 600 seconds, split as the indexes share the volume.
+  # Splunk's own indexes are free.
+  splunk.license.index.usage:
+    model: level
+    base: 3049725
+    per: calls
+    load: 1
+    noise: 0.05
+    attrs: {splunk.index.name: [default, k8s, shop_app, shop_orders, shop_web]}
+    weights: {splunk.index.name: {default: 0.0049, k8s: 0.22, shop_app: 0.6357, shop_orders: 0.0293, shop_web: 0.11}}
+  # A term licence with 200 days left, one second less every second.
+  splunk.license.expiration.seconds_remaining:
+    model: constant
+    value: 17280000
+    growth: -0.005
+    role: none
+    attrs:
+      splunk.license.status: [VALID]
+      splunk.license.label: ["Splunk Enterprise Term License - No Enforcement"]
+      splunk.license.type: [enterprise]
+
+  # ---- the cluster manager
+  # Every feature of its health report and of the groups they form: 1 unless
+  # the feature is red.
+  splunk.health:
+    model: constant
+    value: 1
+    attrs:
+      splunk.feature.health: [green]
+      splunk.feature:
+        - Data Forwarding
+        - Splunk-2-Splunk Forwarding
+        - TCPOutAutoLB-0
+        - File Monitor Input
+        - BatchReader-0
+        - Forwarder Ingestion Latency
+        - Ingestion Latency
+        - Real-time Reader-0
+        - Index Processor
+        - Buckets
+        - Disk Space
+        - Index Optimization
+        - Indexer Clustering
+        - Cluster Bundles
+        - Data Durability
+        - Data Searchable
+        - Indexers
+        - Indexing Ready
+        - Resource Usage
+        - IOWait
+        - Search Scheduler
+        - Search Lag
+        - Searches Delayed
+        - Searches Skipped in the last 24 hours
+  splunk.indexer.rollingrestart.status:
+    model: constant
+    value: 0
+    attrs: {splunk.searchable.restart: [false], splunk.rollingorrestart: [false]}
+  # Its own KV store, a single member.
+  splunk.kvstore.status:
+    model: constant
+    value: 1
+    attrs: {splunk.kvstore.status.value: [ready], splunk.kvstore.storage_engine: [wiredTiger], splunk.kvstore.external: ["false"]}
+  splunk.kvstore.replication.status:
+    model: constant
+    value: 1
+    attrs: {splunk.kvstore.status.value: [KV store captain], splunk.kvstore.storage_engine: [wiredTiger]}
+  splunk.kvstore.backup.status:
+    model: constant
+    value: 1
+    attrs: {splunk.kvstore.status.value: [Ready]}
+
+  # ---- the search head
+  # 46 scheduled searches, about 160 runs an hour. Seconds, both of them.
+  splunk.scheduler.avg.execution.latency: {model: level, base: 1, load: 0.2, noise: 0.25, min: 0, role: latency}
+  splunk.scheduler.avg.run.time: {model: level, base: 2.3, load: 0.2, noise: 0.2, min: 0.2, role: latency}
+  # Nothing is skipped, until the searches that run leave no room for the
+  # ones that are due.
+  splunk.scheduler.completion.ratio: {model: level, base: 100, load: 0, noise: 0, max: 100, surge: -22.5, role: saturation}
+  # The search the receiver runs to see that searching works: a tstats count
+  # over _introspection.
+  splunk.search.initiation: {model: constant, value: 1}
+  splunk.search.success: {model: constant, value: 1}
+  splunk.search.duration: {model: level, base: 0.31, load: 0.2, noise: 0.25, min: 0.08, role: latency}
+  splunk.search.status:
+    model: state
+    by: splunk.search.state
+    current: DONE
+    attrs: {splunk.search.state: [DONE, FAILED, FINALIZING, PARSING, PAUSED, QUEUED, RUNNING, CONTROL_ERROR]}
+  # The dispatch directory: what scheduled searches left behind (kept for
+  # twice their period) and what people ran. Counts add up both ways: ad hoc
+  # plus scheduled is completed plus incomplete; sizes are megabytes. A
+  # search that takes four times as long is unfinished four times as long:
+  # more of the same artifacts are incomplete and as many fewer completed.
+  # Searches that fail leave artifacts nothing can read.
+  splunk.server.searchartifacts.scheduled: {model: level, base: 148, load: 0.3, noise: 0.04, twin: splunk.server.searchartifacts.completed}
+  splunk.server.searchartifacts.adhoc: {model: level, base: 23, load: 0.3, noise: 0.04, twin: splunk.server.searchartifacts.completed}
+  splunk.server.searchartifacts.completed: {model: level, base: 169, load: 0.3, noise: 0.04, surge: -8, role: latency}
+  splunk.server.searchartifacts.incomplete: {model: level, base: 2, load: 0.3, noise: 0.04, role: latency, twin: splunk.server.searchartifacts.completed}
+  splunk.server.searchartifacts.invalid: {model: level, base: 0, load: 0, noise: 0, surge: 15, role: errors}
+  splunk.server.searchartifacts.savedsearches: {model: constant, value: 46}
+  splunk.server.searchartifacts.scheduled.size: {model: level, base: 31, load: 0.3, noise: 0.04, twin: splunk.server.searchartifacts.completed}
+  splunk.server.searchartifacts.adhoc.size: {model: level, base: 12, load: 0.3, noise: 0.04, twin: splunk.server.searchartifacts.completed}
+  splunk.server.searchartifacts.completed.size: {model: level, base: 42, load: 0.3, noise: 0.04, surge: -4, role: latency, twin: splunk.server.searchartifacts.completed}
+  splunk.server.searchartifacts.incomplete.size: {model: level, base: 1, load: 0.3, noise: 0.04, role: latency, twin: splunk.server.searchartifacts.completed}
+  # The status and info of every artifact, cached in memory.
+  splunk.server.searchartifacts.job.cache.count: {model: level, base: 171, load: 0.3, noise: 0.04, twin: splunk.server.searchartifacts.completed}
+  splunk.server.searchartifacts.job.cache.size:
+    model: constant
+    value: 1
+    attrs: {splunk.searchartifacts.cache.type: [info, status]}
+    weights: {splunk.searchartifacts.cache.type: {info: 3, status: 1}}
+
+# Every line starts the way log.cfg has it: %m-%d-%Y %H:%M:%S.%l %z, the level
+# padded to five, the component; splunkd.log adds the thread in brackets.
+logs:
+  # ---- metrics.log, written every 30 seconds
+  # A peer: what it indexed, by index. Each peer has a third of an index's
+  # traffic.
+  - rate: 0.3
+    load: 0
+    severity: info
+    entity: peer
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 INFO  Metrics - group=per_index_thruput, series="{series}", kbps={kbps}, eps={eps}, kb={kb}, ev={ev}, avg_age={float:0.4:1.9:3}, max_age={int:2:8}'
+    rows:
+      - {series: _audit, kbps: "{float:0.228:0.257:3}", eps: "{float:0.935:1.054:3}", kb: "{float:7.07:7.98:3}", ev: "{int:29:33}"}
+      - {series: _internal, kbps: "{float:4.183:4.717:3}", eps: "{float:17.847:20.126:3}", kb: "{float:129.67:146.23:3}", ev: "{int:553:624}"}
+      - {series: _introspection, kbps: "{float:1.331:1.501:3}", eps: "{float:1.514:1.708:3}", kb: "{float:41.26:46.53:3}", ev: "{int:47:53}"}
+      - {series: _metrics, kbps: "{float:0.684:0.772:3}", eps: "{float:4.673:5.269:3}", kb: "{float:21.22:23.93:3}", ev: "{int:145:163}"}
+      - {series: k8s, kbps: "{float:3.422:3.859:3}", eps: "{float:9.223:10.4:3}", kb: "{float:106.1:119.64:3}", ev: "{int:286:322}"}
+      - {series: main, kbps: "{float:0.076:0.086:3}", eps: "{float:0.26:0.293:3}", kb: "{float:2.36:2.66:3}", ev: "{int:8:9}"}
+      - {series: shop_app, kbps: "{float:9.887:11.149:3}", eps: "{float:32.659:36.828:3}", kb: "{float:306.5:345.63:3}", ev: "{int:1012:1142}"}
+      - {series: shop_orders, kbps: "{float:0.456:0.515:3}", eps: "{float:0.754:0.85:3}", kb: "{float:14.15:15.95:3}", ev: "{int:23:26}"}
+      - {series: shop_web, kbps: "{float:1.711:1.93:3}", eps: "{float:5.154:5.812:3}", kb: "{float:53.05:59.82:3}", ev: "{int:160:180}"}
+    attrs: {log.file.name: metrics.log, log.file.path: /opt/splunk/var/log/splunk/metrics.log}
+  # The queues of its pipeline, a line each: what is in them now, in KB and
+  # in entries, and the most entries since the last line.
+  - rate: 0.1667
+    load: 0
+    severity: info
+    entity: peer
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 INFO  Metrics - group=queue, name={name}, max_size_kb={max}, {now}, largest_size={most}, smallest_size=0'
+    rows:
+      - {name: parsingqueue, max: "6144", now: "{pick:current_size_kb=2, current_size=1|current_size_kb=4, current_size=2|current_size_kb=7, current_size=3|current_size_kb=7, current_size=3|current_size_kb=9, current_size=4|current_size_kb=9, current_size=4|current_size_kb=11, current_size=5|current_size_kb=14, current_size=6}", most: "{int:7:24}"}
+      - {name: aggqueue, max: "1024", now: "{pick:current_size_kb=1, current_size=2|current_size_kb=1, current_size=3|current_size_kb=2, current_size=4|current_size_kb=2, current_size=4|current_size_kb=2, current_size=5|current_size_kb=2, current_size=5|current_size_kb=3, current_size=6|current_size_kb=4, current_size=8}", most: "{int:9:38}"}
+      - {name: typingqueue, max: "500", now: "{pick:current_size_kb=0, current_size=1|current_size_kb=0, current_size=2|current_size_kb=1, current_size=3|current_size_kb=1, current_size=3|current_size_kb=1, current_size=4|current_size_kb=1, current_size=4|current_size_kb=2, current_size=5|current_size_kb=3, current_size=7}", most: "{int:8:30}"}
+      - {name: rulesetqueue, max: "500", now: "{pick:current_size_kb=0, current_size=1|current_size_kb=0, current_size=2|current_size_kb=1, current_size=3|current_size_kb=1, current_size=3|current_size_kb=1, current_size=4|current_size_kb=1, current_size=4|current_size_kb=2, current_size=5|current_size_kb=3, current_size=7}", most: "{int:8:30}"}
+      - {name: indexqueue, max: "500", now: "{pick:current_size_kb=1, current_size=3|current_size_kb=1, current_size=4|current_size_kb=2, current_size=5|current_size_kb=2, current_size=6|current_size_kb=3, current_size=7|current_size_kb=3, current_size=7|current_size_kb=4, current_size=9|current_size_kb=5, current_size=12}", most: "{int:13:46}"}
+    attrs: {log.file.name: metrics.log, log.file.path: /opt/splunk/var/log/splunk/metrics.log}
+  # A queue that is full and cannot pass anything on. At full strength every
+  # queue has such a line every 30 seconds; the lines above are still written.
+  - rate: 0
+    surge: 0.1667
+    load: 0
+    role: saturation
+    severity: info
+    entity: peer
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 INFO  Metrics - group=queue, name={name}, blocked=true, max_size_kb={max}, current_size_kb={kb}, current_size={n}, largest_size={most}, smallest_size={least}'
+    rows:
+      - {name: parsingqueue, max: "6144", kb: "6143", n: "{int:2590:2666}", most: "2666", least: "{int:0:1900}"}
+      - {name: aggqueue, max: "1024", kb: "1023", n: "{int:1940:2000}", most: "2000", least: "{int:0:1400}"}
+      - {name: typingqueue, max: "500", kb: "499", n: "{int:1015:1050}", most: "1050", least: "{int:0:740}"}
+      - {name: rulesetqueue, max: "500", kb: "499", n: "{int:1020:1056}", most: "1056", least: "{int:0:740}"}
+      - {name: indexqueue, max: "500", kb: "499", n: "{int:1025:1060}", most: "1060", least: "{int:0:740}"}
+    attrs: {log.file.name: metrics.log, log.file.path: /opt/splunk/var/log/splunk/metrics.log}
+  # The search head: how many searches run.
+  - rate: 0.0333
+    load: 0
+    severity: info
+    entity: sh
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 INFO  Metrics - group=search_concurrency, "system total", active_hist_searches={pick:0|0|1|1|1|2|2|3}, active_realtime_searches=0'
+    attrs: {log.file.name: metrics.log, log.file.path: /opt/splunk/var/log/splunk/metrics.log}
+
+  # ---- license_usage.log on the licence manager: a line for every source,
+  # source type and index with the bytes of the last minute, from whichever
+  # peer indexed them. The bytes in a line do not follow the shop's day, so
+  # the lines do: fewer of them at night, and the volume they add up to is
+  # the volume the licence metric has.
+  - rate: 0.0167
+    load: 1
+    severity: info
+    entity: license_source
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 INFO  LicenseUsage - type=Usage s="{lsrc}" st="{lst}" h="{node}" o="" idx="{lidx}" i="{pick:7C2E5F4A-91B3-4D6E-8A0F-3B5C7D9E1F20|B40D6E13-2F8A-47C5-9E61-0A3D5F7B9C42|19A7C3E5-6B8D-4F02-A4C6-E8D0B2F46A75}" pool="auto_generated_pool_enterprise" b={lb} poolsz=10737418240'
+    attrs: {log.file.name: license_usage.log, log.file.path: /opt/splunk/var/log/splunk/license_usage.log}
+
+  # ---- scheduler.log on the search head: one line for every run
+  - rate: 0.0037
+    load: 0
+    severity: info
+    entity: saved_search
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 INFO  SavedSplunker - savedsearch_id="nobody;shopops;{ss}", search_type="scheduled", user="nobody", app="shopops", savedsearch_name="{ss}", priority=default, status=success, digest_mode=1, durable_cursor=0, scheduled_time={st=time:-2:unix}, window_time=0, dispatch_time={time:unix}, run_time={rt}, result_count={rc}, alert_actions="", sid="scheduler__nobody__shopops__RMD5{rmd5}_at_{st}_{int:11:9800}", suppressed=0, thread_id="AlertNotifierWorker-0", workload_pool=""'
+    attrs: {log.file.name: scheduler.log, log.file.path: /opt/splunk/var/log/splunk/scheduler.log}
+  # And one for every run that found all seven places taken: as many of
+  # those as the completion ratio is short of a hundred.
+  - rate: 0
+    surge: 0.001
+    load: 0
+    role: saturation
+    severity: info
+    entity: saved_search
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 INFO  SavedSplunker - savedsearch_id="nobody;shopops;{ss}", search_type="scheduled", user="nobody", app="shopops", savedsearch_name="{ss}", priority=default, status=skipped, reason="The maximum number of concurrent historical scheduled searches on this instance has been reached", concurrency_category="historical_scheduled", concurrency_context="saved-search_instance-wide", concurrency_limit=7, scheduled_time={time:unix}, window_time=0'
+    attrs: {log.file.name: scheduler.log, log.file.path: /opt/splunk/var/log/splunk/scheduler.log}
+
+  # ---- splunkd.log
+  # A peer closes a hot bucket: because a new one was needed and three were
+  # open already, or, on the busiest indexes, because it is full.
+  - rate: 0.00004
+    load: 0
+    severity: info
+    entity: peer
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 INFO  HotBucketRoller [{p}19 indexerPipe] - finished moving hot to warm bid={idx=pick:shop_app|shop_app|shop_app|k8s|k8s|_internal|_internal|shop_web|_introspection|_metrics}~{n=int:412:2890}~{guid} idx={idx} from=hot_v1_{n} to=db_{time:-45:unix}_{time:-172800:unix}_{n}_{guid} size={int:61800448:402169856} caller=lru maxHotBuckets=3, count=4 hot buckets,evicting_count=1 LRU hots'
+    attrs: {log.file.name: splunkd.log, log.file.path: /opt/splunk/var/log/splunk/splunkd.log}
+  - rate: 0.00001
+    load: 0
+    severity: info
+    entity: peer
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 INFO  HotBucketRoller [{p}19 indexerPipe] - finished moving hot to warm bid={idx=pick:shop_app|shop_app|_internal}~{n=int:412:2890}~{guid} idx={idx} from=hot_v1_{n} to=db_{time:-45:unix}_{time:-172800:unix}_{n}_{guid} size={sz=int:786432512:787120128} caller=size_exceeded _maxHotBucketSize=786432000 (750MB), bucketSize={sz} (750MB)'
+    attrs: {log.file.name: splunkd.log, log.file.path: /opt/splunk/var/log/splunk/splunkd.log}
+  # The search head or the cluster manager, which forward their own logs to
+  # the peers, went quiet in the middle of a connection.
+  - rate: 0
+    surge: 0.01
+    load: 0
+    role: errors
+    severity: error
+    entity: peer
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 ERROR TcpInputProc [{p}62 FwdDataReceiverThread] - Error encountered for connection from src={pick:10.0.21.21|10.0.22.31}:{int:32768:60999}. Read Timeout Timed out after 600 seconds.'
+    attrs: {log.file.name: splunkd.log, log.file.path: /opt/splunk/var/log/splunk/splunkd.log}
+  # Its queues are full and the event collector turns senders away.
+  - rate: 0
+    surge: 0.12
+    load: 0
+    role: saturation
+    severity: error
+    entity: peer
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 ERROR HttpInputDataHandler [{p}71 HttpDedicatedIoThread-0] - Failed processing http input, token name={pick:shop-app|shop-app|shop-app|k8s-platform|shop-web}, channel=n/a, source_IP={pick:10.0.20.14|10.0.21.203|10.0.22.87}, reply=9, events_processed=0, http_input_body_size={int:1830:262144}, parsing_err="Server is busy"'
+    attrs: {log.file.name: splunkd.log, log.file.path: /opt/splunk/var/log/splunk/splunkd.log}
+  # The search head. A dashboard was closed while its search was streaming:
+  # now and then, and all the time when searches keep people waiting.
+  - rate: 0.00006
+    surge: 0.01
+    role: latency
+    severity: warn
+    entity: sh
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 WARN  HttpListener [2542 HTTPDispatch] - Socket error from {pick:10.0.10.87|10.0.11.142|10.0.12.63}:{int:32768:60999} while accessing /servicesNS/nobody/shopops/search/jobs/export: Broken pipe'
+    attrs: {log.file.name: splunkd.log, log.file.path: /opt/splunk/var/log/splunk/splunkd.log}
+  # A peer stopped answering it.
+  - rate: 0
+    surge: 0.02
+    load: 0
+    role: errors
+    severity: warn
+    entity: sh
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 WARN  DistributedPeerManager [2871 DistributedPeerMonitorThread] - Unable to distribute to peer named {name} at uri={uri} using the uri-scheme=https because peer has status=Down. Verify uri-scheme, connectivity to the search peer, that the search peer is up, and that an adequate level of system resources are available. See the Troubleshooting Manual for more information.'
+    rows:
+      - {name: splunk-idx-01, uri: "https://10.0.21.11:8089"}
+      - {name: splunk-idx-02, uri: "https://10.0.22.11:8089"}
+      - {name: splunk-idx-03, uri: "https://10.0.23.11:8089"}
+    attrs: {log.file.name: splunkd.log, log.file.path: /opt/splunk/var/log/splunk/splunkd.log}
+  # The peers stopped taking its own logs: their queues are full.
+  - rate: 0
+    surge: 0.02
+    load: 0
+    role: saturation
+    severity: warn
+    entity: sh
+    resource: entity
+    body: '{time:month}-{time:day}-{time:year} {time:hms}.{time:ms} +0000 WARN  TcpOutputProc [2903 indexerPipe] - The TCP output processor has paused the data flow. Forwarding to host_dest={pick:splunk-idx-01|splunk-idx-02|splunk-idx-03} inside output group primary_indexers from host_src=splunk-sh-01 has been blocked for blocked_seconds={pick:10|10|20|30|60}. This can stall the data flow towards indexing and other network outputs. Review the receiving system''s health in the Splunk Monitoring Console. It is probably not accepting data.'
+    attrs: {log.file.name: splunkd.log, log.file.path: /opt/splunk/var/log/splunk/splunkd.log}

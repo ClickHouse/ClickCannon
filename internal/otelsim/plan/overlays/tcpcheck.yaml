@@ -1,0 +1,39 @@
+# The collector's tcpcheck receiver, run in the cluster: every minute it opens
+# a TCP connection to the port of each of the shop's data stores.
+#
+# All is well: every connection is made, in a millisecond or less, and no
+# check has failed. When an incident makes the stores fail, the checks fail
+# with them: the status is 0, and the endpoint's count of failed checks, which
+# the receiver keeps with the reason for the failure, starts to climb.
+unit: tcpcheck
+
+dimensions:
+  tcpcheck.endpoint:
+    - "postgresql-0.{env}.internal:5432"
+    - "mysql-0.{env}.internal:3306"
+    - "redis-0.{env}.internal:6379"
+    - "kafka-0.{env}.internal:9092"
+
+metrics:
+  # 1 while the connection is made, 0 once an incident adds more than one
+  # failure in twelve. (A ratio, because a whole-number ratio is rounded to
+  # the nearest: the status is never 0 on one check and 1 on the next.)
+  tcpcheck.status: {model: ratio, base: 1, max: 1, load: 0, noise: 0, surge: -6, role: errors}
+  # Whole milliseconds: inside the VPC a connect takes well under two.
+  tcpcheck.duration: {model: level, base: 0.7, load: 0, noise: 0.25, role: latency}
+  # The failed checks so far: none, and one a minute (one for every check)
+  # from the moment the status is 0. The port refuses the connection, which
+  # takes no longer than making one.
+  tcpcheck.error:
+    model: rate
+    base: 0
+    surge: 0.2
+    max: 0.0166667
+    load: 0
+    noise: 0
+    role: errors
+    rows:
+      - {tcpcheck.endpoint: "postgresql-0.{env}.internal:5432", error.code: connection_refused}
+      - {tcpcheck.endpoint: "mysql-0.{env}.internal:3306", error.code: connection_refused}
+      - {tcpcheck.endpoint: "redis-0.{env}.internal:6379", error.code: connection_refused}
+      - {tcpcheck.endpoint: "kafka-0.{env}.internal:9092", error.code: connection_refused}

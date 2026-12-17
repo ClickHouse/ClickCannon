@@ -1,0 +1,16 @@
+# What a build does not need. Go compiles everything else, including the
+# YAML and SQL files under internal/ that are embedded in the program.
+.git
+.github
+.static
+docs
+*.md
+grafana.json
+log_data
+trace_data
+profile_data
+/clickcannon
+/otelsim-sync
+*.log
+*.test
+*.out

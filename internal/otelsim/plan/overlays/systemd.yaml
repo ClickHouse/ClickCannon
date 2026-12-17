@@ -1,0 +1,148 @@
+# The collector's systemd receiver, run on every node of the cluster and told
+# to watch the long-running services an EKS worker depends on. Each unit is a
+# resource of its own (`systemd.unit.name`) under its node's host resource.
+#
+# Every watched unit reports all five metrics, as the receiver does for
+# services: one data point per possible state (1 for the state the unit is
+# in), the CPU time and memory of its control group, and how often systemd
+# has had to restart it. The units are sized by name. The kubelet and
+# containerd are the node's two busy daemons, the same two the host unit
+# reports as processes and the Kubernetes units as system containers, and
+# about the size they are there; journald and the SSM agent are small.
+unit: systemd
+emitter: world
+
+entities:
+  host: {world: host}
+  unit:
+    in: host
+    attrs:
+      systemd.unit.name:
+        - kubelet.service
+        - containerd.service
+        - systemd-journald.service
+        - amazon-ssm-agent.service
+
+defaults:
+  entity: unit
+
+metrics:
+  systemd.unit.state: {model: state, by: systemd.unit.active_state, current: active}
+
+  # Microseconds of CPU per second. The kubelet takes 5.6% of a core and
+  # containerd with its shims 4.8%, a little more when the node is busy;
+  # journald takes half a percent, most of it in the kernel, writing what the
+  # others log; the SSM agent idles whatever the node does.
+  systemd.service.cpu.time:
+    model: rate
+    base: 1
+    spread: 0.2
+    load: 0.4
+    noise: 0.08
+    weights:
+      cpu.mode: {user: 0.64, system: 0.36}
+      systemd.unit.name: {kubelet.service: 56000, containerd.service: 48000, systemd-journald.service: 3000, amazon-ssm-agent.service: 800}
+    cases:
+      - {when: {systemd.unit.name: systemd-journald.service, cpu.mode: system}, base: 3200}
+      - {when: {systemd.unit.name: amazon-ssm-agent.service}, load: 0}
+
+  # memory.current of the unit's control group, in MiB: the daemon and the
+  # page cache charged to it. journald's is the journal files it maps, which
+  # grow and shrink with what is logged; the SSM agent's hardly moves.
+  systemd.service.memory.usage:
+    model: level
+    base: 1Mi
+    spread: 0.12
+    load: 0.05
+    noise: 0.015
+    weights:
+      systemd.unit.name: {kubelet.service: 146, containerd.service: 165, systemd-journald.service: 48, amazon-ssm-agent.service: 34}
+    cases:
+      - {when: {systemd.unit.name: systemd-journald.service}, load: 0.2, noise: 0.04}
+      - {when: {systemd.unit.name: amazon-ssm-agent.service}, load: 0, noise: 0.004}
+  # Its high-water mark (memory.peak), which was passed during start-up and
+  # image pulls and stays above anything the unit uses now. As the usage's
+  # twin it is sized by the same draw: a node's larger kubelet has the higher
+  # mark.
+  systemd.service.memory.usage.max:
+    model: constant
+    value: 1Mi
+    spread: 0.12
+    twin: systemd.service.memory.usage
+    weights:
+      systemd.unit.name: {kubelet.service: 212, containerd.service: 298, systemd-journald.service: 96, amazon-ssm-agent.service: 71}
+
+  # NRestarts: nothing on a healthy node. A starved one keeps journald from
+  # answering its watchdog for three minutes, and systemd kills and restarts
+  # it: once in half an hour or so at the worst. The other three are not
+  # restarted (the Kubernetes units' kubelet and containerd log through an
+  # incident without a break).
+  systemd.service.restarts:
+    model: rate
+    base: 0
+    load: 0
+    cases:
+      - {when: {systemd.unit.name: systemd-journald.service}, role: saturation, surge: 0.0006}
+
+# What systemd itself writes to the node's syslog about these units and its
+# own housekeeping; the routine traffic of a Kubernetes node (transient mount
+# units, container scopes, log rotation) is in the host unit's log. Written
+# by every node under its host resource.
+logs:
+  # The daily clean-up of temporary directories.
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: Starting systemd-tmpfiles-clean.service - Cleanup of Temporary Directories...'
+    attrs: {log.file.name: messages}
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: systemd-tmpfiles-clean.service: Deactivated successfully.'
+    attrs: {log.file.name: messages}
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: Finished systemd-tmpfiles-clean.service - Cleanup of Temporary Directories.'
+    attrs: {log.file.name: messages}
+
+  # Only on a saturated node: journald's watchdog expires and systemd restarts
+  # it, as often as systemd.service.restarts counts one.
+  - rate: 0
+    surge: 0.0006
+    role: saturation
+    severity: warn
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: systemd-journald.service: Watchdog timeout (limit 3min)!'
+    attrs: {log.file.name: messages}
+  - rate: 0
+    surge: 0.0006
+    role: saturation
+    severity: warn
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: systemd-journald.service: Main process exited, code=dumped, status=6/ABRT'
+    attrs: {log.file.name: messages}
+  - rate: 0
+    surge: 0.0006
+    role: saturation
+    severity: warn
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: systemd-journald.service: Failed with result ''watchdog''.'
+    attrs: {log.file.name: messages}
+  - rate: 0
+    surge: 0.0006
+    role: saturation
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: systemd-journald.service: Scheduled restart job, restart counter is at {seq}.'
+    attrs: {log.file.name: messages}
+  - rate: 0
+    surge: 0.0006
+    role: saturation
+    severity: info
+    entity: host
+    body: '{time:syslog} {host.name} systemd[1]: Started systemd-journald.service - Journal Service.'
+    attrs: {log.file.name: messages}

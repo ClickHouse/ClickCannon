@@ -36,6 +36,9 @@ type LogRow struct {
 	ScopeVersion      string
 	ScopeAttrs        []KV
 	LogAttrs          []KV
+	// EventName is set on a record that is an event. Readers of tables with no
+	// EventName column leave it empty.
+	EventName string
 }
 
 // TraceEvent is a neutral view of a single span event.

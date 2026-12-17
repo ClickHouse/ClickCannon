@@ -1,0 +1,758 @@
+# MongoDB Atlas, as the collector's mongodbatlas receiver reports it: the
+# measurements of the Atlas monitoring API for one project with one cluster,
+# a three-member replica set (M30 on AWS: 2 vCPUs, 8 GB of memory, a 40 GB
+# data volume, MongoDB 8.0), one point a minute.
+#
+# The receiver reports every process (a member of the set) as a resource, and
+# each of its databases and disk partitions as a resource of their own.
+#
+# The application reads and writes on the primary (the drivers' default read
+# preference). The two secondaries apply what the primary wrote and serve no
+# client; where a secondary is not like the primary a case says so, by the
+# process's type.
+#
+# Rates are per call (`per: calls`). A process's share of the cluster's calls
+# is a third, so what only the primary does counts three times: per call the
+# cluster has 0.70 queries, 0.10 inserts, 0.195 updates and 0.005 deletes,
+# which is 2.1, 0.3, 0.585 and 0.015 below (0.9 writes). Every write is one
+# oplog entry, which the two secondaries fetch from the primary and the
+# search process beside every mongod reads from its own member's change
+# stream, one getmore each.
+#
+# Sizes tell one story: 15.7 million orders of 1180 bytes (182 days of them
+# at today's rate) that compress to 7.8 GB with 1.0 GB of indexes, an Atlas
+# Search index of 1.4 GB, and a 2 GB oplog that holds the last 10.8 days.
+#
+# Measurements only the MMAPv1 storage engine had (background flushes, B-tree
+# counters, journal commits) are zero, and attributes take only the values a
+# WiredTiger cluster has measurements for.
+unit: mongodbatlas
+
+instances: 1
+
+resource:
+  mongodb_atlas.org_name: Online Shop
+  mongodb_atlas.project.name: "shop-{env}"
+  mongodb_atlas.project.id: 65f1c2a4e8b7d93a1c4f6e02
+  # Off by default in the receiver; they name the cluster the processes
+  # belong to and where it runs.
+  mongodb_atlas.cluster.name: orders
+  mongodb_atlas.provider.name: AWS
+  mongodb_atlas.region.name: EU_WEST_1
+
+entities:
+  # The members of the replica set, as the Atlas API names its processes.
+  # With more than one instance the instances are the shards of one cluster.
+  # user.alias (off by default in the receiver) is the host name users
+  # connect to.
+  process:
+    rows:
+      - mongodb_atlas.host.name: "atlas-k7x2mq-shard-0{i}-00.x7k2q.mongodb.net"
+        mongodb_atlas.process.id: "atlas-k7x2mq-shard-0{i}-00.x7k2q.mongodb.net:{port}"
+        mongodb_atlas.process.port: "{port}"
+        mongodb_atlas.process.type_name: REPLICA_PRIMARY
+        mongodb_atlas.user.alias: "orders-shard-0{i}-00.x7k2q.mongodb.net"
+      - mongodb_atlas.host.name: "atlas-k7x2mq-shard-0{i}-01.x7k2q.mongodb.net"
+        mongodb_atlas.process.id: "atlas-k7x2mq-shard-0{i}-01.x7k2q.mongodb.net:{port}"
+        mongodb_atlas.process.port: "{port}"
+        mongodb_atlas.process.type_name: REPLICA_SECONDARY
+        mongodb_atlas.user.alias: "orders-shard-0{i}-01.x7k2q.mongodb.net"
+      - mongodb_atlas.host.name: "atlas-k7x2mq-shard-0{i}-02.x7k2q.mongodb.net"
+        mongodb_atlas.process.id: "atlas-k7x2mq-shard-0{i}-02.x7k2q.mongodb.net:{port}"
+        mongodb_atlas.process.port: "{port}"
+        mongodb_atlas.process.type_name: REPLICA_SECONDARY
+        mongodb_atlas.user.alias: "orders-shard-0{i}-02.x7k2q.mongodb.net"
+  database:
+    in: process
+    attrs:
+      mongodb_atlas.db.name: {topology: namespaces, default: [orders]}
+  disk:
+    in: process
+    attrs:
+      mongodb_atlas.disk.partition: [data]
+
+scopes:
+  - {prefix: mongodbatlas.db., entity: database}
+  - {prefix: mongodbatlas.disk., entity: disk}
+defaults:
+  entity: process
+
+dimensions:
+  # mongod and the search process have user and kernel time only; the host's
+  # CPU rules below list all the states.
+  cpu_state: [user, kernel]
+
+metrics:
+  # ---- a database (dbStats): the same on every member
+  # One collection with three indexes and no views. numExtents is not
+  # reported by WiredTiger.
+  mongodbatlas.db.counts:
+    model: constant
+    value: 1
+    attrs: {object_type: [collection, index, object, view]}
+    weights: {object_type: {collection: 1, index: 3, object: 15724800, view: 0}}
+  # The average object size, and the data, storage and index sizes.
+  mongodbatlas.db.size:
+    model: constant
+    value: 1
+    attrs: {object_type: [object, data, storage, index]}
+    weights: {object_type: {object: 1180, data: 18555264000, storage: 7793209344, index: 1036288000}}
+
+  # ---- the data volume: 40 GB of gp3 with 3000 IOPS provisioned
+  # Every member writes the same data: the journal, and the checkpoint every
+  # minute. Reads are rare (most of what is read is in the cache). Read,
+  # write and total follow the queue depth's stream, so that total is read
+  # plus write at every point.
+  mongodbatlas.disk.partition.iops.average:
+    model: level
+    base: 1
+    load: 0.35
+    noise: 0.08
+    max: 3000
+    role: saturation
+    weights: {disk_direction: {read: 1.6, write: 31.4, total: 33}}
+    twin: mongodbatlas.disk.partition.queue.depth
+  # The busiest second of the minute, which is not the same second for reads
+  # and for writes.
+  mongodbatlas.disk.partition.iops.max:
+    model: level
+    base: 1
+    load: 0.35
+    noise: 0.03
+    max: 3000
+    role: saturation
+    weights: {disk_direction: {read: 20, write: 62, total: 72}}
+  mongodbatlas.disk.partition.throughput:
+    model: level
+    base: 1
+    load: 0.35
+    noise: 0.12
+    role: saturation
+    attrs: {disk_direction: [read, write]}
+    weights: {disk_direction: {read: 26200, write: 450000}}
+  mongodbatlas.disk.partition.latency.average:
+    model: level
+    base: 1
+    load: 0.1
+    noise: 0.1
+    role: latency
+    attrs: {disk_direction: [read, write]}
+    weights: {disk_direction: {read: 0.92, write: 1.48}}
+  mongodbatlas.disk.partition.latency.max:
+    model: level
+    base: 1
+    load: 0.1
+    noise: 0.2
+    role: latency
+    attrs: {disk_direction: [read, write]}
+    weights: {disk_direction: {read: 4.2, write: 7.4}}
+  # Requests waiting for the volume: next to none, and a few when it is
+  # saturated.
+  mongodbatlas.disk.partition.queue.depth: {model: level, base: 0.035, load: 0.4, noise: 0.3, min: 0, role: saturation, surge: 3}
+  # Percentages of time the volume was busy.
+  mongodbatlas.disk.partition.utilization.average: {model: ratio, base: 2, max: 100, load: 0.35, noise: 0.12, role: saturation}
+  mongodbatlas.disk.partition.utilization.max: {model: ratio, base: 6.5, max: 100, load: 0.35, noise: 0.15, role: saturation}
+  # 12.07 GB used: the collections and indexes, the oplog, the journal, the
+  # search index and the diagnostic data; journal files and checkpoints move
+  # it by a few MB. Neither part is a slack: the split follows no load, and
+  # no incident fills a disk. Space does not move within a minute, so the
+  # maximum is the average, and the usage is the same split in percent.
+  mongodbatlas.disk.partition.space.average: &space
+    model: share
+    by: disk_status
+    total: 42925580288
+    shares: {used: 0.2812, free: 0.7188}
+    slack: none
+    load: 0
+    noise: 0.0008
+  mongodbatlas.disk.partition.space.max:
+    <<: *space
+    twin: mongodbatlas.disk.partition.space.average
+  mongodbatlas.disk.partition.usage.average: &usage
+    model: share
+    by: disk_status
+    total: 100
+    shares: {used: 0.2812, free: 0.7188}
+    slack: none
+    load: 0
+    noise: 0.0008
+    twin: mongodbatlas.disk.partition.space.average
+  mongodbatlas.disk.partition.usage.max: *usage
+
+  # ---- a process: operations
+  # opcounters (cluster_role primary) and opcountersRepl (replica), a second,
+  # all twelve on every process. Clients query and write on the primary only;
+  # a secondary counts the writes it applies as opcountersRepl, and nothing
+  # else there (applied commands are index builds and the like).
+  #
+  # The operations, the documents and index entries they touch, the bytes
+  # they move and the oplog they write all follow one stream, that of the
+  # requests a second (network.requests, below): a process's operations add
+  # up to its requests at every point, as many documents are inserted as
+  # there are inserts, and what a query reads and returns does not change
+  # from one minute to the next.
+  mongodbatlas.process.db.operations.rate:
+    model: level
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.04
+    min: 0
+    twin: mongodbatlas.process.network.requests
+    rows:
+      - {operation: cmd, cluster_role: primary}
+      - {operation: query, cluster_role: primary}
+      - {operation: getmore, cluster_role: primary}
+      - {operation: insert, cluster_role: primary}
+      - {operation: update, cluster_role: primary}
+      - {operation: delete, cluster_role: primary}
+      - {operation: cmd, cluster_role: replica}
+      - {operation: insert, cluster_role: replica}
+      - {operation: update, cluster_role: replica}
+      - {operation: delete, cluster_role: replica}
+      - {operation: scan_and_order, cluster_role: primary}
+      - {operation: ttl_deleted, cluster_role: primary}
+    # One query in 1200 sorts in memory; no collection has a TTL index.
+    weights: {operation: {query: 2.1, insert: 0.3, update: 0.585, delete: 0.015, scan_and_order: 0.0018, ttl_deleted: 0}}
+    cases:
+      # Commands are the members' heartbeats, the drivers' hello and the
+      # Atlas agents, 12 a second whatever the load; the primary also hears
+      # from each secondary how far it has got, once per write.
+      - when: {operation: cmd, cluster_role: primary}
+        base: 1.8
+        plus: 12
+      # One getmore per oplog entry from each secondary and from the search
+      # process, which also asks once a second when nothing is written.
+      - when: {operation: getmore}
+        base: 2.7
+        plus: 1
+      - when: {operation: cmd, cluster_role: replica}
+        model: constant
+        value: 0
+      - when: {mongodb_atlas.process.type_name: REPLICA_PRIMARY, cluster_role: replica}
+        model: constant
+        value: 0
+      - when:
+          mongodb_atlas.process.type_name: REPLICA_SECONDARY
+          cluster_role: primary
+          operation: [insert, update, delete, scan_and_order]
+        model: constant
+        value: 0
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, operation: cmd, cluster_role: primary}
+        base: 0
+        plus: 11
+      # Only the search process reads a secondary's oplog.
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, operation: getmore}
+        base: 0.9
+      # The Atlas agents' own.
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, operation: query}
+        per: none
+        base: 0.03
+        load: 0
+  # A find by _id returns one document and a user's order list eight: 3.27
+  # for the average query. The oplog entries the secondaries and the search
+  # process fetch count as returned too. Documents are inserted, updated and
+  # deleted by clients, so not on a secondary.
+  mongodbatlas.process.db.document.rate:
+    model: level
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.04
+    min: 0
+    twin: mongodbatlas.process.network.requests
+    weights: {document_status: {returned: 9.57, inserted: 0.3, updated: 0.585, deleted: 0.015}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, document_status: returned}
+        base: 0.9
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, document_status: [inserted, updated, deleted]}
+        model: constant
+        value: 0
+  # Every query, update and delete uses an index and reads little more than
+  # it returns or changes; an oplog entry is read without one. A secondary's
+  # oplog also holds the entry the primary writes every ten seconds when
+  # nothing else is written, which the change stream reads and passes over.
+  mongodbatlas.process.db.query_executor.scanned:
+    model: level
+    base: 1
+    per: calls
+    load: 1
+    noise: 0.04
+    min: 0
+    twin: mongodbatlas.process.network.requests
+    weights: {scanned_type: {index_items: 7.47, objects: 10.23}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, scanned_type: index_items}
+        model: constant
+        value: 0
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, scanned_type: objects}
+        base: 0.9
+        plus: 0.1
+  # The two rates above, over the documents returned.
+  mongodbatlas.process.db.query_targeting.scanned_per_returned:
+    model: level
+    base: 1
+    load: 0
+    noise: 0.008
+    weights: {scanned_type: {index_items: 0.781, objects: 1.069}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, scanned_type: index_items}
+        model: constant
+        value: 0
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, scanned_type: objects}
+        base: 1.03
+  # Average execution time of an operation, in milliseconds (the receiver
+  # declares a counter and reports the API's average as it is). A write
+  # waits for a majority of the set; no client writes on a secondary, and
+  # what it reads is the search process's getmores.
+  mongodbatlas.process.db.operations.time:
+    model: level
+    not_monotonic: true
+    base: 1
+    load: 0.05
+    noise: 0.12
+    role: latency
+    weights: {execution_type: {reads: 0.42, writes: 3.8, commands: 0.11}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, execution_type: reads}
+        base: 0.16
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, execution_type: writes}
+        model: constant
+        value: 0
+  # Failed commands (asserts.user), a second: the clients' on the primary,
+  # which an incident's failures multiply, and next to none on a secondary.
+  # The other kinds stay at zero.
+  mongodbatlas.process.asserts:
+    model: level
+    base: 0.012
+    per: calls
+    load: 0.5
+    noise: 0.3
+    min: 0
+    role: errors
+    weights: {assert_type: {user: 1, regular: 0, warning: 0, msg: 0}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY}
+        per: none
+        base: 0.002
+        load: 0
+        role: none
+  # On the primary the application's pools, and on every member the monitors
+  # of its drivers, the other members, the Atlas agents and the search
+  # process. In an incident the pools fill: two pods with up to 100
+  # connections each and some fifty others make 250. No pool reaches a
+  # secondary.
+  mongodbatlas.process.connections:
+    model: ratio
+    base: 62
+    max: 258
+    load: 0.25
+    noise: 0.03
+    role: saturation
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY}
+        model: level
+        base: 24
+        load: 0
+        noise: 0.02
+        role: none
+  # The cursors of the two secondaries on the primary's oplog and the search
+  # process's change stream on its own member; none time out.
+  mongodbatlas.process.cursors:
+    model: constant
+    value: 3
+    weights: {cursor_state: {open: 1, timed_out: 0}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY}
+        value: 1
+  # Operations waiting for a ticket: none on a healthy cluster, and on a
+  # saturated primary some readers and fewer writers (total is the two). They
+  # follow the connections' stream: the queue is long when the pools are
+  # full. Nothing queues on a secondary, which serves no client.
+  mongodbatlas.process.global_lock:
+    model: level
+    base: 0
+    load: 0
+    noise: 0.3
+    min: 0
+    role: saturation
+    surge: 1.25
+    weights: {global_lock_state: {current_queue_readers: 5, current_queue_writers: 3, current_queue_total: 8}}
+    twin: mongodbatlas.process.connections
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY}
+        surge: 0
+  # Read and write tickets that are free. MongoDB 8.0 sizes the two pools
+  # itself, between 4 and 128 tickets and differently on every member: the
+  # primary has grown its pools a little, the secondaries never had to. A
+  # saturated primary has none left; applying the oplog takes none.
+  mongodbatlas.process.tickets:
+    model: level
+    base: 9
+    load: 0
+    noise: 0
+    min: 0
+    role: saturation
+    surge: -12
+    cases:
+      - when: {ticket_type: available_writes}
+        base: 7
+        surge: -10
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY}
+        base: 4
+        role: none
+        surge: 0
+  mongodbatlas.process.restarts: {model: constant, value: 0}
+
+  # ---- a process: network, as mongod counts it. Bytes a second: on the
+  # primary the clients' requests and the documents they get back, and the
+  # oplog entries it sends the secondaries; on a secondary little more than
+  # the commands above and their replies.
+  mongodbatlas.process.network.io:
+    model: level
+    base: 1
+    plus: 0.87
+    per: calls
+    load: 1
+    noise: 0.04
+    twin: mongodbatlas.process.network.requests
+    weights: {direction: {receive: 2910, transmit: 10500}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, direction: receive}
+        base: 135
+        plus: 2400
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, direction: transmit}
+        base: 810
+        plus: 8500
+  # Requests a second: the operations above together (the receiver declares
+  # a counter and reports the API's rate as it is). The stream the rules
+  # above follow.
+  mongodbatlas.process.network.requests:
+    model: level
+    not_monotonic: true
+    base: 7.5
+    plus: 13
+    per: calls
+    load: 1
+    noise: 0.04
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY}
+        base: 0.9
+        plus: 12.03
+
+  # ---- a process: CPU, in percent of one core (two cores: up to 200). A
+  # secondary only applies the writes: a third of the primary's.
+  mongodbatlas.process.cpu.usage.average:
+    model: level
+    base: 1
+    load: 0.4
+    noise: 0.07
+    max: 130
+    role: saturation
+    weights: &cpu
+      cpu_state: {user: 4.35, kernel: 1.42}
+      mongodb_atlas.process.type_name: {REPLICA_SECONDARY: 0.35}
+    cases:
+      - when: {cpu_state: kernel}
+        max: 42
+  mongodbatlas.process.cpu.usage.max:
+    model: level
+    base: 1
+    load: 0.4
+    noise: 0.1
+    max: 196
+    role: saturation
+    weights: &cpumax
+      cpu_state: {user: 6.5, kernel: 2.5}
+      mongodb_atlas.process.type_name: {REPLICA_SECONDARY: 0.35}
+  # Normalized: divided by the number of cores.
+  mongodbatlas.process.cpu.normalized.usage.average:
+    model: level
+    base: 0.5
+    load: 0.4
+    noise: 0.07
+    max: 65
+    role: saturation
+    weights: *cpu
+    cases:
+      - when: {cpu_state: kernel}
+        max: 21
+    twin: mongodbatlas.process.cpu.usage.average
+  mongodbatlas.process.cpu.normalized.usage.max:
+    model: level
+    base: 0.5
+    load: 0.4
+    noise: 0.1
+    max: 98
+    role: saturation
+    weights: *cpumax
+    twin: mongodbatlas.process.cpu.usage.max
+  # mongod has no child processes.
+  mongodbatlas.process.cpu.children.*: {model: constant, value: 0}
+
+  # ---- a process: memory and the WiredTiger cache (3.5 GiB on an M30)
+  # mem.resident and mem.virtual; mapped memory went with MMAPv1. The
+  # primary holds a megabyte or so more for every connection.
+  mongodbatlas.process.memory.usage:
+    model: level
+    base: 1
+    load: 0
+    noise: 0.003
+    attrs: {memory_state: [resident, virtual]}
+    weights:
+      memory_state: {resident: 3780000000, virtual: 5912000000}
+      mongodb_atlas.process.type_name: {REPLICA_SECONDARY: 0.985}
+  # The data is larger than the cache, so the cache stays at the 80% the
+  # eviction threads hold it to; the dirty part (1.1% at rest) follows the
+  # writes. When the member is saturated eviction falls behind, towards the
+  # 95% and 20% at which MongoDB makes the clients' own threads evict. The
+  # percentages and the bytes follow one stream, that of the requests, so
+  # that they are the same thing at every point: 1% is 37.6 MB.
+  mongodbatlas.process.cache.ratio:
+    model: ratio
+    base: 80
+    max: 97.9
+    load: 0
+    noise: 0.004
+    role: saturation
+    twin: mongodbatlas.process.network.requests
+    cases:
+      - when: {cache_ratio_type: dirty_fill}
+        base: 1.1
+        max: 20.6
+        load: 0.5
+        noise: 0.25
+  mongodbatlas.process.cache.size:
+    model: ratio
+    base: 3006477107
+    max: 3679176360
+    load: 0
+    noise: 0.004
+    role: saturation
+    twin: mongodbatlas.process.network.requests
+    cases:
+      - when: {cache_status: dirty}
+        base: 41339060
+        max: 774167855
+        load: 0.5
+        noise: 0.25
+  # Bytes a second read into the cache from disk and written from it. A
+  # secondary writes what the primary writes and reads less: only what an
+  # update needs.
+  mongodbatlas.process.cache.io:
+    model: level
+    base: 1
+    per: calls
+    load: 0.6
+    noise: 0.15
+    role: saturation
+    weights: {cache_direction: {read_into: 14000, written_from: 78000}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, cache_direction: read_into}
+        base: 5000
+  mongodbatlas.process.page_faults:
+    model: level
+    base: 0.02
+    load: 0.3
+    noise: 0.5
+    min: 0
+    role: saturation
+    attrs: {memory_issue_type: [extra_info]}
+
+  # ---- a process: sizes of all its databases together: 8.76 GB of storage
+  # (total), 20.70 GB of data with the oplog and 18.56 GB without the system
+  # databases, 1.04 GB of indexes.
+  mongodbatlas.process.db.storage:
+    model: constant
+    value: 1
+    weights: {storage_status: {total: 8762413056, data_size: 20702300652, index_size: 1036926976, data_size_wo_system: 18555264000}}
+
+  # ---- a process: replication
+  # GB of oplog written an hour: every member writes the same entries.
+  mongodbatlas.process.oplog.rate:
+    model: level
+    base: 0.00231
+    per: calls
+    load: 1
+    noise: 0.04
+    twin: mongodbatlas.process.network.requests
+  # The oplog window (master_time): the 2 GB oplog is full, so it does not
+  # move. A secondary's lag behind the primary (slave_lag_master_time), which
+  # grows to several seconds when the set is saturated; and the headroom
+  # (master_lag_time_diff), the window less the lag. Atlas has neither for a
+  # primary, but a case cannot leave a series out: the primary reports no
+  # lag and its whole window.
+  mongodbatlas.process.oplog.time:
+    model: constant
+    value: 930452
+    cases:
+      - when: {oplog_type: slave_lag_master_time}
+        value: 0
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, oplog_type: slave_lag_master_time}
+        model: level
+        base: 0.3
+        load: 0
+        noise: 0.35
+        min: 0
+        role: saturation
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, oplog_type: master_lag_time_diff}
+        model: level
+        base: 930451.7
+        load: 0
+        noise: 0
+        role: saturation
+        surge: -9.6
+
+  # ---- measurements of the MMAPv1 storage engine: nothing to report
+  mongodbatlas.process.background_flush: {model: constant, value: 0}
+  mongodbatlas.process.index.*: {model: constant, value: 0}
+  mongodbatlas.process.journaling.*: {model: constant, value: 0}
+
+  # ---- the host of a process: CPU, in percent of one core
+  # mongod, the search process and the Atlas agents: user and kernel time
+  # follow mongod's own, a little above it. The states add up to 7 on the
+  # primary at rest, and the average of user and of kernel time has a
+  # ceiling, so that what a saturation incident makes of them still fits in
+  # the two cores.
+  mongodbatlas.system.cpu.usage.average:
+    model: level
+    base: 1
+    load: 0.4
+    noise: 0.07
+    max: 136
+    role: saturation
+    attrs: &states {cpu_state: [user, kernel, nice, iowait, irq, softirq, guest, steal]}
+    weights: &syscpu
+      cpu_state: {user: 4.8, kernel: 1.65, nice: 0.01, iowait: 0.35, irq: 0, softirq: 0.12, guest: 0, steal: 0.045}
+      mongodb_atlas.process.type_name: {REPLICA_SECONDARY: 0.42}
+    cases:
+      - when: {cpu_state: kernel}
+        max: 44
+    twin: mongodbatlas.process.cpu.usage.average
+  mongodbatlas.system.cpu.usage.max:
+    model: level
+    base: 1
+    load: 0.4
+    noise: 0.1
+    max: 196
+    role: saturation
+    attrs: *states
+    weights: &syscpumax
+      cpu_state: {user: 7.2, kernel: 2.95, nice: 0.03, iowait: 1.2, irq: 0, softirq: 0.4, guest: 0, steal: 0.15}
+      mongodb_atlas.process.type_name: {REPLICA_SECONDARY: 0.42}
+    twin: mongodbatlas.process.cpu.usage.max
+  mongodbatlas.system.cpu.normalized.usage.average:
+    model: level
+    base: 0.5
+    load: 0.4
+    noise: 0.07
+    max: 68
+    role: saturation
+    attrs: *states
+    weights: *syscpu
+    cases:
+      - when: {cpu_state: kernel}
+        max: 22
+    twin: mongodbatlas.process.cpu.usage.average
+  mongodbatlas.system.cpu.normalized.usage.max:
+    model: level
+    base: 0.5
+    load: 0.4
+    noise: 0.1
+    max: 98
+    role: saturation
+    attrs: *states
+    weights: *syscpumax
+    twin: mongodbatlas.process.cpu.usage.max
+
+  # ---- the host: memory, in KiB. Used, free, buffers and cached add up to
+  # the 7.93 million KiB the host has; available and shared are counted
+  # apart (the rule's total is the six together). mongod's memory is its
+  # cache, which is full, so the split follows neither load nor an incident.
+  mongodbatlas.system.memory.usage.average: &sysmem
+    model: share
+    by: memory_status
+    total: 10721184
+    shares: {used: 0.44193, buffers: 0.0089915, cached: 0.23924, available: 0.25893, shared: 0.00090662}
+    slack: free
+    load: 0
+    noise: 0.002
+    role: none
+  mongodbatlas.system.memory.usage.max:
+    <<: *sysmem
+    twin: mongodbatlas.system.memory.usage.average
+  # A 2 GiB swap file that is hardly touched.
+  mongodbatlas.system.paging.usage.average: &swap
+    model: share
+    by: memory_state
+    total: 2097148
+    shares: {used: 0.0004, free: 0.9996}
+    slack: none
+    load: 0
+    noise: 0.02
+    attrs: {memory_state: [used, free]}
+  mongodbatlas.system.paging.usage.max:
+    <<: *swap
+    twin: mongodbatlas.system.paging.usage.average
+  mongodbatlas.system.paging.io.*: {model: constant, value: 0}
+
+  # ---- the host: network, bytes a second on its interface. The primary
+  # answers the clients and sends the oplog; a secondary receives the oplog,
+  # and every host sends the agents' reports to Atlas. The interface does not
+  # carry what the search process and the agents say to their own mongod.
+  mongodbatlas.system.network.io.average:
+    model: level
+    base: 1
+    plus: 0.95
+    per: calls
+    load: 1
+    noise: 0.1
+    weights: {direction: {receive: 2775, transmit: 9700}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, direction: receive}
+        base: 600
+        plus: 2700
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, direction: transmit}
+        base: 495
+        plus: 9000
+  mongodbatlas.system.network.io.max:
+    model: level
+    base: 1
+    plus: 0.95
+    per: calls
+    load: 1
+    noise: 0.15
+    weights: {direction: {receive: 6400, transmit: 22300}}
+    cases:
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, direction: receive}
+        base: 1400
+        plus: 6200
+      - when: {mongodb_atlas.process.type_name: REPLICA_SECONDARY, direction: transmit}
+        base: 1150
+        plus: 20700
+
+  # ---- Atlas Search (the mongot process beside every mongod)
+  mongodbatlas.system.fts.cpu.usage:
+    model: level
+    base: 1
+    load: 0.3
+    noise: 0.15
+    weights: {cpu_state: {user: 0.35, kernel: 0.08}}
+  mongodbatlas.system.fts.cpu.normalized.usage:
+    model: level
+    base: 0.5
+    load: 0.3
+    noise: 0.15
+    weights: {cpu_state: {user: 0.35, kernel: 0.08}}
+    twin: mongodbatlas.system.fts.cpu.usage
+  # In MiB: the JVM, and the index files it maps.
+  mongodbatlas.system.fts.memory.usage:
+    model: level
+    not_monotonic: true
+    base: 1
+    load: 0.02
+    noise: 0.004
+    attrs: {memory_state: [resident, virtual, shared, mapped]}
+    weights: {memory_state: {resident: 612, virtual: 5480, shared: 38, mapped: 1337}}
+  # Segment merges move the index size by a percent or so.
+  mongodbatlas.system.fts.disk.used: {model: level, base: 1402000000, load: 0, noise: 0.008}

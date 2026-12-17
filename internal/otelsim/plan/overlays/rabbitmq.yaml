@@ -1,0 +1,279 @@
+# RabbitMQ 4.1, as the collector's rabbitmq receiver reports it from the
+# management API (/api/queues, /api/nodes, /api/exchanges), plus the node's
+# log.
+#
+# One instance is a single-node broker, rabbit@<instance>, in a container
+# with a 2 GiB memory limit. (More instances are that many separate brokers
+# behind one name, each with its own copy of every queue and its part of the
+# traffic: a queue lives on one node, so they do not add up to one RabbitMQ
+# cluster.) Its queues are the destinations the simulated services publish
+# to, each behind a direct exchange of the same name, which is what kombu
+# and most frameworks declare; the message counters therefore advance with
+# the publish spans in the traces (`per: calls`). The queues are quorum
+# queues: that is where the node's disk writes and fsyncs come from.
+#
+# A good part of the node metrics is zero on purpose. RabbitMQ 4.0 removed
+# the file handle cache and what it counted, and the API has reported 0 for
+# sockets_*, io_reopen_count, mnesia_*_tx_count, msg_store_*_count and
+# queue_index_*_count since; the io_* numbers that are left are those of the
+# quorum queues' Raft log.
+#
+# In an incident: saturated, the consumers stop keeping up, messages pile up
+# and memory climbs past the high watermark; with errors, the broker closes
+# the connection under one call in so many and the clients come straight
+# back; slow, it is the disk that is slow.
+unit: rabbitmq
+
+instances: 1
+
+entities:
+  # The receiver's three resources.
+  queue:
+    attrs:
+      rabbitmq.queue.name: {topology: destinations, default: [order.notifications, email.outbound, inventory.sync]}
+      rabbitmq.vhost.name: ["/"]
+      rabbitmq.node.name: ["rabbit@{instance}"]
+  node:
+    attrs:
+      rabbitmq.node.name: ["rabbit@{instance}"]
+  exchange:
+    attrs:
+      rabbitmq.exchange.name: {topology: destinations, default: [order.notifications, email.outbound, inventory.sync]}
+      rabbitmq.exchange.type: [direct]
+      rabbitmq.vhost.name: ["/"]
+  # For the log: the services that connect (each logs in as a user of its
+  # own name), and the consumer of each queue.
+  client:
+    point: true
+    attrs:
+      client: {topology: clients, default: [app, worker]}
+  consumer:
+    in: queue
+    point: true
+    attrs:
+      group: {topology: groups, default: [worker]}
+
+scopes:
+  - {prefix: rabbitmq.node., entity: node}
+  - {prefix: rabbitmq.exchange., entity: exchange}
+
+defaults:
+  entity: queue
+
+metrics:
+  # ---- queues. The consumer keeps up: everything published is delivered and
+  # acknowledged straight away, nothing waits, and now and then a message is
+  # caught between delivery and acknowledgement (0.12 s). When the consumer
+  # is saturated its prefetch window (20) fills up and up to five minutes of
+  # traffic queue behind it.
+  rabbitmq.message.published: {model: rate, base: 1, per: calls, load: 1, noise: 0}
+  rabbitmq.message.delivered: {twin: rabbitmq.message.published, model: rate, base: 1, per: calls, load: 1, noise: 0}
+  rabbitmq.message.acknowledged: {twin: rabbitmq.message.published, model: rate, base: 1, per: calls, load: 1, noise: 0}
+  rabbitmq.message.current:
+    model: level
+    base: 0
+    load: 0
+    noise: 0
+    per: calls
+    role: saturation
+    surge: 300
+    cases:
+      - when: {state: unacknowledged}
+        base: 0.12
+        load: 1
+        surge: 500
+        max: 20
+  rabbitmq.consumer.count: {model: constant, value: 1}
+  # The API has no drop_unroutable figure for a queue; the receiver has
+  # nothing to report here.
+  rabbitmq.message.dropped: {model: rate, base: 0, role: none}
+
+  # ---- exchanges: one queue bound to each, so what comes in goes out
+  rabbitmq.exchange.messages.published_in: {model: rate, base: 1, per: calls, load: 1, noise: 0}
+  rabbitmq.exchange.messages.published_out: {twin: rabbitmq.exchange.messages.published_in, model: rate, base: 1, per: calls, load: 1, noise: 0}
+
+  # ---- the node: limits and what is in use
+  rabbitmq.node.processors: {model: constant, value: 1, per: cpu}
+  rabbitmq.node.uptime: {model: uptime}
+  rabbitmq.node.fd_total: {model: constant, value: 1048576}
+  rabbitmq.node.fd_used: {model: level, base: 96, load: 0, noise: 0.001}
+  rabbitmq.node.proc_total: {model: constant, value: 1048576}
+  rabbitmq.node.proc_used: {model: level, base: 508, load: 0.02, noise: 0.004}
+  rabbitmq.node.run_queue: {model: level, base: 0.25, load: 0.5, noise: 0.3, role: saturation}
+  # vm_memory_high_watermark is 0.6 of the container's 2 GiB. The node uses
+  # some 150 MB; saturated, it climbs past the watermark and the alarm is
+  # raised (both happen at a saturation of 0.78: the alarm is a ratio so
+  # that it rounds to 1 from there on and to 0 below).
+  rabbitmq.node.mem_limit: {model: constant, value: 1288490188}
+  rabbitmq.node.mem_used: {model: ratio, base: 152M, max: 1663000000, load: 0.1, noise: 0.02, role: saturation}
+  rabbitmq.node.mem_alarm: {model: ratio, base: 0, max: 0.6608, load: 0, noise: 0, role: saturation}
+  # A 10 GiB volume with disk_free_limit.absolute = 2GB. The Raft log takes
+  # some 18 MB a day.
+  rabbitmq.node.disk_free: {model: level, base: 9.74G, load: 0, noise: 0.00005, growth: -0.0018}
+  rabbitmq.node.disk_free_limit: {model: constant, value: 2000000000}
+  rabbitmq.node.disk_free_alarm: {model: constant, value: 0}
+  # The _details.rate of something that goes up and down is its change per
+  # second over the last sample: either side of zero, by about as much as
+  # the thing itself moves. File descriptors hardly ever change.
+  rabbitmq.node.fd_used_details.rate: {model: constant, value: 0}
+  rabbitmq.node.proc_used_details.rate: {model: level, base: 0, load: 0, noise: 0, jitter: 0.1, min: -100, role: none}
+  rabbitmq.node.mem_used_details.rate: {model: level, base: 0, load: 0, noise: 0, jitter: 30k, min: -100M, role: none}
+  rabbitmq.node.disk_free_details.rate: {model: level, base: 0, load: 0, noise: 0, jitter: 5k, min: -100M, role: none}
+
+  # ---- the node: the Erlang runtime. Its own housekeeping (`plus`), and
+  # the work each message brings; a collection frees some 17 kB.
+  rabbitmq.node.context_switches: {model: rate, base: 90, per: calls, plus: 400, load: 1, noise: 0.03}
+  rabbitmq.node.context_switches_details.rate: {model: level, base: 90, per: calls, plus: 400, load: 1, noise: 0.08}
+  rabbitmq.node.gc_num: {model: rate, base: 9, per: calls, plus: 34, load: 1, noise: 0.04}
+  rabbitmq.node.gc_num_details.rate: {model: level, base: 9, per: calls, plus: 34, load: 1, noise: 0.1}
+  rabbitmq.node.gc_bytes_reclaimed: {twin: rabbitmq.node.gc_num, model: rate, base: 9, per: calls, plus: 34, load: 1, noise: 0.04, each: 17k, sigma: 1}
+  rabbitmq.node.gc_bytes_reclaimed_details.rate: {model: level, base: 153k, per: calls, plus: 578k, load: 1, noise: 0.15}
+
+  # ---- the node: connections. The services' workers are replaced after a
+  # hundred messages each, and a new worker opens a connection with one
+  # channel and declares its queue: two connections per hundred messages
+  # published, one on the publishing and one on the consuming side. When the
+  # broker drops connections, the clients come straight back.
+  rabbitmq.node.connection_created: {model: rate, base: 0.02, per: calls, load: 1, noise: 0, role: errors}
+  rabbitmq.node.connection_closed: {twin: rabbitmq.node.connection_created, model: rate, base: 0.02, per: calls, load: 1, noise: 0, role: errors}
+  rabbitmq.node.channel_created: {twin: rabbitmq.node.connection_created, model: rate, base: 0.02, per: calls, load: 1, noise: 0, role: errors}
+  rabbitmq.node.channel_closed: {twin: rabbitmq.node.connection_created, model: rate, base: 0.02, per: calls, load: 1, noise: 0, role: errors}
+  rabbitmq.node.queue_declared: {twin: rabbitmq.node.connection_created, model: rate, base: 0.02, per: calls, load: 1, noise: 0, role: errors}
+  rabbitmq.node.connection_created_details.rate: {model: level, base: 0.02, per: calls, load: 1, noise: 0.3, role: errors}
+  rabbitmq.node.connection_closed_details.rate: {twin: rabbitmq.node.connection_created_details.rate, model: level, base: 0.02, per: calls, load: 1, noise: 0.3, role: errors}
+  rabbitmq.node.channel_created_details.rate: {twin: rabbitmq.node.connection_created_details.rate, model: level, base: 0.02, per: calls, load: 1, noise: 0.3, role: errors}
+  rabbitmq.node.channel_closed_details.rate: {twin: rabbitmq.node.connection_created_details.rate, model: level, base: 0.02, per: calls, load: 1, noise: 0.3, role: errors}
+  rabbitmq.node.queue_declared_details.rate: {twin: rabbitmq.node.connection_created_details.rate, model: level, base: 0.02, per: calls, load: 1, noise: 0.3, role: errors}
+  # The queues exist already; declaring them again creates nothing.
+  rabbitmq.node.queue_created: {model: constant, value: 0}
+  rabbitmq.node.queue_created_details.rate: {model: constant, value: 0}
+  rabbitmq.node.queue_deleted: {model: constant, value: 0}
+  rabbitmq.node.queue_deleted_details.rate: {model: constant, value: 0}
+
+  # ---- the node: disk I/O of the quorum queues' Raft log. A message costs
+  # two log entries, the enqueue with its body (some 700 bytes) and the
+  # acknowledgement (some 130), each written and fsynced on its own at this
+  # rate: 415 bytes a write, give or take.
+  rabbitmq.node.io_write_count: {model: rate, base: 2, per: calls, load: 1, noise: 0}
+  rabbitmq.node.io_sync_count: {twin: rabbitmq.node.io_write_count, model: rate, base: 2, per: calls, load: 1, noise: 0}
+  rabbitmq.node.io_write_bytes: {twin: rabbitmq.node.io_write_count, model: rate, base: 2, per: calls, load: 1, noise: 0, each: 415, sigma: 0.7}
+  rabbitmq.node.io_write_count_details.rate: {model: level, base: 2, per: calls, load: 1, noise: 0.25}
+  rabbitmq.node.io_sync_count_details.rate: {twin: rabbitmq.node.io_write_count_details.rate, model: level, base: 2, per: calls, load: 1, noise: 0.25}
+  rabbitmq.node.io_write_bytes_details.rate: {model: level, base: 830, per: calls, load: 1, noise: 0.25}
+  # io_<op>_avg_time is the average since the node started and hardly moves.
+  # Its _details.rate is not a rate of change, whatever the receiver's
+  # description says: the API puts the average over the last sample there,
+  # and that is where a slow disk shows. A write goes to the page cache, a
+  # sync to the volume.
+  rabbitmq.node.io_write_avg_time: {model: level, base: 24, load: 0, noise: 0.01, role: none}
+  rabbitmq.node.io_write_avg_time_details.rate: {model: level, base: 24, load: 0, noise: 0.2, role: latency}
+  rabbitmq.node.io_sync_avg_time: {model: level, base: 1900, load: 0, noise: 0.008, role: none}
+  rabbitmq.node.io_sync_avg_time_details.rate: {model: level, base: 1900, load: 0, noise: 0.2, role: latency}
+  # Read back once, when the node started and replayed its logs; not since,
+  # as every message is delivered while it is still in memory.
+  rabbitmq.node.io_read_count: {model: constant, value: 46}
+  rabbitmq.node.io_read_bytes: {model: constant, value: 5812224}
+  rabbitmq.node.io_read_avg_time: {model: constant, value: 61}
+  rabbitmq.node.io_seek_count: {model: constant, value: 31}
+  rabbitmq.node.io_seek_avg_time: {model: constant, value: 4}
+  rabbitmq.node.io_read_count_details.rate: {model: constant, value: 0}
+  rabbitmq.node.io_read_bytes_details.rate: {model: constant, value: 0}
+  rabbitmq.node.io_read_avg_time_details.rate: {model: constant, value: 0}
+  rabbitmq.node.io_seek_count_details.rate: {model: constant, value: 0}
+  rabbitmq.node.io_seek_avg_time_details.rate: {model: constant, value: 0}
+
+  # ---- the node: what RabbitMQ 4 no longer counts
+  rabbitmq.node.sockets_*: {model: constant, value: 0}
+  rabbitmq.node.io_reopen_count*: {model: constant, value: 0}
+  rabbitmq.node.mnesia_*: {model: constant, value: 0}
+  rabbitmq.node.msg_store_*: {model: constant, value: 0}
+  rabbitmq.node.queue_index_*: {model: constant, value: 0}
+
+logs:
+  # The node's log in RabbitMQ's default format, "$time [$level] $pid $msg".
+  # A message of several lines repeats the prefix on every line. Where a
+  # record here holds two messages, they are ones the node writes in the same
+  # millisecond. Clients call from their pods' addresses, and the node prints
+  # its host's address as its own.
+
+  # ---- connections coming and going, at the rate of connection_created
+  - rate: 0.02
+    per: calls
+    role: errors
+    severity: info
+    entity: client
+    body: "{time:date} {time:hms}.{time:ms}{int:100:499}+00:00 [info] <0.{p=int:1200:98000}.0> accepting AMQP connection 10.244.{a=int:0:3}.{b=int:2:9}:{o=int:32768:60999} -> {node_ip}:{port}\n{time:date} {time:hms}.{time:ms}{int:500:999}+00:00 [info] <0.{p}.0> connection 10.244.{a}.{b}:{o} -> {node_ip}:{port}: user '{client}' authenticated and granted access to vhost '/'"
+    attrs: {log.file.name: "rabbit@{instance}.log"}
+  # A pod is killed, or a worker exits without closing its connection.
+  - rate: 0.000025
+    load: 0
+    role: errors
+    severity: warn
+    entity: client
+    body: "{time:date} {time:hms}.{time:us}+00:00 [warning] <0.{p=int:1200:98000}.0> closing AMQP connection <0.{p}.0> (10.244.{int:0:3}.{int:2:9}:{int:32768:60999} -> {node_ip}:{port}, vhost: '/', user: '{client}', duration: '{int:1:24}M, {int:0:59}s'):\n{time:date} {time:hms}.{time:us}+00:00 [warning] <0.{p}.0> client unexpectedly closed TCP connection"
+    attrs: {log.file.name: "rabbit@{instance}.log"}
+  # A worker that has done its hundred messages closes its connection.
+  - rate: 0.0195
+    per: calls
+    severity: info
+    entity: client
+    body: "{time:date} {time:hms}.{time:us}+00:00 [info] <0.{int:1200:98000}.0> closing AMQP connection (10.244.{int:0:3}.{int:2:9}:{int:32768:60999} -> {node_ip}:{port}, vhost: '/', user: '{client}', duration: '{int:5:24}M, {int:0:59}s')"
+    attrs: {log.file.name: "rabbit@{instance}.log"}
+
+  # ---- the odd error
+  # A consumer acknowledges, on its new channel, a delivery it got on a
+  # connection it has lost: seldom, and more often when connections are
+  # being dropped.
+  - rate: 0.0001
+    per: calls
+    role: errors
+    surge: 0.05
+    severity: error
+    entity: consumer
+    body: "{time:date} {time:hms}.{time:us}+00:00 [error] <0.{c=int:120:9800}{d=int:5:9}.0> Channel error on connection <0.{c}{int:0:3}.0> (10.244.{int:0:3}.{int:2:9}:{int:32768:60999} -> {node_ip}:{port}, vhost: '{rabbitmq.vhost.name}', user: '{group}'), channel 1:\n{time:date} {time:hms}.{time:us}+00:00 [error] <0.{c}{d}.0> operation basic.ack caused a channel exception precondition_failed: unknown delivery tag {int:1:100}"
+    attrs: {log.file.name: "rabbit@{instance}.log"}
+  # A client that stopped answering heartbeats.
+  - rate: 0.00001
+    load: 0
+    role: errors
+    severity: error
+    entity: client
+    body: "{time:date} {time:hms}.{time:us}+00:00 [error] <0.{p=int:1200:98000}.0> closing AMQP connection <0.{p}.0> (10.244.{int:0:3}.{int:2:9}:{int:32768:60999} -> {node_ip}:{port}, duration: '{int:3:24}M, {int:0:59}s'):\n{time:date} {time:hms}.{time:us}+00:00 [error] <0.{p}.0> missed heartbeats from client, timeout: 60s"
+    attrs: {log.file.name: "rabbit@{instance}.log"}
+
+  # ---- only when something is wrong
+  # A saturated consumer sits on a delivery for half an hour and loses its
+  # channel.
+  - rate: 0
+    surge: 0.0006
+    role: saturation
+    severity: error
+    entity: consumer
+    body: "{time:date} {time:hms}.{time:ms}{int:100:499}+00:00 [warning] <0.{c=int:120:9800}{d=int:5:9}.0> Consumer 'ctag1.{hex:32}' on channel 1 and queue '{rabbitmq.queue.name}' in vhost '{rabbitmq.vhost.name}' has timed out waiting for a consumer acknowledgement of a delivery with delivery tag = {int:1:100}. Timeout used: 1800000 ms. This timeout value can be configured, see consumers doc guide to learn more\n{time:date} {time:hms}.{time:ms}{u=int:500:999}+00:00 [error] <0.{c}{d}.0> Channel error on connection <0.{c}{int:0:3}.0> (10.244.{int:0:3}.{int:2:9}:{int:32768:60999} -> {node_ip}:{port}, vhost: '{rabbitmq.vhost.name}', user: '{group}'), channel 1:\n{time:date} {time:hms}.{time:ms}{u}+00:00 [error] <0.{c}{d}.0> operation none caused a channel exception precondition_failed: delivery acknowledgement on channel 1 timed out. Timeout value used: 1800000 ms. This timeout value can be configured, see consumers doc guide to learn more"
+    attrs: {log.file.name: "rabbit@{instance}.log"}
+  # The broker closes a connection itself, which the client reports as
+  # CONNECTION_FORCED: over a day, one for each call that fails in the
+  # traces.
+  - rate: 0
+    surge: 1
+    per: calls
+    role: errors
+    severity: error
+    entity: client
+    body: "{time:date} {time:hms}.{time:us}+00:00 [error] <0.{p=int:1200:98000}.0> Error on AMQP connection <0.{p}.0> (10.244.{int:0:3}.{int:2:9}:{int:32768:60999} -> {node_ip}:{port}, vhost: '/', user: '{client}', state: running), channel 0:\n{time:date} {time:hms}.{time:us}+00:00 [error] <0.{p}.0>  operation none caused a connection exception connection_forced: \"broker forced connection closure with reason 'shutdown'\""
+    attrs: {log.file.name: "rabbit@{instance}.log"}
+  # Memory use crosses the high watermark and publishers are blocked; it
+  # falls back under it and they are let go again; and so on, every few
+  # minutes, for as long as the node is saturated.
+  - rate: 0
+    surge: 0.003
+    role: saturation
+    severity: warn
+    body: "{time:date} {time:hms}.{time:ms}{int:100:399}+00:00 [info] <0.538.0> vm_memory_high_watermark set. Memory used:{int:1289000000:1340000000} allowed:1288490188\n{time:date} {time:hms}.{time:ms}{u=int:400:999}+00:00 [warning] <0.536.0> memory resource limit alarm set on node 'rabbit@{instance}'.\n{time:date} {time:hms}.{time:ms}{u}+00:00 [warning] <0.536.0> \n{time:date} {time:hms}.{time:ms}{u}+00:00 [warning] <0.536.0> **********************************************************\n{time:date} {time:hms}.{time:ms}{u}+00:00 [warning] <0.536.0> *** Publishers will be blocked until this alarm clears ***\n{time:date} {time:hms}.{time:ms}{u}+00:00 [warning] <0.536.0> **********************************************************\n{time:date} {time:hms}.{time:ms}{u}+00:00 [warning] <0.536.0> "
+    attrs: {log.file.name: "rabbit@{instance}.log"}
+  - rate: 0
+    surge: 0.003
+    role: saturation
+    severity: warn
+    body: "{time:date} {time:hms}.{time:ms}{int:100:399}+00:00 [info] <0.538.0> vm_memory_high_watermark clear. Memory used:{int:1236000000:1288000000} allowed:1288490188\n{time:date} {time:hms}.{time:ms}{u=int:400:699}+00:00 [warning] <0.536.0> memory resource limit alarm cleared on node 'rabbit@{instance}'\n{time:date} {time:hms}.{time:ms}{int:700:999}+00:00 [warning] <0.536.0> memory resource limit alarm cleared across the cluster"
+    attrs: {log.file.name: "rabbit@{instance}.log"}

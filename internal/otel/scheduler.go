@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"clickcannon/internal/block"
@@ -21,8 +22,25 @@ type Scheduler struct {
 	blockPool block.Pool
 	queue     <-chan block.SharedColumns
 	metrics   metrics.Store
+	attrTypes AttrTypes
+
+	droppedBatches atomic.Uint64
+	droppedRows    atomic.Uint64
 }
 
+// Lost returns how many batches the workers gave up on, after their
+// retries or when told to stop, and how many rows were in them.
+func (s *Scheduler) Lost() (batches, rows uint64) {
+	return s.droppedBatches.Load(), s.droppedRows.Load()
+}
+
+// SetAttrTypes makes the exporter restore the types of the named attributes,
+// which blocks hold as strings. Call it before Run.
+func (s *Scheduler) SetAttrTypes(t AttrTypes) { s.attrTypes = t }
+
+// NewScheduler makes the exporter of one queue. dataType says what its blocks
+// hold: "logs" (block.LogsReader), "traces" (block.TracesReader) or "metrics"
+// (block.MetricsReader).
 func NewScheduler(
 	log *slog.Logger,
 	cfg *Config,
@@ -76,6 +94,11 @@ func (s *Scheduler) runWorker(ctx context.Context, id int) {
 		}
 
 		w := newWorker(id, s.workerLog, &s.cfg, s.dataType, s.blockPool, s.queue, s.metrics)
+		w.attrTypes = s.attrTypes
+		w.dropped = func(rows int) {
+			s.droppedBatches.Add(1)
+			s.droppedRows.Add(uint64(rows))
+		}
 		err := w.Run(ctx)
 
 		switch {

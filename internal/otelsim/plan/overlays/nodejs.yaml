@@ -1,0 +1,52 @@
+# The Node.js event loop, as @opentelemetry/instrumentation-runtime-node
+# reports it from every Node.js service (Node 22).
+#
+# The delay statistics come from perf_hooks.monitorEventLoopDelay() with the
+# instrumentation's 10 ms resolution. That histogram records the time between
+# two firings of a 10 ms timer, so a loop that is never late reports 10 ms,
+# not zero: every statistic sits at or just above 0.010 s, and only the tail
+# (p99, max) shows the occasional slow turn of the loop.
+#
+# The container is the one the kubernetes unit describes: one CPU, of which
+# it uses about 0.12. The loop's thread is most of that. In an incident the
+# container is at its limit and so is the loop: it is busy four fifths of
+# the time, and a timer that comes due behind a queue of callbacks fires
+# tens or hundreds of milliseconds late.
+unit: nodejs
+
+metrics:
+  # min <= p50 <= mean <= p90 <= p99 <= max must hold in every report. All
+  # seven follow the mean's random stream (`twin`), so they rise and fall
+  # together, each with more `noise`, `load` and `spread` than the one below
+  # it and a base far enough above it to stay above at the extremes. Each
+  # but the minimum is a ratio of what it reaches when the loop never rests
+  # (`max`), and those are in the same order: a loop busy four fifths of the
+  # time with 10 ms callbacks is some 40 ms late on average, and the tail is
+  # long. Keep both orders when changing a number.
+  nodejs.eventloop.delay.min:
+    {model: level, twin: nodejs.eventloop.delay.mean, base: 0.00993, spread: 0.001, load: 0, noise: 0.002, role: none}
+  nodejs.eventloop.delay.p50:
+    {model: ratio, twin: nodejs.eventloop.delay.mean, base: 0.01008, max: 0.04, spread: 0.002, load: 0, noise: 0.003, role: saturation}
+  nodejs.eventloop.delay.mean:
+    {model: ratio, base: 0.0102, max: 0.062, spread: 0.003, load: 0.003, noise: 0.004, role: saturation}
+  nodejs.eventloop.delay.p90:
+    {model: ratio, twin: nodejs.eventloop.delay.mean, base: 0.0106, max: 0.144, spread: 0.004, load: 0.012, noise: 0.008, role: saturation}
+  nodejs.eventloop.delay.p99:
+    {model: ratio, twin: nodejs.eventloop.delay.mean, base: 0.0124, max: 0.292, spread: 0.012, load: 0.04, noise: 0.025, role: saturation}
+  nodejs.eventloop.delay.max:
+    {model: ratio, twin: nodejs.eventloop.delay.mean, base: 0.022, max: 0.45, spread: 0.05, load: 0.1, noise: 0.08, role: saturation}
+  nodejs.eventloop.delay.stddev:
+    {model: ratio, twin: nodejs.eventloop.delay.mean, base: 0.00055, max: 0.063, spread: 0.05, load: 0.08, noise: 0.06, role: saturation}
+
+  # The loop is busy a tenth of the time. The counter splits every second
+  # between active and idle in the same proportion, at rest and saturated:
+  # change the two together.
+  nodejs.eventloop.utilization: {model: ratio, base: 0.1, load: 0.85, noise: 0.05, role: saturation}
+  nodejs.eventloop.time:
+    model: share_rate
+    by: nodejs.eventloop.state
+    total: 1
+    shares: {active: 0.1}
+    slack: idle
+    load: 0.85
+    noise: 0.05

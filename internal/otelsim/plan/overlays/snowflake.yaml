@@ -1,0 +1,486 @@
+# Snowflake, as the collector's snowflake receiver reports it: the results of
+# its queries on SNOWFLAKE.ACCOUNT_USAGE, each a figure over the last 24
+# hours. Snowflake is a service: there is no server log to ship, so this
+# overlay has no logs.
+#
+# Nothing in the shop's default topology calls Snowflake, so this is an
+# account that would sit beside it: the shop's analytics warehouse, fed from
+# its order data. Five warehouses, each with its own user and work:
+#
+#   LOADING_WH     X-Small  LOADER_SVC copies the order exports into RAW.SHOP
+#                           every five minutes (three pipes bring the events)
+#   TRANSFORM_WH   Medium   DBT_SVC runs the dbt project every hour, in
+#                           ANALYTICS.MARTS
+#   BI_WH          Small    LOOKER_SVC reads ANALYTICS.REPORTING; half of its
+#                           queries are answered from the result cache
+#   ANALYTICS_WH   Small    a handful of analysts, in ANALYTICS.SANDBOX
+#   MONITORING_WH  X-Small  OTELCOL_SVC: the collector's own queries
+#
+# The figures are a day's totals and averages, so they do not follow the hour
+# of the day (`load: 0`) and hardly change from one minute to the next (a
+# small `noise`): only an incident moves them.
+#
+# The figures belong together. A warehouse's credits are its size's rate
+# times the hours it runs (LOADING_WH 8.4 h, TRANSFORM_WH 4.8 h, BI_WH 13 h,
+# ANALYTICS_WH 7 h, MONITORING_WH 1.6 h); the warehouses add up to the
+# account's WAREHOUSE_METERING credits and the pipes to its PIPE credits; a
+# warehouse's load is its queries' time over those hours; the logins of a
+# client are the sessions of the users that use it.
+unit: snowflake
+
+resource:
+  snowflake.account.name: exampleshop-analytics
+
+dimensions:
+  service_type: [WAREHOUSE_METERING, PIPE, AUTO_CLUSTERING, SERVERLESS_TASK]
+  pipe_name: [ORDER_EVENTS_PIPE, CLICKSTREAM_PIPE, PAYMENT_EVENTS_PIPE]
+  user_name: [DBT_SVC, LOADER_SVC, LOOKER_SVC, OTELCOL_SVC, AKOWALSKI, MPATEL, JOKAFOR, SNGUYEN]
+
+defaults:
+  model: level
+  load: 0
+  role: none
+  # The groups of QUERY_HISTORY: one row for each combination of database,
+  # schema, warehouse, warehouse size, statement type, outcome and error
+  # message that occurred in the day. Where Snowflake has NULL the receiver
+  # reports an empty string: no error message when a statement succeeded, no
+  # warehouse size when it needed no compute (DDL, SHOW, a result from the
+  # cache, a statement that did not compile), and nothing at all for what the
+  # web interface runs before a worksheet has a context.
+  rows:
+    # LOADER_SVC
+    - {database_name: RAW, schema_name: SHOP, warehouse_name: LOADING_WH, warehouse_size: X-Small, query_type: COPY, execution_status: SUCCESS, error_message: ""}
+    - {database_name: RAW, schema_name: SHOP, warehouse_name: LOADING_WH, warehouse_size: X-Small, query_type: COPY, execution_status: FAIL, error_message: "Number of columns in file (14) does not match that of the corresponding table (15), use file format option error_on_column_count_mismatch=false to ignore this error"}
+    - {database_name: RAW, schema_name: SHOP, warehouse_name: LOADING_WH, warehouse_size: "", query_type: PUT_FILES, execution_status: SUCCESS, error_message: ""}
+    # DBT_SVC: tests, table models, incremental models, snapshots, the
+    # product feed it unloads, and the statements dbt wraps them in.
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: Medium, query_type: SELECT, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: Medium, query_type: CREATE_TABLE_AS_SELECT, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: Medium, query_type: MERGE, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: Medium, query_type: DELETE, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: Medium, query_type: INSERT, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: Medium, query_type: UPDATE, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: Medium, query_type: UNLOAD, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: "", query_type: CREATE_VIEW, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: "", query_type: DROP, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: "", query_type: SHOW, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: "", query_type: DESCRIBE, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: "", query_type: BEGIN_TRANSACTION, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: "", query_type: COMMIT, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: "", query_type: ALTER_SESSION, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: MARTS, warehouse_name: TRANSFORM_WH, warehouse_size: "", query_type: SELECT, execution_status: FAIL, error_message: "SQL compilation error: error line 14 at position 8\ninvalid identifier 'DISCOUNT_CENTS'"}
+    # LOOKER_SVC: computed, from the result cache, cancelled by Looker after
+    # five minutes, and against a view that has gone.
+    - {database_name: ANALYTICS, schema_name: REPORTING, warehouse_name: BI_WH, warehouse_size: Small, query_type: SELECT, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: REPORTING, warehouse_name: BI_WH, warehouse_size: "", query_type: SELECT, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: REPORTING, warehouse_name: BI_WH, warehouse_size: Small, query_type: SELECT, execution_status: FAIL, error_message: "SQL execution canceled"}
+    - {database_name: ANALYTICS, schema_name: REPORTING, warehouse_name: BI_WH, warehouse_size: "", query_type: SELECT, execution_status: FAIL, error_message: "SQL compilation error:\nObject 'ANALYTICS.REPORTING.ORDER_REFUNDS_DAILY' does not exist or not authorized."}
+    - {database_name: ANALYTICS, schema_name: REPORTING, warehouse_name: BI_WH, warehouse_size: "", query_type: SHOW, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: REPORTING, warehouse_name: BI_WH, warehouse_size: "", query_type: ALTER_SESSION, execution_status: SUCCESS, error_message: ""}
+    # The analysts.
+    - {database_name: ANALYTICS, schema_name: SANDBOX, warehouse_name: ANALYTICS_WH, warehouse_size: Small, query_type: SELECT, execution_status: SUCCESS, error_message: ""}
+    - {database_name: ANALYTICS, schema_name: SANDBOX, warehouse_name: ANALYTICS_WH, warehouse_size: "", query_type: SELECT, execution_status: FAIL, error_message: "SQL compilation error:\nsyntax error line 1 at position 14 unexpected 'FORM'."}
+    - {database_name: ANALYTICS, schema_name: SANDBOX, warehouse_name: ANALYTICS_WH, warehouse_size: Small, query_type: SELECT, execution_status: FAIL, error_message: "SQL execution canceled"}
+    - {database_name: ANALYTICS, schema_name: SANDBOX, warehouse_name: ANALYTICS_WH, warehouse_size: "", query_type: DESCRIBE, execution_status: SUCCESS, error_message: ""}
+    # OTELCOL_SVC
+    - {database_name: SNOWFLAKE, schema_name: ACCOUNT_USAGE, warehouse_name: MONITORING_WH, warehouse_size: X-Small, query_type: SELECT, execution_status: SUCCESS, error_message: ""}
+    # The web interface browsing objects: no warehouse, no context.
+    - {database_name: "", schema_name: "", warehouse_name: "", warehouse_size: "", query_type: SHOW, execution_status: SUCCESS, error_message: ""}
+
+# How the figures of those rows are written. `weights` by query_type give the
+# figure of a statement type where it mostly runs: on TRANSFORM_WH, or on
+# LOADING_WH for COPY and PUT_FILES. Cases give the SELECTs of the other
+# warehouses their own figures (Looker's, the analysts', the collector's),
+# and the statements that fail theirs. An empty warehouse_size weighs 0
+# where a statement without compute has nothing to report (bytes, rows, time
+# on a warehouse): DDL, a result from the cache, a statement that did not
+# compile.
+#
+# The figures of a day do not move with the hour, but they do with an
+# incident, as if it had lasted the day. Failing (`errors`): the loader's
+# COPYs, dbt's selects and Looker's queries fail where they succeeded, and
+# the service rejects key-pair logins. Slow (`latency`): every time is
+# longer and more queries are cancelled. Saturated (`saturation`): the
+# shared warehouses are full, queue and spill. Bytes, rows, credits and
+# storage stay, and so do the mistakes people make whatever the day is like.
+metrics:
+  # ---- statements (QUERY_HISTORY)
+  # About 24,000 statements a day. Half of Looker's 12,400 selects are
+  # answered from the result cache; the collector runs its eight queries
+  # every half hour, 384 a day. Two COPYs a day meet a file with a column
+  # missing, and a few dozen selects do not compile or are cancelled.
+  snowflake.database.query.count:
+    base: 1
+    noise: 0.004
+    weights:
+      query_type: {SELECT: 2880, CREATE_TABLE_AS_SELECT: 528, MERGE: 192, DELETE: 96, INSERT: 96, UPDATE: 48, UNLOAD: 24, CREATE_VIEW: 912, DROP: 528, SHOW: 96, DESCRIBE: 192, BEGIN_TRANSACTION: 384, COMMIT: 384, ALTER_SESSION: 1210, COPY: 288, PUT_FILES: 96}
+    cases:
+      - {when: {query_type: SELECT, warehouse_name: BI_WH}, base: 6200}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH}, base: 420}
+      - {when: {query_type: SELECT, warehouse_name: MONITORING_WH}, base: 384}
+      - {when: {query_type: SHOW, warehouse_name: BI_WH}, base: 200}
+      - {when: {query_type: ALTER_SESSION, warehouse_name: BI_WH}, base: 2600}
+      - {when: {query_type: DESCRIBE, warehouse_name: ANALYTICS_WH}, base: 30}
+      - {when: {query_type: SHOW, warehouse_name: ""}, base: 300}
+      # What fails. A change in the export upstream is behind the three
+      # failures a pipeline can have: the COPY whose file does not fit its
+      # table, the dbt select on a column that is not there, Looker's query
+      # on a view dbt did not rebuild. A statement that fails is one that
+      # would have succeeded: at an added error ratio of 1 the successes
+      # lose their whole count and the failures gain it (their surge is that
+      # count less the fifty times their base that the role itself adds).
+      - {when: {query_type: COPY, execution_status: FAIL}, base: 2, role: errors, surge: 188}
+      - {when: {query_type: COPY, execution_status: SUCCESS}, role: errors, surge: -288}
+      - {when: {query_type: SELECT, warehouse_name: TRANSFORM_WH, execution_status: FAIL}, base: 3, role: errors, surge: 2730}
+      - {when: {query_type: SELECT, warehouse_name: TRANSFORM_WH, execution_status: SUCCESS}, role: errors, surge: -2880}
+      - {when: {query_type: SELECT, warehouse_name: BI_WH, error_message: "SQL compilation error*"}, base: 12, role: errors, surge: 11800}
+      - {when: {query_type: SELECT, warehouse_name: BI_WH, execution_status: SUCCESS}, role: errors, surge: -6200}
+      # Queries cancelled for taking too long: more of them when all are slow.
+      - {when: {query_type: SELECT, warehouse_name: BI_WH, error_message: "SQL execution canceled"}, base: 19, role: latency}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH, error_message: "SQL execution canceled"}, base: 1, role: latency}
+      # An analyst's typing mistakes: the same number whatever the day.
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH, error_message: "SQL compilation error*"}, base: 8}
+
+  # Times, in seconds. The elapsed time of a row is 2% more than its
+  # compilation, queueing and execution together, and the five move together
+  # (`twin`, and the same role), so the parts never exceed the whole. A
+  # query that was cancelled took as long as the patience of who cancelled
+  # it, on a slow day as on any other.
+  #
+  # Compilation: every statement compiles, with or without a warehouse. One
+  # that does not compile has failed after 0.15 s.
+  snowflake.query.compilation_time.avg:
+    base: 1
+    noise: 0.008
+    role: latency
+    twin: snowflake.total_elapsed_time.avg
+    weights:
+      query_type: {SELECT: 0.21, CREATE_TABLE_AS_SELECT: 0.46, MERGE: 0.42, DELETE: 0.2, INSERT: 0.2, UPDATE: 0.22, UNLOAD: 0.24, CREATE_VIEW: 0.09, DROP: 0.03, SHOW: 0.06, DESCRIBE: 0.045, BEGIN_TRANSACTION: 0.006, COMMIT: 0.006, ALTER_SESSION: 0.009, COPY: 0.13, PUT_FILES: 0.03}
+    cases:
+      - {when: {query_type: SELECT, warehouse_name: BI_WH}, base: 0.25}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH}, base: 0.63}
+      - {when: {query_type: SELECT, warehouse_name: MONITORING_WH}, base: 0.44}
+      - {when: {query_type: SELECT, error_message: "SQL compilation error*"}, base: 0.15}
+      - &cancelled {when: {error_message: "SQL execution canceled"}, role: none, noise: 0.002}
+  # Execution: a dbt test takes 1.2 s, a Looker query 2.4 s, an analyst's 6 s,
+  # the collector's 4.1 s. Looker cancels a query after five minutes, an
+  # analyst after twelve or so; a COPY that fails stops early.
+  snowflake.query.execution_time.avg:
+    base: 1
+    noise: 0.008
+    role: latency
+    twin: snowflake.total_elapsed_time.avg
+    weights:
+      query_type: {SELECT: 1.2, CREATE_TABLE_AS_SELECT: 16, MERGE: 10.8, DELETE: 3.6, INSERT: 3, UPDATE: 4.2, UNLOAD: 6.5, COPY: 3.4}
+      warehouse_size: {"": 0}
+    cases:
+      - {when: {query_type: SELECT, warehouse_name: BI_WH}, base: 2.4}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH}, base: 6}
+      - {when: {query_type: SELECT, warehouse_name: MONITORING_WH}, base: 4.1}
+      - {when: {query_type: SELECT, warehouse_name: BI_WH, error_message: "SQL execution canceled"}, base: 300}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH, error_message: "SQL execution canceled"}, base: 750}
+      - {when: {query_type: COPY, execution_status: FAIL}, base: 2}
+      - *cancelled
+  # Waiting for a suspended warehouse to resume: 50 ms a statement on
+  # TRANSFORM_WH, more where nearly every run finds the warehouse suspended.
+  snowflake.queued_provisioning_time.avg:
+    base: 1
+    noise: 0.008
+    role: latency
+    twin: snowflake.total_elapsed_time.avg
+    weights:
+      warehouse_name: {LOADING_WH: 0.3, TRANSFORM_WH: 0.05, BI_WH: 0.02, ANALYTICS_WH: 0.12, MONITORING_WH: 0.2}
+      warehouse_size: {"": 0}
+    cases:
+      - *cancelled
+  # Waiting because the warehouse is full: dbt runs eight threads on a
+  # warehouse that takes fewer of its heavy models at once, and Looker
+  # queues a little at the start of the working day. Nobody else waits.
+  snowflake.queued_overload_time.avg:
+    base: 1
+    noise: 0.008
+    role: latency
+    twin: snowflake.total_elapsed_time.avg
+    weights:
+      query_type: {SELECT: 0.8, CREATE_TABLE_AS_SELECT: 2, MERGE: 2, DELETE: 0.8, INSERT: 0.8, UPDATE: 0.8, UNLOAD: 0.8, COPY: 0}
+      warehouse_size: {"": 0}
+    cases:
+      - {when: {query_type: SELECT, warehouse_name: BI_WH}, base: 0.06}
+      - {when: {query_type: SELECT, warehouse_name: [ANALYTICS_WH, MONITORING_WH]}, base: 0}
+      - *cancelled
+  # Nothing waited for a warehouse to be repaired.
+  snowflake.queued_repair_time.avg: {model: constant, value: 0}
+  # Elapsed: 1.02 times the four above, row by row. A statement without
+  # compute has only its compilation, so a result from the cache comes back
+  # in a quarter of a second.
+  snowflake.total_elapsed_time.avg:
+    base: 1
+    noise: 0.008
+    role: latency
+    weights:
+      query_type: {SELECT: 2.305, CREATE_TABLE_AS_SELECT: 18.88, MERGE: 13.54, DELETE: 4.743, INSERT: 4.131, UPDATE: 5.375, UNLOAD: 7.742, CREATE_VIEW: 0.0918, DROP: 0.0306, SHOW: 0.0612, DESCRIBE: 0.0459, BEGIN_TRANSACTION: 0.00612, COMMIT: 0.00612, ALTER_SESSION: 0.00918, COPY: 3.907, PUT_FILES: 0.0306}
+    cases:
+      - {when: {query_type: SELECT, warehouse_name: BI_WH}, base: 2.785}
+      - {when: {query_type: SELECT, warehouse_name: BI_WH, warehouse_size: ""}, base: 0.255}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH}, base: 6.885}
+      - {when: {query_type: SELECT, warehouse_name: MONITORING_WH}, base: 4.835}
+      - {when: {query_type: SELECT, warehouse_name: BI_WH, error_message: "SQL execution canceled"}, base: 306.3}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH, error_message: "SQL execution canceled"}, base: 765.8}
+      - {when: {query_type: SELECT, error_message: "SQL compilation error*"}, base: 0.153}
+      - {when: {query_type: COPY, execution_status: FAIL}, base: 2.479}
+      - *cancelled
+
+  # Bytes scanned: a dbt test reads 180 MB, a table model 1.4 GB, a COPY its
+  # 4 MB of files, a Looker query 86 MB and an analyst's 1.2 GB. A cancelled
+  # query had read six times what a normal one reads.
+  snowflake.database.bytes_scanned.avg:
+    base: 1M
+    noise: 0.01
+    weights:
+      query_type: {SELECT: 180, CREATE_TABLE_AS_SELECT: 1400, MERGE: 720, DELETE: 216, INSERT: 270, UPDATE: 310, UNLOAD: 420, COPY: 4.2}
+      warehouse_size: {"": 0}
+    cases:
+      - {when: {query_type: SELECT, warehouse_name: BI_WH}, base: 86M}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH}, base: 1200M}
+      - {when: {query_type: SELECT, warehouse_name: MONITORING_WH}, base: 38M}
+      - {when: {query_type: SELECT, warehouse_name: BI_WH, error_message: "SQL execution canceled"}, base: 520M}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH, error_message: "SQL execution canceled"}, base: 7200M}
+      - {when: {query_type: COPY, execution_status: FAIL}, base: 1.3M}
+  # Megabytes written, by the statements that write. A COPY that fails has
+  # written nothing.
+  snowflake.query.bytes_written.avg:
+    base: 1M
+    noise: 0.01
+    weights:
+      query_type: {<<: &none {SELECT: 0, COPY: 0, CREATE_TABLE_AS_SELECT: 0, MERGE: 0, DELETE: 0, INSERT: 0, UPDATE: 0, UNLOAD: 0}, COPY: 2.1, CREATE_TABLE_AS_SELECT: 310, MERGE: 48, DELETE: 12, INSERT: 9, UPDATE: 26}
+      warehouse_size: {"": 0}
+    cases:
+      - {when: {execution_status: FAIL}, base: 0}
+  snowflake.query.bytes_deleted.avg:
+    base: 1M
+    noise: 0.01
+    weights:
+      query_type: {<<: *none, MERGE: 6, DELETE: 14, UPDATE: 24}
+      warehouse_size: {"": 0}
+  # The table models and the merges do not always fit in a Medium
+  # warehouse's memory; now and then one spills as far as remote storage,
+  # and many times as much when the warehouse is short of memory.
+  snowflake.query.bytes_spilled.local.avg:
+    base: 1M
+    noise: 0.02
+    role: saturation
+    weights:
+      query_type: {<<: *none, CREATE_TABLE_AS_SELECT: 180, MERGE: 60}
+      warehouse_size: {"": 0}
+  snowflake.query.bytes_spilled.remote.avg:
+    base: 1M
+    noise: 0.02
+    role: saturation
+    weights:
+      query_type: {<<: *none, CREATE_TABLE_AS_SELECT: 12}
+      warehouse_size: {"": 0}
+  # The fraction read from the warehouse's local cache: high where the same
+  # dashboards are read all day, low where the warehouse had just resumed.
+  snowflake.query.data_scanned_cache.avg:
+    base: 1
+    noise: 0.006
+    max: 1
+    weights:
+      query_type: {SELECT: 0.35, CREATE_TABLE_AS_SELECT: 0.28, MERGE: 0.21, DELETE: 0.3, INSERT: 0.25, UPDATE: 0.3, UNLOAD: 0.4, COPY: 0}
+      warehouse_size: {"": 0}
+    cases:
+      - {when: {query_type: SELECT, warehouse_name: BI_WH}, base: 0.72}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH}, base: 0.32}
+      - {when: {query_type: SELECT, warehouse_name: MONITORING_WH}, base: 0.12}
+      - {when: {query_type: SELECT, warehouse_name: BI_WH, error_message: "SQL execution canceled"}, base: 0.5}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH, error_message: "SQL execution canceled"}, base: 0.22}
+  snowflake.query.partitions_scanned.avg:
+    base: 1
+    noise: 0.01
+    weights:
+      query_type: {SELECT: 22, CREATE_TABLE_AS_SELECT: 176, MERGE: 110, DELETE: 44, INSERT: 12, UPDATE: 60, UNLOAD: 38, COPY: 0}
+      warehouse_size: {"": 0}
+    cases:
+      - {when: {query_type: SELECT, warehouse_name: BI_WH}, base: 14}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH}, base: 310}
+      - {when: {query_type: SELECT, warehouse_name: MONITORING_WH}, base: 9}
+      - {when: {query_type: SELECT, warehouse_name: BI_WH, error_message: "SQL execution canceled"}, base: 70}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH, error_message: "SQL execution canceled"}, base: 1500}
+
+  # Rows. What a statement produces is what it inserts, updates and deletes
+  # (or unloads), and the five move together. A dbt test returns a row or
+  # two, a Looker query 840, an analyst's 5,200, the collector's 180. A
+  # statement that fails or is cancelled produces nothing.
+  snowflake.rows_produced.avg:
+    base: 1
+    noise: 0.006
+    weights:
+      query_type: {SELECT: 1.4, CREATE_TABLE_AS_SELECT: 1900000, MERGE: 53600, DELETE: 8200, INSERT: 8900, UPDATE: 3100, UNLOAD: 240000, COPY: 18400}
+      warehouse_size: {"": 0}
+    cases:
+      - {when: {query_type: SELECT, warehouse_name: BI_WH}, base: 840}
+      - {when: {query_type: SELECT, warehouse_name: ANALYTICS_WH}, base: 5200}
+      - {when: {query_type: SELECT, warehouse_name: MONITORING_WH}, base: 180}
+      - &nothing_on_failure {when: {execution_status: FAIL}, base: 0}
+  snowflake.rows_inserted.avg:
+    base: 1
+    noise: 0.006
+    twin: snowflake.rows_produced.avg
+    weights:
+      query_type: {<<: *none, COPY: 18400, CREATE_TABLE_AS_SELECT: 1900000, MERGE: 41000, INSERT: 8900}
+      warehouse_size: {"": 0}
+    cases:
+      - *nothing_on_failure
+  snowflake.rows_updated.avg:
+    base: 1
+    noise: 0.006
+    twin: snowflake.rows_produced.avg
+    weights:
+      query_type: {<<: *none, MERGE: 12600, UPDATE: 3100}
+      warehouse_size: {"": 0}
+  snowflake.rows_deleted.avg:
+    base: 1
+    noise: 0.006
+    twin: snowflake.rows_produced.avg
+    weights:
+      query_type: {<<: *none, DELETE: 8200}
+      warehouse_size: {"": 0}
+  snowflake.rows_unloaded.avg:
+    base: 1
+    noise: 0.006
+    twin: snowflake.rows_produced.avg
+    weights:
+      query_type: {<<: *none, UNLOAD: 240000}
+      warehouse_size: {"": 0}
+
+  # ---- warehouse load (WAREHOUSE_LOAD_HISTORY): averages over the time a
+  # warehouse ran. Running is the execution time of its queries (the
+  # cancelled ones included) over the hours it ran, queued the time they
+  # waited. The warehouses that dbt's threads and Looker's users share are
+  # the ones that fill up: eight statements run at once and the rest queue.
+  # The analysts' gets busier without filling. The loader and the collector
+  # run one job at a time, whatever the day is like.
+  snowflake.query.executed:
+    base: 1
+    noise: 0.01
+    rows: &warehouses
+      - {warehouse_name: LOADING_WH}
+      - {warehouse_name: TRANSFORM_WH}
+      - {warehouse_name: BI_WH}
+      - {warehouse_name: ANALYTICS_WH}
+      - {warehouse_name: MONITORING_WH}
+    weights: {warehouse_name: {LOADING_WH: 0.03, TRANSFORM_WH: 0.87, BI_WH: 0.44, ANALYTICS_WH: 0.13, MONITORING_WH: 0.27}}
+    cases:
+      - when: {warehouse_name: [TRANSFORM_WH, BI_WH, ANALYTICS_WH]}
+        role: saturation
+        max: 8
+  snowflake.query.queued_overload:
+    base: 1
+    noise: 0.02
+    rows: *warehouses
+    weights: {warehouse_name: {LOADING_WH: 0, TRANSFORM_WH: 0.23, BI_WH: 0.008, ANALYTICS_WH: 0, MONITORING_WH: 0}}
+    cases:
+      - {when: {warehouse_name: TRANSFORM_WH}, role: saturation}
+      - {when: {warehouse_name: BI_WH}, role: saturation, surge: 3}
+  snowflake.query.queued_provision:
+    base: 1
+    noise: 0.02
+    rows: *warehouses
+    weights: {warehouse_name: {LOADING_WH: 0.003, TRANSFORM_WH: 0.011, BI_WH: 0.0026, ANALYTICS_WH: 0.002, MONITORING_WH: 0.013}}
+  # Statements that wait for a lock: none on a normal day. dbt's merges are
+  # the only ones that could, when they pile up on a full warehouse.
+  snowflake.query.blocked:
+    base: 0
+    noise: 0.05
+    rows: *warehouses
+    cases:
+      - {when: {warehouse_name: TRANSFORM_WH}, surge: 0.5, role: saturation}
+
+  # ---- credits of the last 24 hours
+  # By warehouse (WAREHOUSE_METERING_HISTORY): compute, cloud services, and
+  # the two together. CLOUD_SERVICES_ONLY is what ran without a warehouse.
+  snowflake.billing.warehouse.virtual_warehouse.total:
+    base: 1
+    noise: 0.003
+    twin: snowflake.billing.warehouse.total_credit.total
+    rows: &billed_warehouses
+      - {warehouse_name: LOADING_WH}
+      - {warehouse_name: TRANSFORM_WH}
+      - {warehouse_name: BI_WH}
+      - {warehouse_name: ANALYTICS_WH}
+      - {warehouse_name: MONITORING_WH}
+      - {warehouse_name: CLOUD_SERVICES_ONLY}
+    weights: {warehouse_name: {LOADING_WH: 8.4, TRANSFORM_WH: 19.2, BI_WH: 26, ANALYTICS_WH: 14, MONITORING_WH: 1.6, CLOUD_SERVICES_ONLY: 0}}
+  snowflake.billing.warehouse.cloud_service.total:
+    base: 1
+    noise: 0.003
+    twin: snowflake.billing.warehouse.total_credit.total
+    rows: *billed_warehouses
+    weights: {warehouse_name: {LOADING_WH: 0.9, TRANSFORM_WH: 0.6, BI_WH: 1.1, ANALYTICS_WH: 0.3, MONITORING_WH: 0.2, CLOUD_SERVICES_ONLY: 0.4}}
+  snowflake.billing.warehouse.total_credit.total:
+    base: 1
+    noise: 0.003
+    rows: *billed_warehouses
+    weights: {warehouse_name: {LOADING_WH: 9.3, TRANSFORM_WH: 19.8, BI_WH: 27.1, ANALYTICS_WH: 14.3, MONITORING_WH: 1.8, CLOUD_SERVICES_ONLY: 0.4}}
+  # By service (METERING_HISTORY): the warehouses, and what Snowflake runs
+  # on its own compute and bills as compute.
+  snowflake.billing.virtual_warehouse.total:
+    base: 1
+    noise: 0.003
+    twin: snowflake.billing.total_credit.total
+    weights: {service_type: {WAREHOUSE_METERING: 69.2, PIPE: 1.9, AUTO_CLUSTERING: 2.4, SERVERLESS_TASK: 0.6}}
+  snowflake.billing.cloud_service.total:
+    base: 1
+    noise: 0.003
+    twin: snowflake.billing.total_credit.total
+    weights: {service_type: {WAREHOUSE_METERING: 3.5, PIPE: 0, AUTO_CLUSTERING: 0, SERVERLESS_TASK: 0}}
+  snowflake.billing.total_credit.total:
+    base: 1
+    noise: 0.003
+    weights: {service_type: {WAREHOUSE_METERING: 72.7, PIPE: 1.9, AUTO_CLUSTERING: 2.4, SERVERLESS_TASK: 0.6}}
+  # PIPE_USAGE_HISTORY: the three pipes are the PIPE credits above.
+  snowflake.pipe.credits_used.total:
+    base: 1
+    noise: 0.004
+    weights: {pipe_name: {ORDER_EVENTS_PIPE: 0.5, CLICKSTREAM_PIPE: 1.1, PAYMENT_EVENTS_PIPE: 0.3}}
+
+  # ---- storage (STORAGE_USAGE): a figure a day, growing slowly
+  snowflake.storage.storage_bytes.total: {base: 1.9T, noise: 0.0004, growth: 0.0012}
+  snowflake.storage.failsafe_bytes.total: {base: 310G, noise: 0.0004, growth: 0.0012}
+  snowflake.storage.stage_bytes.total: {base: 48G, noise: 0.002, growth: 0.0005}
+
+  # ---- logins and sessions
+  # LOGIN_HISTORY: dbt and the loader connect with the Python connector,
+  # Looker over JDBC, the collector with the Go driver, the analysts from the
+  # web interface and their desktop tools. Failures are saved passwords gone
+  # stale (a dozen a day, whatever the day is like) and, twice a day, a
+  # key-pair token the service rejects. When it rejects a fifth of them,
+  # each is a login that would have succeeded.
+  snowflake.logins.total:
+    base: 1
+    noise: 0.004
+    rows:
+      - {is_success: "YES", reported_client_type: PYTHON_DRIVER, error_message: ""}
+      - {is_success: "YES", reported_client_type: JDBC_DRIVER, error_message: ""}
+      - {is_success: "YES", reported_client_type: GO_DRIVER, error_message: ""}
+      - {is_success: "YES", reported_client_type: ODBC_DRIVER, error_message: ""}
+      - {is_success: "YES", reported_client_type: SNOWFLAKE_UI, error_message: ""}
+      - {is_success: "NO", reported_client_type: ODBC_DRIVER, error_message: INCORRECT_USERNAME_PASSWORD}
+      - {is_success: "NO", reported_client_type: SNOWFLAKE_UI, error_message: INCORRECT_USERNAME_PASSWORD}
+      - {is_success: "NO", reported_client_type: PYTHON_DRIVER, error_message: JWT_TOKEN_INVALID}
+    weights:
+      reported_client_type: {PYTHON_DRIVER: 1834, JDBC_DRIVER: 2600, GO_DRIVER: 96, ODBC_DRIVER: 140, SNOWFLAKE_UI: 64}
+    cases:
+      - {when: {is_success: "NO", reported_client_type: ODBC_DRIVER}, base: 8}
+      - {when: {is_success: "NO", reported_client_type: SNOWFLAKE_UI}, base: 4}
+      - {when: {is_success: "NO", reported_client_type: PYTHON_DRIVER}, base: 2, role: errors, surge: 1734}
+      - {when: {is_success: "YES", reported_client_type: PYTHON_DRIVER}, role: errors, surge: -1834}
+  # SESSIONS by user: the logins that succeeded, user by user. dbt and the
+  # loader are the two that log in with a key pair.
+  snowflake.session_id.count:
+    base: 1
+    noise: 0.004
+    weights: {user_name: {DBT_SVC: 1450, LOADER_SVC: 384, LOOKER_SVC: 2600, OTELCOL_SVC: 96, AKOWALSKI: 62, MPATEL: 48, JOKAFOR: 35, SNGUYEN: 59}}
+    cases:
+      - {when: {user_name: DBT_SVC}, role: errors, surge: -1450}
+      - {when: {user_name: LOADER_SVC}, role: errors, surge: -384}

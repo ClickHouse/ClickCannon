@@ -1,0 +1,167 @@
+# The Go runtime, as go.opentelemetry.io/contrib/instrumentation/runtime
+# reports it from every Go service: an HTTP gateway and a gRPC service on
+# Go 1.24, each pod serving two or three requests a second.
+#
+# Their containers are the ones the kubernetes unit describes: a limit of
+# one CPU and 1 GiB, of which they use about 0.12 CPU and 400 MiB. Go 1.24
+# does not read a CPU limit itself; the services import
+# go.uber.org/automaxprocs, which sets GOMAXPROCS to it, and are started with
+# GOMEMLIMIT=900MiB. What fills the memory is the heap: the gateway's
+# response cache and the catalogue the catalog service keeps in memory, some
+# 150 MiB live, which the default GOGC lets double before a collection.
+#
+# Allocation is written per request (`per: calls`). The collector does not
+# follow it: at two requests a second it takes ten minutes to allocate
+# another 150 MiB, and the runtime forces a collection whenever two minutes
+# have passed without one.
+#
+# In an incident the pod is at its CPU limit and requests pile up in it:
+# goroutines by the thousand and their stacks, a heap that grows until
+# GOMEMLIMIT has the collector running every ten seconds or so, goroutines
+# that wait to be scheduled and for each other's locks.
+unit: go
+
+metrics:
+  # ---- configuration
+  go.config.gogc: {model: constant, value: 100}
+  go.processor.limit: {model: constant, value: 1}                # GOMAXPROCS
+  go.memory.limit: {model: constant, value: 943718400}           # GOMEMLIMIT=900MiB
+
+  # ---- memory
+  # Everything the runtime has mapped and not returned to the system, which
+  # is nearly all of the container's resident memory: goroutine stacks (some
+  # 19 kB a goroutine, counted with the spans kept for them) and the rest,
+  # the heap with its metadata. The two stay under go.memory.limit, and the
+  # heap goal under the rest: keep both when changing a number.
+  go.memory.used:
+    model: level
+    base: 1.15Mi                          # stacks, as go.goroutine.count
+    load: 0.15
+    noise: 0.04
+    role: saturation
+    cases:
+      - {when: {go.memory.type: stack, service.name: api-gateway}, base: 3.4Mi}
+      # Twice the live heap and a tenth for what the runtime keeps beside it.
+      # A saturated service holds what its waiting requests hold.
+      - when: {go.memory.type: other}
+        model: ratio
+        base: 335Mi
+        max: 720Mi
+        load: 0.03
+        noise: 0.01
+        role: saturation
+      - {when: {go.memory.type: other, service.name: api-gateway}, base: 315Mi}
+  go.memory.gc.goal:
+    model: ratio
+    base: 310Mi
+    max: 660Mi
+    load: 0.02
+    noise: 0.01
+    role: saturation
+    cases:
+      - {when: {service.name: api-gateway}, base: 290Mi}
+  # 90 kB in 1,200 objects a request, and 250 objects a second for the
+  # exporters, the probes and the runtime's own timers: 75 bytes an object.
+  # The bytes are counted with the objects.
+  go.memory.allocations: {base: 1200, per: calls, load: 1, noise: 0.08, plus: 250, role: saturation}
+  go.memory.allocated:
+    {twin: go.memory.allocations, base: 1200, per: calls, load: 1, noise: 0.08, plus: 250, role: saturation, each: 75, sigma: 0.6}
+
+  # ---- garbage collection
+  # A forced cycle every two minutes, and two stop-the-world pauses a cycle
+  # (the ends of sweep and of mark), each some tens of microseconds: the
+  # counter is the histogram's twin and counts a cycle for every two pauses.
+  # Near GOMEMLIMIT the collector runs one cycle after another, twelve
+  # seconds apart at a saturation of 0.8.
+  #
+  # The counter has the histogram's base, role and surge, and so counts what
+  # the histogram observes at any saturation. Change them together.
+  go.memory.gc.pause.duration:
+    base: 0.01667
+    load: 0
+    noise: 0
+    median: 0.000045
+    sigma: 0.8
+    role: saturation
+    surge: 0.2
+    bounds: &runtime_buckets
+      # What the runtime's time histograms have and the instrumentation
+      # passes on: four buckets to every power of two of nanoseconds.
+      [0, 6.4e-08, 1.28e-07, 1.92e-07, 2.56e-07, 3.2e-07, 3.84e-07, 4.48e-07,
+      5.12e-07, 6.4e-07, 7.68e-07, 8.96e-07, 1.024e-06, 1.28e-06, 1.536e-06,
+      1.792e-06, 2.048e-06, 2.56e-06, 3.072e-06, 3.584e-06, 4.096e-06,
+      5.12e-06, 6.144e-06, 7.168e-06, 8.192e-06, 1.024e-05, 1.2288e-05,
+      1.4336e-05, 1.6384e-05, 2.048e-05, 2.4576e-05, 2.8672e-05, 3.2768e-05,
+      4.096e-05, 4.9152e-05, 5.7344e-05, 6.5536e-05, 8.192e-05, 9.8304e-05,
+      0.000114688, 0.000131072, 0.00016384, 0.000196608, 0.000229376,
+      0.000262144, 0.00032768, 0.000393216, 0.000458752, 0.000524288,
+      0.00065536, 0.000786432, 0.000917504, 0.001048576, 0.00131072,
+      0.001572864, 0.001835008, 0.002097152, 0.00262144, 0.003145728,
+      0.003670016, 0.004194304, 0.00524288, 0.006291456, 0.007340032,
+      0.008388608, 0.01048576, 0.012582912, 0.014680064, 0.016777216,
+      0.02097152, 0.025165824, 0.029360128, 0.033554432, 0.04194304,
+      0.050331648, 0.058720256, 0.067108864, 0.08388608, 0.100663296,
+      0.117440512, 0.134217728, 0.16777216, 0.201326592, 0.234881024,
+      0.268435456, 0.33554432, 0.402653184, 0.469762048, 0.536870912,
+      0.67108864, 0.805306368, 0.939524096, 1.073741824, 1.34217728,
+      1.610612736, 1.879048192, 2.147483648, 2.68435456, 3.221225472,
+      3.758096384, 4.294967296, 5.36870912, 6.442450944, 7.516192768,
+      8.589934592, 10.73741824, 12.884901888, 15.032385536, 17.179869184,
+      21.47483648, 25.769803776, 30.064771072, 34.359738368, 42.94967296,
+      51.539607552, 60.129542144, 68.719476736, 85.89934592, 103.079215104,
+      120.259084288, 137.438953472, 171.79869184, 206.158430208,
+      240.518168576, 274.877906944, 343.59738368, 412.316860416,
+      481.036337152, 549.755813888, 687.19476736, 824.633720832,
+      962.072674304, 1099.511627776, 1374.38953472, 1649.267441664,
+      1924.145348608, 2199.023255552, 2748.77906944, 3298.534883328,
+      3848.290697216, 4398.046511104, 5497.55813888, 6597.069766656,
+      7696.581394432, 8796.093022208, 10995.11627776, 13194.139533312,
+      15393.162788864, 17592.186044416, 21990.23255552, 26388.279066624,
+      30786.325577728, 35184.372088832, 43980.46511104, 52776.558133248,
+      61572.651155456, 70368.744177664, 87960.93022208, 105553.116266496,
+      123145.302310912, 140737.488355328]
+  go.memory.gc.cycles:
+    {twin: go.memory.gc.pause.duration, base: 0.01667, role: saturation, surge: 0.2, each: 0.5}
+
+  # ---- scheduler
+  # The gateway's accept loop, two goroutines for every connection it keeps
+  # open to the ingress and to the services behind it, the exporters and the
+  # runtime's own: 180. The catalog service has fewer connections: 60. A
+  # request that cannot finish keeps its goroutines.
+  go.goroutine.count:
+    model: level
+    base: 60
+    spread: 0.05
+    load: 0.15
+    noise: 0.04
+    role: saturation
+    weights: {service.name: {api-gateway: 3}}
+  # Every time a goroutine becomes runnable: some forty times a request and
+  # sixty a second for timers and the network poller. Microseconds while the
+  # one P is mostly free.
+  go.schedule.duration:
+    base: 40
+    per: calls
+    load: 1
+    plus: 60
+    median: 0.000006
+    sigma: 1.4
+    role: saturation
+    surge: 400
+    bounds: *runtime_buckets
+  # Seconds goroutines spent waiting for a mutex, all of them together:
+  # next to nothing, and in an incident ten goroutines' worth at any moment.
+  go.mutex.wait.time: {base: 0.000004, per: calls, load: 1, noise: 0.3, role: saturation, surge: 5}
+
+  # ---- CPU
+  # One CPU-second a second for the one P, split as the kubelet's 0.12 CPU
+  # says: user code, a little for the collector's workers, next to nothing
+  # for the scavenger, the rest idle.
+  go.cpu.time:
+    model: share_rate
+    by: go.cpu.state
+    total: 1
+    shares: {user: 0.114, gc: 0.005, scavenge: 0.001}
+    slack: idle
+    load: 0.85
+    noise: 0.05

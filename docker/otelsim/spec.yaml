@@ -1,0 +1,30 @@
+# The spec the otelsim image runs: see "Docker" in docs/otelsim/README.md. It
+# is the default spec (every unit, metric and signal on) with the settings
+# below, each of which can be set from the environment. To change anything
+# else, mount a spec of your own and name it in OTELSIM_SPEC.
+
+version: 1
+
+# The seed decides the simulated system: its hosts, pods and services. A
+# fixed one keeps them the same each time the container starts.
+seed: "${OTELSIM_SEED:-otelsim}"
+
+time:
+  # History to write before going live. A container is restarted now and
+  # then, and a run does not look at what the tables already hold, so the
+  # image writes none. To load history, run it once more with, say,
+  # OTELSIM_BACKFILL=7d and OTELSIM_LIVE=false.
+  backfill: "${OTELSIM_BACKFILL:-0}"
+  live: ${OTELSIM_LIVE:-true}
+  # How often every metric is reported.
+  interval: ${OTELSIM_INTERVAL:-10s}
+  # Where the backfill ends (RFC 3339). Empty means when the run starts.
+  end: "${OTELSIM_END:-}"
+
+# User requests per second, on average over a day. With the default of 500
+# and metrics every 10 seconds the image writes about 18,000 rows a second
+# on average (some 10,000 at night, 26,000 at the afternoon peak): roughly
+# 1.5 billion rows and 80 GiB of disk a day. Each request is about 12 spans
+# and 20 log records.
+load:
+  rps: ${OTELSIM_RPS:-500}

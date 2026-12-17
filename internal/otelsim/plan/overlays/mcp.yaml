@@ -1,0 +1,172 @@
+# Model Context Protocol, as an MCP gateway reports it.
+#
+# The shop assistant's agent reaches its tools through one gateway: the agent
+# opens an MCP session (streamable HTTP) for every chat it handles, lists the
+# tools, calls one (the topology's assistant makes one tool call per chat) and
+# closes the session. The gateway is the MCP server of that session
+# (mcp.server.*) and, for each one, the MCP client of a session of its own
+# with the tool server behind it (mcp.client.*), so both sides see the same
+# sessions and the same operations, the upstream leg a little shorter. Every
+# metric here is the twin of the gateway's count of sessions: each session
+# has one of every operation, on both sides, and the counts say so.
+#
+# Nothing in a topology can name the gateway as a dependency, so `per: calls`
+# is the stand-in rate of two calls per user request. Assistant chats are 3 of
+# every 91 requests: 0.033 sessions per request, 0.0165 per call.
+unit: mcp
+
+resource:
+  service.name: mcp-gateway
+  service.namespace: shop
+  service.version: 0.11.2
+  service.instance.id: "mcp-gateway-{i}"
+  telemetry.sdk.language: go
+  telemetry.sdk.name: opentelemetry
+  telemetry.sdk.version: 1.38.0
+
+dimensions:
+  # MCP is JSON-RPC 2.0, and the conventions only want the version reported
+  # when it is something else.
+  jsonrpc.protocol.version: []
+  mcp.protocol.version: ["2025-06-18"]
+  network.transport: [tcp]
+  network.protocol.name: [http]
+  network.protocol.version: ["1.1"]
+  # The tool server the gateway forwards to.
+  server.address: [catalog-mcp]
+  server.port: [8000]
+
+metrics:
+  # A session lasts as long as the agent's run, two model calls around the
+  # tool call; the gateway's own with the tool server is opened a little later
+  # and closed a little earlier.
+  mcp.server.session.duration:
+    model: distribution
+    base: 0.0165
+    per: calls
+    load: 1
+    median: 3.75
+    sigma: 0.45
+    role: latency
+  mcp.client.session.duration:
+    model: distribution
+    base: 0.0165
+    per: calls
+    load: 1
+    median: 3.7
+    sigma: 0.45
+    role: latency
+    twin: mcp.server.session.duration
+
+  # What a session is made of, one of each: initialize and its notification,
+  # tools/list and the tool call, which is a product search (about 17 ms in
+  # the search service, 21 ms at the tool server, 24 ms at the gateway). Only
+  # the tool call is a GenAI operation and names a tool.
+  #
+  # One tool call in 170 fails and is tried again, so these are counted on
+  # top of the sessions' own: the tool server answers with a JSON-RPC internal
+  # error, which the gateway passes on, or says nothing for five seconds, and
+  # the gateway gives up and answers the agent with -32001 (request timed out).
+  mcp.server.operation.duration:
+    model: distribution
+    base: 0.0165
+    per: calls
+    load: 1
+    median: 0.024
+    sigma: 0.65
+    role: latency
+    twin: mcp.server.session.duration
+    rows:
+      - {mcp.method.name: initialize, gen_ai.operation.name: ~, gen_ai.tool.name: ~, error.type: ~, rpc.status_code: ~}
+      - {mcp.method.name: notifications/initialized, gen_ai.operation.name: ~, gen_ai.tool.name: ~, error.type: ~, rpc.status_code: ~}
+      - {mcp.method.name: tools/list, gen_ai.operation.name: ~, gen_ai.tool.name: ~, error.type: ~, rpc.status_code: ~}
+      - {mcp.method.name: tools/call, gen_ai.operation.name: execute_tool, gen_ai.tool.name: search_products, error.type: ~, rpc.status_code: ~}
+      - {mcp.method.name: tools/call, gen_ai.operation.name: execute_tool, gen_ai.tool.name: search_products, error.type: "-32603", rpc.status_code: "-32603"}
+      - {mcp.method.name: tools/call, gen_ai.operation.name: execute_tool, gen_ai.tool.name: search_products, error.type: "-32001", rpc.status_code: "-32001"}
+    cases:
+      - {when: {mcp.method.name: initialize}, median: 0.012, sigma: 0.4}
+      - {when: {mcp.method.name: notifications/initialized}, median: 0.0004, sigma: 0.5}
+      - {when: {mcp.method.name: tools/list}, median: 0.008, sigma: 0.35}
+      - {when: {error.type: "-32603"}, base: 0.00006, surge: 0.008, role: errors, median: 0.14, sigma: 0.9}
+      - {when: {error.type: "-32001"}, base: 0.00004, surge: 0.003, role: errors, median: 5.002, sigma: 0.0003}
+  mcp.client.operation.duration:
+    model: distribution
+    base: 0.0165
+    per: calls
+    load: 1
+    median: 0.021
+    sigma: 0.65
+    role: latency
+    twin: mcp.server.session.duration
+    rows:
+      - {mcp.method.name: initialize, gen_ai.operation.name: ~, gen_ai.tool.name: ~, error.type: ~, rpc.status_code: ~}
+      - {mcp.method.name: notifications/initialized, gen_ai.operation.name: ~, gen_ai.tool.name: ~, error.type: ~, rpc.status_code: ~}
+      - {mcp.method.name: tools/list, gen_ai.operation.name: ~, gen_ai.tool.name: ~, error.type: ~, rpc.status_code: ~}
+      - {mcp.method.name: tools/call, gen_ai.operation.name: execute_tool, gen_ai.tool.name: search_products, error.type: ~, rpc.status_code: ~}
+      - {mcp.method.name: tools/call, gen_ai.operation.name: execute_tool, gen_ai.tool.name: search_products, error.type: "-32603", rpc.status_code: "-32603"}
+      - {mcp.method.name: tools/call, gen_ai.operation.name: execute_tool, gen_ai.tool.name: search_products, error.type: timeout, rpc.status_code: ~}
+    cases:
+      - {when: {mcp.method.name: initialize}, median: 0.009, sigma: 0.4}
+      - {when: {mcp.method.name: notifications/initialized}, median: 0.0003, sigma: 0.5}
+      - {when: {mcp.method.name: tools/list}, median: 0.005, sigma: 0.35}
+      - {when: {error.type: "-32603"}, base: 0.00006, surge: 0.008, role: errors, median: 0.137, sigma: 0.9}
+      - {when: {error.type: timeout}, base: 0.00004, surge: 0.003, role: errors, median: 5, sigma: 0.0003}
+
+logs:
+  # The gateway's request log: one line per tool call it forwards.
+  - rate: 0.0165
+    per: calls
+    severity: info
+    scope: mcp.proxy
+    body: '{"level":"info","ts":"{time}","logger":"mcp.proxy","msg":"request forwarded","session":"{sid=hex:32}","method":"tools/call","tool":"search_products","request_id":{rid=int:2:3},"upstream":"catalog-mcp:8000","status":"ok","duration_ms":{lognorm:24:0.65:1}}'
+    attrs:
+      mcp.method.name: tools/call
+      mcp.session.id: "{sid}"
+      jsonrpc.request.id: "{rid}"
+      gen_ai.tool.name: search_products
+  - rate: 0.0165
+    per: calls
+    severity: info
+    scope: mcp.session
+    body: '{"level":"info","ts":"{time}","logger":"mcp.session","msg":"session closed","session":"{sid=hex:32}","client":"shop-assistant/0.9.3","protocol":"2025-06-18","requests":3,"duration_s":{lognorm:3.75:0.45:2}}'
+    attrs:
+      mcp.session.id: "{sid}"
+  # A tool call the upstream answered with an error.
+  - rate: 0.00006
+    surge: 0.008
+    per: calls
+    role: errors
+    severity: error
+    scope: mcp.proxy
+    body: '{"level":"error","ts":"{time}","logger":"mcp.proxy","msg":"upstream request failed","session":"{sid=hex:32}","method":"tools/call","tool":"search_products","request_id":{rid=int:2:3},"upstream":"catalog-mcp:8000","error":"jsonrpc error -32603: {pick:Internal error|Internal error|search backend unavailable}","duration_ms":{lognorm:140:0.9:1}}'
+    attrs:
+      mcp.method.name: tools/call
+      mcp.session.id: "{sid}"
+      jsonrpc.request.id: "{rid}"
+      gen_ai.tool.name: search_products
+  # ...or not within the gateway's five-second deadline.
+  - rate: 0.00004
+    surge: 0.003
+    per: calls
+    role: errors
+    severity: error
+    scope: mcp.proxy
+    body: '{"level":"error","ts":"{time}","logger":"mcp.proxy","msg":"upstream request failed","session":"{sid=hex:32}","method":"tools/call","tool":"search_products","request_id":{rid=int:2:3},"upstream":"catalog-mcp:8000","error":"context deadline exceeded","duration_ms":{float:5000.2:5003.9:1}}'
+    attrs:
+      mcp.method.name: tools/call
+      mcp.session.id: "{sid}"
+      jsonrpc.request.id: "{rid}"
+      gen_ai.tool.name: search_products
+  # A tool call that took the tool server more than a quarter of a second:
+  # one in fifteen thousand of them (the histogram's own tail, about one a
+  # day), until everything is slow.
+  - rate: 0.0000011
+    surge: 0.001
+    per: calls
+    role: latency
+    severity: warn
+    scope: mcp.proxy
+    body: '{"level":"warn","ts":"{time}","logger":"mcp.proxy","msg":"slow upstream response","session":"{hex:32}","method":"tools/call","tool":"search_products","upstream":"catalog-mcp:8000","duration_ms":{float:251:420:1},"threshold_ms":250}'
+    attrs:
+      mcp.method.name: tools/call
+      gen_ai.tool.name: search_products

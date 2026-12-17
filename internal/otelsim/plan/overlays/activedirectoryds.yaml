@@ -1,0 +1,171 @@
+# The collector's Active Directory Domain Services receiver: it runs on a
+# domain controller and reads the NTDS performance counters (LDAP, the
+# directory service's own operations, and replication).
+#
+# One instance per domain controller: DUB-DC10 and DUB-DC11, the two
+# controllers of corp.example.com, both in the Dublin site. They serve a few
+# hundred users and replicate only with each other, inside the site, so
+# nothing they exchange is compressed and what one sends the other receives.
+#
+# The two are not alike. DUB-DC10 (`i: 0`) holds the PDC emulator and is the
+# controller clients find first, so it answers about three searches in five
+# and originates most of the changes: it sends more to its partner than it
+# receives. The rule of each metric is DUB-DC11; a case gives DUB-DC10's.
+#
+# In trouble: a controller that is saturated runs out of worker threads, its
+# notification queue fills and its name cache misses; a slow one takes
+# longer to bind; and when things fail it is replication that does: one sync
+# request in five fails and replication operations wait.
+#
+# The rates are gauges of the counters' own per-second values. They follow the
+# working day, not the shop's traffic: no `per: calls`.
+unit: activedirectoryds
+instances: 2
+
+resource:
+  host.name: DUB-DC1{i}.corp.example.com
+
+metrics:
+  # ---- LDAP ----
+  active_directory.ds.ldap.search.rate:
+    model: level
+    base: 54
+    load: 0.8
+    noise: 0.06
+    role: none
+    cases:
+      - {when: {i: 0}, base: 86}
+  active_directory.ds.ldap.bind.rate:
+    model: level
+    base: 3.4
+    load: 0.8
+    noise: 0.1
+    role: none
+    cases:
+      - {when: {i: 0}, base: 5.6}
+  active_directory.ds.ldap.client.session.count:
+    model: level
+    base: 66
+    load: 0.5
+    noise: 0.04
+    role: none
+    cases:
+      - {when: {i: 0}, base: 104}
+  # Milliseconds for the last bind: nought to two when all is well.
+  active_directory.ds.ldap.bind.last_successful.time: {model: level, base: 1.1, load: 0.3, noise: 0.35, min: 0, role: latency}
+
+  # ---- the directory service ----
+  # Binds through the directory API, not LDAP: by clients, and by the other
+  # controller when it replicates.
+  active_directory.ds.bind.rate:
+    model: level
+    base: 1
+    weights: {type: {client: 0.2, server: 0.035}}
+    load: 0.6
+    noise: 0.15
+    role: none
+    cases:
+      - {when: {i: 0, type: client}, base: 0.36}
+  # Searches here are the LDAP ones and the directory's own.
+  active_directory.ds.operation.rate:
+    model: level
+    base: 0.77
+    weights: {type: {read: 132, search: 96, write: 0.62}}
+    load: 0.8
+    noise: 0.06
+    role: none
+    cases:
+      - {when: {i: 0}, base: 1.23}
+  active_directory.ds.suboperation.rate:
+    model: level
+    base: 0.77
+    weights: {type: {search: 610, security_descriptor_propagations_event: 0.2}}
+    load: 0.8
+    noise: 0.08
+    role: none
+    cases:
+      - {when: {i: 0}, base: 1.23}
+  # Percent of name lookups the cache answers. A saturated controller is one
+  # that is being asked for what it does not usually serve.
+  active_directory.ds.name_cache.hit_rate: {model: ratio, base: 94, max: 100, load: 0, noise: 0.008, surge: -22, role: saturation}
+  # Worker threads in use, of the sixteen the service may start: four for
+  # each of a controller's four processors.
+  active_directory.ds.thread.count:
+    model: ratio
+    base: 1.9
+    max: 16
+    load: 0.6
+    noise: 0.25
+    role: saturation
+    cases:
+      - {when: {i: 0}, base: 2.8}
+  # Queues that are empty unless the controller falls behind.
+  active_directory.ds.notification.queued: {model: level, base: 0.15, load: 0.5, noise: 0.45, min: 0, surge: 8, role: saturation}
+  active_directory.ds.security_descriptor_propagations_event.queued: {model: level, base: 0.04, load: 0, noise: 0.4, min: 0, role: saturation}
+
+  # ---- replication with the other controller ----
+  # Objects a second, about six properties an object and a little over one
+  # value a property. What DUB-DC10 sends is what DUB-DC11 receives.
+  active_directory.ds.replication.object.rate:
+    model: level
+    base: 1
+    weights: {direction: {sent: 0.16, received: 0.26}}
+    load: 0.6
+    noise: 0.1
+    role: none
+    cases:
+      - {when: {i: 0, direction: sent}, base: 0.26}
+      - {when: {i: 0, direction: received}, base: 0.16}
+  active_directory.ds.replication.property.rate:
+    model: level
+    base: 1
+    weights: {direction: {sent: 0.95, received: 1.55}}
+    load: 0.6
+    noise: 0.1
+    role: none
+    cases:
+      - {when: {i: 0, direction: sent}, base: 1.55}
+      - {when: {i: 0, direction: received}, base: 0.95}
+  active_directory.ds.replication.value.rate:
+    model: level
+    base: 1
+    weights:
+      direction: {sent: 0.95, received: 1.55}
+      type: {other: 1.36, distinguished_names: 0.12}
+    load: 0.6
+    noise: 0.1
+    role: none
+    cases:
+      - {when: {i: 0, direction: sent}, base: 1.55}
+      - {when: {i: 0, direction: received}, base: 0.95}
+  # Bytes a second, a little over 2 kB an object. Compression is for links
+  # between sites.
+  active_directory.ds.replication.network.io:
+    model: rate
+    base: 1
+    weights:
+      direction: {sent: 350, received: 570}
+      type: {uncompressed: 1, compressed: 0}
+    load: 0.6
+    noise: 0.2
+    role: none
+    cases:
+      - {when: {i: 0, direction: sent}, base: 570}
+      - {when: {i: 0, direction: received}, base: 350}
+  # A sync for each of the five naming contexts, when something has changed
+  # and at least every hour. None fails while the partner answers.
+  active_directory.ds.replication.sync.request.count:
+    model: rate
+    base: 1
+    weights: {result: {success: 0.035, schema_mismatch: 0, other: 0}}
+    load: 0.5
+    noise: 0.15
+    role: none
+    cases:
+      - {when: {result: other}, surge: 0.035, role: errors}
+  # Operations that wait their turn: next to none, until syncs fail and the
+  # five naming contexts' syncs and what queues behind them stay there.
+  active_directory.ds.replication.operation.pending: {model: level, base: 0.05, load: 0, noise: 0.4, min: 0, surge: 40, role: errors}
+  # Objects still to come in a full sync, which is how a new replica is built:
+  # nothing in these controllers' day starts one.
+  active_directory.ds.replication.sync.object.pending: {model: constant, value: 0}

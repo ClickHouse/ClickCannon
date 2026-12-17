@@ -3,6 +3,13 @@
 # This is less of an example and more of a documentation of all the current options. #
 ######################################################################################
 
+# Any value can come from the environment. ${NAME} is replaced by the value of the
+# variable NAME, and the file is refused if it is not set; ${NAME:-default} uses the
+# default when it is not set or empty; $${ stands for the two characters themselves.
+# Quote a reference whose value is text, such as a password:
+#   password: "${CLICKHOUSE_PASSWORD}"
+# docker/otelsim/config.yaml is a configuration written this way.
+
 app:
   # A helpful name for identifying multiple runs from this config
   name: "insert traces 2 GiB/s"
@@ -125,6 +132,11 @@ insert:
   # After this limit is reached, the current block will finish sending and then end the INSERT, therefore it's not
   # an exact limit.
   batch_size: 100000
+  # The longest an INSERT stays open. Rows are only visible in ClickHouse once their INSERT ends,
+  # and a slow source can take a long time to reach batch_size; with this set, an INSERT also ends
+  # once it has been open this long. 0 (the default) leaves batch_size as the only limit.
+  # A live otelsim run uses 5s unless this is set.
+  batch_max_age: 0s
   # How many batches a worker sends before retiring and reconnecting. The ch-go encoder
   # accumulates buffer allocations over time; retiring workers periodically bounds this growth.
   # Workers are staggered across the window by ID so they don't all restart simultaneously
@@ -186,6 +198,67 @@ otel:
   # auth tokens).
   headers:
     # authorization: "Bearer <token>"
+
+
+# otelsim: an OpenTelemetry data source. It simulates a system (services, the hosts and
+# cluster they run on, the databases, brokers and model providers they use) and generates
+# its metrics, logs and traces, with the same names and identities in every signal.
+#
+# What to simulate is in a file of its own, the spec; this section says how to run it.
+# The data goes to whichever sink is enabled:
+#   insert  native ClickHouse inserts into the five ClickStack tables (otel_logs,
+#           otel_traces, otel_metrics_gauge, otel_metrics_sum, otel_metrics_histogram).
+#           insert.threads and insert.batch_size apply to each table.
+#   otel    OTLP (gRPC or HTTP) to a collector; otel.threads applies to each signal.
+#   neither a dry run: everything is generated and counted, nothing is sent.
+# app.data_type is not used, and disk and generate must be off.
+#
+#   clickcannon otelsim init       write the default spec, every unit and metric listed
+#   clickcannon otelsim plan       show what a spec would generate
+#   clickcannon otelsim sample     print some of it
+#
+# See docs/otelsim/README.md.
+otelsim:
+  enabled: false
+  # The spec: which units and metrics are on, how much traffic, how much history, whether
+  # to keep going live. Left out, the default spec is used: everything on, 24h of
+  # history, then live.
+  spec: otelsim.yaml
+  # Generator threads. The generated data does not depend on their number.
+  # 0 means 4, or the number of CPUs if that is less.
+  threads: 0
+  # Rows a generator thread collects per table before handing them to the sink.
+  block_rows: 8192
+  # Create the database and the tables if they do not exist, as ClickStack defines
+  # them. Native inserts only.
+  create_tables: false
+  # How long ClickHouse keeps the rows of the tables that create_tables creates, such
+  # as 7d or 36h: each gets a TTL on its timestamp. Empty or "0" keeps rows for good.
+  # A table that already exists keeps the retention it has. Native inserts only.
+  retention: ""
+  # Table names, native inserts only. These are the defaults; for logs and traces,
+  # insert.clickhouse.logs_table and traces_table are used when set.
+  tables:
+    logs: otel_logs
+    traces: otel_traces
+    metrics_gauge: otel_metrics_gauge
+    metrics_sum: otel_metrics_sum
+    metrics_histogram: otel_metrics_histogram
+  # Live generation, once the spec's backfill is done.
+  live:
+    # How far behind the clock live data is written. A second of simulated time is
+    # generated once it is over, plus this; it stands for the delay of a real pipeline.
+    lag: 2s
+    # How often rows are handed to the sink, whether or not a block is full.
+    flush_interval: 1s
+  # How often progress is logged.
+  progress_interval: 10s
+  # How long the sink is given to send what has been generated once generation stops.
+  drain_timeout: 2m
+  # A directory holding a catalog to use in place of the built-in one, as
+  # cmd/otelsim-sync writes it: a way to try newer OpenTelemetry releases without
+  # rebuilding.
+  # catalog: my-catalog/data
 
 
 # Settings related to the OTLP metrics generator/exporter. Self-contained:

@@ -1,0 +1,633 @@
+# Apache Spark, as the collector's apachespark receiver reports it, plus the
+# logs of the drivers and the executors.
+#
+# No simulated service uses Spark, so the deployment is made up, but it is one
+# an online shop would run: two Structured Streaming applications on a small
+# YARN cluster (EMR, Spark 3.3 on Java 8), each with three executors (4 cores,
+# 4 GiB heap) and a 2 GiB driver.
+#
+#   sales-reporting           order lines   -> sales by category and hour
+#   recommendation-features   product views -> co-view counts per product
+#
+# The shop's events land in S3 as gzip'd JSON. Every ten seconds each
+# application picks up the new files and runs one job of two stages over them:
+# stage 0 reads the files and writes the shuffle (8 tasks), stage 1 reads the
+# shuffle, aggregates and appends to a partitioned Parquet table (8 tasks).
+#
+# What the format cannot say, and how it is approximated: a real application
+# gets a new job id and new stage ids for every micro-batch, and the receiver
+# reports whichever the UI still retains. Entities here cannot come and go, so
+# each application has one job (0) and two stages (0, 1) that stand for that
+# recurring job and its two steps: their counters are the totals over all the
+# micro-batches so far, and a scrape finds them complete and idle unless it
+# falls into the second or two a batch takes. The logs do count jobs, stages
+# and tasks up, as real ones would.
+unit: spark
+
+instances: 1
+
+entities:
+  # One row per application. Nothing in this entity is a metric attribute, so
+  # none of it is reported: it only feeds the names below and the log lines.
+  app:
+    point: true
+    rows:
+      - app: "1765843200000_0042"
+        app_name: sales-reporting
+        site: "insertInto at SalesReporting.scala:112"
+        checkpoint: s3://shop-data-lake/checkpoints/sales-reporting
+        driver_node: ip-10-0-31-58.eu-west-1.compute.internal
+      - app: "1765843200000_0057"
+        app_name: recommendation-features
+        site: "insertInto at RecommendationFeatures.scala:96"
+        checkpoint: s3://shop-data-lake/checkpoints/recommendation-features
+        driver_node: ip-10-0-32-141.eu-west-1.compute.internal
+  application:
+    in: app
+    rows:
+      - {spark.application.id: "application_{app}", spark.application.name: "{app_name}"}
+  # The driver of each, for its log: it runs in the application's first
+  # container, on one of the cluster's three core nodes. The receiver reads
+  # the applications from elsewhere, so their metrics do not carry that node;
+  # the log is shipped from it and does.
+  driver:
+    in: application
+    rows:
+      - {host.name: "{driver_node}"}
+  # The executor list of the REST API: the driver, which runs no tasks, and
+  # the three executors.
+  executor:
+    in: application
+    attrs:
+      spark.executor.id: [driver, "1", "2", "3"]
+  job:
+    in: application
+    attrs:
+      spark.job.id: [0]
+  stage:
+    in: application
+    attrs:
+      spark.stage.id: [0, 1]
+  # The three executors again, for their logs: the YARN container each runs
+  # in and the node it is on. `eid`, `cid` and `node_name` are attributes of
+  # no metric, so they are never reported; a line of an executor's log is
+  # under the executor's id and its node.
+  container:
+    in: application
+    point: true
+    rows:
+      - {eid: "1", cid: "000002", node_name: ip-10-0-31-17.eu-west-1.compute.internal}
+      - {eid: "2", cid: "000003", node_name: ip-10-0-31-58.eu-west-1.compute.internal}
+      - {eid: "3", cid: "000004", node_name: ip-10-0-32-141.eu-west-1.compute.internal}
+  worker:
+    in: container
+    rows:
+      - {spark.executor.id: "{eid}", host.name: "{node_name}"}
+
+scopes:
+  - {prefix: spark.stage., entity: stage}
+  - {prefix: spark.job., entity: job}
+  - {prefix: spark.executor., entity: executor}
+  - {prefix: spark.driver., entity: application}
+
+# The numbers below follow from this, per application at mean load:
+#   - a micro-batch every 10 s, 8 tasks in each of its two stages: 6 jobs, 12
+#     stages and 96 tasks a minute, 48 per stage and 32 per executor, whatever
+#     the traffic;
+#   - a task takes about 450 ms, 45% of it on CPU, 3% in garbage collection;
+#   - every request the shop serves leaves about a dozen events for the two
+#     applications: 6 per call of the stand-in rate (two calls a request), so
+#     30 events a second each, 180 bytes apiece as gzip'd JSON;
+#   - the map side shuffles 0.7 records per event at 70 bytes each, a third of
+#     which the reduce side finds on its own executor;
+#   - the aggregate has a tenth as many rows as there were events.
+#
+# What the trigger drives goes by the clock, which a rate does not: a rate's
+# events arrive at random. Those counters are constants that grow by their own
+# value 1440 times a day, which is once a minute: `value: 96, growth: 1440` is
+# 96 a minute. What comes of the data (records, bytes, time) is a rate.
+#
+# `per: calls` gives every entity an even share of its parent's calls: an
+# application has 5 calls a second, each of the four entries of its executor
+# list a quarter of them and each of its two stages half, so a `base` is what
+# the entity does per call of its own share (an executor reads 8 events per
+# call, a stage 12).
+metrics:
+  # ---- the driver
+  # The BlockManager source adds up every block manager of the application:
+  # the driver's 912 MiB and three executors' 2004 MiB of storage memory, of
+  # which each holds the same 36 MiB of broadcast variables. Nothing is
+  # cached, so it does not fill up when the application is short of capacity.
+  spark.driver.block_manager.memory.usage:
+    model: share
+    by: state
+    total: 6926
+    shares: {used: 0.02084}
+    slack: free
+    noise: 0
+    load: 0
+    role: none
+    weights: {location: {off_heap: 0}}
+  spark.driver.block_manager.disk.usage: {model: constant, value: 0}
+  # Whole-stage code is compiled once and then found in the cache; a new
+  # class is generated every few minutes, with a nested class every other
+  # time and some twenty methods.
+  spark.driver.code_generator.compilation.count: {model: rate, base: 0.004, load: 0}
+  spark.driver.code_generator.source_code.operations: {model: rate, base: 0.004, load: 0, twin: spark.driver.code_generator.compilation.count}
+  spark.driver.code_generator.generated_class.count: {model: rate, base: 0.004, load: 0, each: 1.5, sigma: 0.3, twin: spark.driver.code_generator.compilation.count}
+  spark.driver.code_generator.generated_method.count: {model: rate, base: 0.004, load: 0, each: 22, sigma: 0.4, twin: spark.driver.code_generator.compilation.count}
+  spark.driver.code_generator.compilation.average_time: {model: level, base: 31, spread: 0.2, load: 0, noise: 0.01, role: none}
+  spark.driver.code_generator.generated_class.average_size: {model: level, base: 4300, spread: 0.2, load: 0, noise: 0.005}
+  spark.driver.code_generator.generated_method.average_size: {model: level, base: 96, spread: 0.15, load: 0, noise: 0.005}
+  spark.driver.code_generator.source_code.average_size: {model: level, base: 7800, spread: 0.2, load: 0, noise: 0.005}
+  # A job runs for under two of every ten seconds, and while it does one of
+  # its stages runs; the other waits for the first two fifths of that time.
+  # Short of capacity the batches run back to back.
+  spark.driver.dag_scheduler.job.active: {model: level, base: 0.18, load: 0.3, noise: 0.5, max: 1, role: saturation}
+  spark.driver.dag_scheduler.job.count: {model: constant, value: 6, growth: 1440}
+  spark.driver.dag_scheduler.stage.count:
+    model: level
+    base: 0.18
+    load: 0.3
+    noise: 0.5
+    max: 1
+    role: saturation
+    twin: spark.driver.dag_scheduler.job.active
+    weights: {status: {waiting: 0.4}}
+  # A stage fails when one of its tasks has failed four times.
+  spark.driver.dag_scheduler.stage.failed: {model: rate, base: 0, surge: 0.01, load: 0, role: errors}
+  # The driver's own JVM: a young collection of 8 ms every seven seconds, and
+  # no full ones until the heap runs short.
+  spark.driver.executor.gc.operations:
+    model: rate
+    base: 0.15
+    load: 0.1
+    role: saturation
+    cases:
+      - when: {gc_type: major}
+        base: 0
+        surge: 0.004
+  spark.driver.executor.gc.time:
+    model: rate
+    base: 0.15
+    load: 0.1
+    role: saturation
+    each: 8
+    sigma: 0.3
+    twin: spark.driver.executor.gc.operations
+    cases:
+      - when: {gc_type: major}
+        base: 0
+        surge: 0.004
+        each: 260
+  # What the JVM has outside the heap, and how much of its 2 GiB heap is in
+  # use: wherever the collector has got to, and nearly all of it when the
+  # driver is short of memory.
+  spark.driver.executor.memory.jvm:
+    model: level
+    base: 192M
+    spread: 0.1
+    load: 0
+    noise: 0.01
+    role: none
+    cases:
+      - when: {location: on_heap}
+        model: ratio
+        base: 640M
+        min: 180M
+        max: 2147483648
+        load: 0.1
+        noise: 0.25
+        role: saturation
+  spark.driver.executor.memory.execution: {model: constant, value: 0}
+  spark.driver.executor.memory.storage: {model: constant, value: 37835558, weights: {location: {off_heap: 0}}}
+  spark.driver.executor.memory.pool:
+    model: level
+    base: 24M
+    spread: 0.3
+    load: 0
+    noise: 0.05
+    weights: {type: {mapped: 0}}
+  spark.driver.jvm_cpu_time: {model: rate, base: 90M, spread: 0.2, load: 0.2, noise: 0.05, role: saturation, max: 2000M}
+  # Each micro-batch lists the new files and appends to a table of the Hive
+  # metastore: four calls to it, one partition, one hit in the file cache.
+  spark.driver.hive_external_catalog.hive_client_calls: {model: constant, value: 24, growth: 1440}
+  spark.driver.hive_external_catalog.partitions_fetched: {model: constant, value: 6, growth: 1440}
+  spark.driver.hive_external_catalog.file_cache_hits: {model: constant, value: 6, growth: 1440}
+  spark.driver.hive_external_catalog.files_discovered: {model: rate, base: 0.8, load: 0.3}
+  spark.driver.hive_external_catalog.parallel_listing_jobs: {model: constant, value: 0}
+  # Two events per task, a few per stage, job and batch, and the executors'
+  # heartbeats. The queue holds 10000 events and this application never comes
+  # near that, so none is dropped.
+  spark.driver.live_listener_bus.posted: {model: rate, base: 5, load: 0.05}
+  spark.driver.live_listener_bus.dropped: {model: constant, value: 0, role: none}
+  spark.driver.live_listener_bus.queue_size: {model: level, base: 0.15, load: 0.5, noise: 0.6, max: 10000, role: saturation, surge: 60}
+  spark.driver.live_listener_bus.processing_time.average: {model: level, base: 0.21, spread: 0.2, load: 0.1, noise: 0.15, role: latency}
+
+  # ---- the executor list. The scheduler gives the first executor a few more
+  # tasks than the last; the driver is in the list with its storage memory
+  # and its garbage collections and nothing else.
+  spark.executor.task.limit:
+    model: constant
+    value: 4
+    cases:
+      - when: {spark.executor.id: driver}
+        value: 0
+  # 12 slots for the 8 tasks of a stage: even with the batches back to back
+  # the executors are not full.
+  spark.executor.task.active:
+    model: level
+    base: 0.06
+    load: 0.3
+    noise: 0.5
+    max: 4
+    role: saturation
+    cases:
+      - when: {spark.executor.id: driver}
+        base: 0
+        role: none
+  # A failed task is tried again elsewhere, so the completed ones keep their
+  # pace.
+  spark.executor.task.result:
+    model: constant
+    value: 32
+    growth: 1440
+    cases:
+      - when: {spark.executor.id: "1"}
+        value: 34
+      - when: {spark.executor.id: "3"}
+        value: 30
+      - when: {result: failed}
+        model: rate
+        base: 0
+        surge: 0.1333
+        load: 0
+        role: errors
+      - when: {spark.executor.id: driver}
+        model: constant
+        value: 0
+        surge: 0
+  spark.executor.time:
+    model: rate
+    base: 240
+    load: 0.2
+    noise: 0.05
+    role: latency
+    weights: {spark.executor.id: {driver: 0, "1": 1.0625, "3": 0.9375}}
+  spark.executor.gc_time:
+    model: rate
+    base: 7.2
+    load: 0.2
+    noise: 0.08
+    role: saturation
+    twin: spark.executor.time
+    weights: {spark.executor.id: {driver: 0.1667, "1": 1.0625, "3": 0.9375}}
+  spark.executor.input_size:
+    model: rate
+    base: 1440
+    per: calls
+    load: 1
+    weights: {spark.executor.id: {driver: 0, "1": 1.0625, "3": 0.9375}}
+  spark.executor.shuffle.io.size:
+    model: rate
+    base: 392
+    per: calls
+    load: 1
+    weights: {spark.executor.id: {driver: 0, "1": 1.0625, "3": 0.9375}}
+  # A 4 GiB heap leaves 2004.6 MiB of storage memory ((3641 - 300) x 0.6), the
+  # driver's 2 GiB 912 MiB, of which the broadcast variables take 36 MiB;
+  # nothing is cached, on disk or off the heap.
+  spark.executor.memory.usage: {model: constant, value: 37835558}
+  spark.executor.storage_memory.usage:
+    model: share
+    by: state
+    total: 2101975449
+    shares: {used: 0.018}
+    slack: free
+    noise: 0
+    load: 0
+    role: none
+    weights: {location: {off_heap: 0}}
+    cases:
+      - when: {spark.executor.id: driver}
+        total: 956301312
+        shares: {used: 0.0395644736}
+  spark.executor.disk.usage: {model: constant, value: 0}
+
+  # ---- the job
+  spark.job.stage.active: {model: level, base: 0.18, load: 0.3, noise: 0.5, max: 1, role: saturation}
+  spark.job.stage.result:
+    model: constant
+    value: 12
+    growth: 1440
+    cases:
+      - when: {result: failed}
+        model: rate
+        base: 0
+        surge: 0.01
+        load: 0
+        role: errors
+      - when: {result: skipped}
+        value: 0
+  # Whenever a task of the job is running, one of its stages is.
+  spark.job.task.active: {model: level, base: 0.18, load: 0.3, noise: 0.5, max: 8, role: saturation, twin: spark.job.stage.active}
+  spark.job.task.result:
+    model: constant
+    value: 96
+    growth: 1440
+    cases:
+      - when: {result: failed}
+        model: rate
+        base: 0
+        surge: 0.4
+        load: 0
+        role: errors
+      - when: {result: skipped}
+        value: 0
+
+  # ---- stages. The receiver reports every metric for every stage: what the
+  # map side does not do (fetch shuffle blocks, write output) is zero on
+  # stage 0, and what the reduce side does not do on stage 1.
+  # The status is in the attributes; the value is always 0. A stage runs for
+  # under a second of every ten: a scrape nearly always finds the last one
+  # complete.
+  spark.stage.status:
+    model: constant
+    value: 0
+    rows:
+      - {active: false, complete: true, pending: false, failed: false}
+  spark.stage.task.active: {model: level, base: 0.09, load: 0.3, noise: 0.5, max: 8, role: saturation}
+  spark.stage.task.result:
+    model: constant
+    value: 48
+    growth: 1440
+    cases:
+      - when: {result: failed}
+        model: rate
+        base: 0
+        surge: 0.2
+        load: 0
+        role: errors
+      - when: {result: killed}
+        value: 0
+  # What the tasks of a stage take: time, the CPU and garbage collection in
+  # it, a result of 2.9 kB and 256 kB of execution memory each. They follow
+  # one stream, so a minute with slower tasks has them slower in all of it.
+  spark.stage.executor.run_time: {model: rate, base: 360, load: 0.2, noise: 0.05, role: latency}
+  spark.stage.executor.cpu_time: {model: rate, base: 162M, load: 0.2, noise: 0.04, role: none, twin: spark.stage.executor.run_time}
+  spark.stage.jvm_gc_time: {model: rate, base: 10.8, load: 0.2, noise: 0.08, role: saturation, twin: spark.stage.executor.run_time}
+  spark.stage.task.result_size: {model: rate, base: 2320, load: 0, noise: 0.03, role: none}
+  spark.stage.memory.peak: {model: rate, base: 209715, load: 0, noise: 0.03, role: none}
+  spark.stage.memory.spilled: {model: constant, value: 0}
+  spark.stage.disk.spilled: {model: constant, value: 0}
+  # What flows through a stage. Every counter follows the stream of the bytes
+  # the stage writes to the shuffle, so that records and their bytes come
+  # together: an event is 180 bytes, an aggregated row 94 as Parquet, a
+  # shuffle record 70.
+  spark.stage.shuffle.io.write.size:
+    model: rate
+    base: 8.4
+    per: calls
+    load: 1
+    each: 70
+    sigma: 0.2
+    cases:
+      - when: {spark.stage.id: 1}
+        base: 0
+  spark.stage.shuffle.io.records:
+    model: rate
+    base: 8.4
+    per: calls
+    load: 1
+    twin: spark.stage.shuffle.io.write.size
+    cases:
+      - when: {spark.stage.id: 0, direction: in}
+        base: 0
+      - when: {spark.stage.id: 1, direction: out}
+        base: 0
+  spark.stage.shuffle.io.read.size:
+    model: rate
+    base: 8.4
+    per: calls
+    load: 1
+    each: 70
+    sigma: 0.2
+    twin: spark.stage.shuffle.io.write.size
+    weights: {source: {local: 0.333, remote: 0.667}}
+    cases:
+      - when: {spark.stage.id: 0}
+        base: 0
+  spark.stage.io.records:
+    model: rate
+    base: 12
+    per: calls
+    load: 1
+    twin: spark.stage.shuffle.io.write.size
+    cases:
+      - when: {spark.stage.id: 0, direction: out}
+        base: 0
+      - when: {spark.stage.id: 1, direction: in}
+        base: 0
+      - when: {spark.stage.id: 1, direction: out}
+        base: 1.2
+  spark.stage.io.size:
+    model: rate
+    base: 12
+    per: calls
+    load: 1
+    each: 180
+    sigma: 0.3
+    twin: spark.stage.shuffle.io.write.size
+    cases:
+      - when: {spark.stage.id: 0, direction: out}
+        base: 0
+      - when: {spark.stage.id: 1, direction: in}
+        base: 0
+      - when: {spark.stage.id: 1, direction: out}
+        base: 1.2
+        each: 94
+  # 4 ms per map task blocked on writing its shuffle files.
+  spark.stage.shuffle.write_time:
+    model: rate
+    base: 3.2M
+    load: 0.2
+    noise: 0.06
+    role: latency
+    cases:
+      - when: {spark.stage.id: 1}
+        base: 0
+  # 8 x 8 blocks a batch, a third of them on the reducer's own executor.
+  spark.stage.shuffle.blocks_fetched:
+    model: constant
+    value: 128
+    growth: 1440
+    cases:
+      - when: {source: remote}
+        value: 256
+      - when: {spark.stage.id: 0}
+        value: 0
+  spark.stage.shuffle.fetch_wait_time:
+    model: rate
+    base: 0.48
+    load: 0.2
+    noise: 0.1
+    role: latency
+    cases:
+      - when: {spark.stage.id: 0}
+        base: 0
+  spark.stage.shuffle.io.disk: {model: constant, value: 0}
+
+# YARN writes a container's console output to `stderr`; container 000001 is
+# the driver's. The pattern is Spark's own: %d{yy/MM/dd HH:mm:ss} %p %c{1}: %m%n%ex
+logs:
+  # ---- the driver, every micro-batch: list the new files, write the offsets,
+  # run the job
+  - rate: 0.1
+    load: 0
+    severity: info
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} INFO InMemoryFileIndex: It took {int:38:210} ms to list leaf files for 1 paths."
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+  - rate: 0.1
+    load: 0
+    severity: info
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} INFO CheckpointFileManager: Writing atomically to {checkpoint}/offsets/{seq:60212} using temp file {checkpoint}/offsets/.{seq:60212}.{uuid}.tmp"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+  - rate: 0.2
+    load: 0
+    severity: info
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} INFO DAGScheduler: {pick:ShuffleMapStage|ResultStage} {seq:120424} ({site}) finished in {float:0.35:1.1:3} s"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+  - rate: 0.1
+    load: 0
+    severity: info
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} INFO DAGScheduler: Job {seq:60212} finished: {site}, took {float:1.1:2.4:6} s"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+  - rate: 0.1
+    load: 0
+    severity: info
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} INFO FileFormatWriter: Write Job {uuid} committed. Elapsed time: {int:180:640} ms."
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+  - rate: 0.004
+    load: 0
+    severity: info
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} INFO CodeGenerator: Code generated in {float:9:62:6} ms"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+
+  # ---- the driver, when the application is short of capacity: a batch is
+  # not done when the next is due
+  - rate: 0
+    surge: 0.1
+    load: 0
+    role: saturation
+    severity: warn
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} WARN ProcessingTimeExecutor: Current batch is falling behind. The trigger interval is 10000 milliseconds, but spent {int:10350:31000} milliseconds"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+
+  # ---- the driver, when tasks fail: the first of a kind in a stage with the
+  # executor's stack trace, the next ones in a line; and the connections to
+  # the executors that break
+  - rate: 0
+    surge: 0.25
+    load: 0
+    role: errors
+    severity: warn
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} WARN TaskSetManager: Lost task {int:0:7}.0 in stage {seq:120424}.0 (TID {seq:963392}) ({host} executor {exec}): java.net.SocketTimeoutException: Read timed out\n\tat java.net.SocketInputStream.socketRead0(Native Method)\n\tat java.net.SocketInputStream.socketRead(SocketInputStream.java:116)\n\tat java.net.SocketInputStream.read(SocketInputStream.java:171)\n\tat java.net.SocketInputStream.read(SocketInputStream.java:141)\n\tat sun.security.ssl.SSLSocketInputRecord.read(SSLSocketInputRecord.java:476)\n\tat sun.security.ssl.SSLSocketInputRecord.readHeader(SSLSocketInputRecord.java:470)\n\tat sun.security.ssl.SSLSocketInputRecord.bytesInCompletePacket(SSLSocketInputRecord.java:70)\n\tat sun.security.ssl.SSLSocketImpl.readApplicationRecord(SSLSocketImpl.java:1364)\n\tat sun.security.ssl.SSLSocketImpl.access$300(SSLSocketImpl.java:73)\n\tat sun.security.ssl.SSLSocketImpl$AppInputStream.read(SSLSocketImpl.java:973)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.org.apache.http.impl.io.SessionInputBufferImpl.streamRead(SessionInputBufferImpl.java:137)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.org.apache.http.impl.io.SessionInputBufferImpl.read(SessionInputBufferImpl.java:197)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.org.apache.http.impl.io.ContentLengthInputStream.read(ContentLengthInputStream.java:176)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.org.apache.http.conn.EofSensorInputStream.read(EofSensorInputStream.java:135)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.com.amazonaws.internal.SdkFilterInputStream.read(SdkFilterInputStream.java:90)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.com.amazonaws.services.s3.internal.S3AbortableInputStream.read(S3AbortableInputStream.java:125)\n\tat com.amazon.ws.emr.hadoop.fs.s3n.S3NativeFileSystem$NativeS3FsInputStream.read(S3NativeFileSystem.java:207)\n\tat java.io.BufferedInputStream.read1(BufferedInputStream.java:284)\n\tat java.io.BufferedInputStream.read(BufferedInputStream.java:345)\n\tat java.io.DataInputStream.read(DataInputStream.java:149)\n\tat org.apache.hadoop.io.compress.DecompressorStream.getCompressedData(DecompressorStream.java:179)\n\tat org.apache.hadoop.io.compress.DecompressorStream.decompress(DecompressorStream.java:163)\n\tat org.apache.hadoop.io.compress.DecompressorStream.read(DecompressorStream.java:105)\n\tat java.io.InputStream.read(InputStream.java:101)\n\tat org.apache.hadoop.util.LineReader.fillBuffer(LineReader.java:182)\n\tat org.apache.hadoop.util.LineReader.readDefaultLine(LineReader.java:218)\n\tat org.apache.hadoop.util.LineReader.readLine(LineReader.java:176)\n\tat org.apache.hadoop.mapreduce.lib.input.LineRecordReader.nextKeyValue(LineRecordReader.java:200)\n\tat org.apache.spark.sql.execution.datasources.RecordReaderIterator.hasNext(RecordReaderIterator.scala:39)\n\tat org.apache.spark.sql.execution.datasources.HadoopFileLinesReader.hasNext(HadoopFileLinesReader.scala:67)\n\tat scala.collection.Iterator$$anon$10.hasNext(Iterator.scala:460)\n\tat org.apache.spark.sql.execution.datasources.FileScanRDD$$anon$1.hasNext(FileScanRDD.scala:116)\n\tat org.apache.spark.sql.execution.datasources.FileScanRDD$$anon$1.nextIterator(FileScanRDD.scala:274)\n\tat org.apache.spark.sql.execution.datasources.FileScanRDD$$anon$1.hasNext(FileScanRDD.scala:116)\n\tat scala.collection.Iterator$$anon$10.hasNext(Iterator.scala:460)\n\tat org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage1.agg_doAggregateWithKeys_0$(Unknown Source)\n\tat org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage1.processNext(Unknown Source)\n\tat org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)\n\tat org.apache.spark.sql.execution.WholeStageCodegenExec$$anon$1.hasNext(WholeStageCodegenExec.scala:760)\n\tat scala.collection.Iterator$$anon$10.hasNext(Iterator.scala:460)\n\tat org.apache.spark.shuffle.sort.BypassMergeSortShuffleWriter.write(BypassMergeSortShuffleWriter.java:140)\n\tat org.apache.spark.shuffle.ShuffleWriteProcessor.write(ShuffleWriteProcessor.scala:59)\n\tat org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:99)\n\tat org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:52)\n\tat org.apache.spark.scheduler.Task.run(Task.scala:136)\n\tat org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$3(Executor.scala:548)\n\tat org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:1504)\n\tat org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:551)\n\tat java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)\n\tat java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)\n\tat java.lang.Thread.run(Thread.java:750)"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+    rows:
+      - {host: ip-10-0-31-17.eu-west-1.compute.internal, exec: "1"}
+      - {host: ip-10-0-31-58.eu-west-1.compute.internal, exec: "2"}
+      - {host: ip-10-0-32-141.eu-west-1.compute.internal, exec: "3"}
+  - rate: 0
+    surge: 0.15
+    load: 0
+    role: errors
+    severity: info
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} INFO TaskSetManager: Lost task {int:0:7}.0 in stage {seq:120424}.0 (TID {seq:963396}) on {host}, executor {exec}: java.net.SocketTimeoutException (Read timed out) [duplicate {pick:1|1|1|2|2|3}]"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+    rows:
+      - {host: ip-10-0-31-17.eu-west-1.compute.internal, exec: "1"}
+      - {host: ip-10-0-31-58.eu-west-1.compute.internal, exec: "2"}
+      - {host: ip-10-0-32-141.eu-west-1.compute.internal, exec: "3"}
+  - rate: 0
+    surge: 0.02
+    load: 0
+    role: errors
+    severity: warn
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} WARN TransportChannelHandler: Exception in connection from {host}/{addr}:{int:33000:45999}\njava.io.IOException: Connection reset by peer\n\tat sun.nio.ch.FileDispatcherImpl.read0(Native Method)\n\tat sun.nio.ch.SocketDispatcher.read(SocketDispatcher.java:39)\n\tat sun.nio.ch.IOUtil.readIntoNativeBuffer(IOUtil.java:223)\n\tat sun.nio.ch.IOUtil.read(IOUtil.java:192)\n\tat sun.nio.ch.SocketChannelImpl.read(SocketChannelImpl.java:379)\n\tat io.netty.buffer.PooledByteBuf.setBytes(PooledByteBuf.java:253)\n\tat io.netty.buffer.AbstractByteBuf.writeBytes(AbstractByteBuf.java:1132)\n\tat io.netty.channel.socket.nio.NioSocketChannel.doReadBytes(NioSocketChannel.java:350)\n\tat io.netty.channel.nio.AbstractNioByteChannel$NioByteUnsafe.read(AbstractNioByteChannel.java:151)\n\tat io.netty.channel.nio.NioEventLoop.processSelectedKey(NioEventLoop.java:719)\n\tat io.netty.channel.nio.NioEventLoop.processSelectedKeysOptimized(NioEventLoop.java:655)\n\tat io.netty.channel.nio.NioEventLoop.processSelectedKeys(NioEventLoop.java:581)\n\tat io.netty.channel.nio.NioEventLoop.run(NioEventLoop.java:493)\n\tat io.netty.util.concurrent.SingleThreadEventExecutor$4.run(SingleThreadEventExecutor.java:989)\n\tat io.netty.util.internal.ThreadExecutorMap$2.run(ThreadExecutorMap.java:74)\n\tat io.netty.util.concurrent.FastThreadLocalRunnable.run(FastThreadLocalRunnable.java:30)\n\tat java.lang.Thread.run(Thread.java:750)"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+    rows:
+      - {host: ip-10-0-31-17.eu-west-1.compute.internal, addr: 10.0.31.17}
+      - {host: ip-10-0-31-58.eu-west-1.compute.internal, addr: 10.0.31.58}
+      - {host: ip-10-0-32-141.eu-west-1.compute.internal, addr: 10.0.32.141}
+  - rate: 0
+    surge: 0.01
+    load: 0
+    role: errors
+    severity: warn
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} WARN NettyRpcEnv: Ignored failure: java.util.concurrent.TimeoutException: Cannot receive any reply from {pick:ip-10-0-31-17|ip-10-0-31-58|ip-10-0-32-141}.eu-west-1.compute.internal:{int:33000:45999} in 10000 milliseconds"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+  - rate: 0
+    surge: 0.01
+    load: 0
+    role: errors
+    severity: error
+    entity: driver
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} ERROR TransportResponseHandler: Still have {int:1:3} requests outstanding when connection from {host}/{addr}:{int:33000:45999} is closed"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_000001/stderr"}
+    rows:
+      - {host: ip-10-0-31-17.eu-west-1.compute.internal, addr: 10.0.31.17}
+      - {host: ip-10-0-31-58.eu-west-1.compute.internal, addr: 10.0.31.58}
+      - {host: ip-10-0-32-141.eu-west-1.compute.internal, addr: 10.0.32.141}
+
+  # ---- each executor: a line per task. The executor's id ends every task
+  # id, so that no two executors finish the same task.
+  - rate: 0.5333
+    load: 0
+    severity: info
+    entity: worker
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} INFO Executor: Finished task {int:0:7}.0 in stage {seq:120424}.0 (TID {seq:96339}{spark.executor.id}). {int:2100:3400} bytes result sent to driver"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_{cid}/stderr"}
+  # A read from S3 that times out fails the task.
+  - rate: 0
+    surge: 0.1333
+    load: 0
+    role: errors
+    severity: error
+    entity: worker
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} ERROR Executor: Exception in task {int:0:7}.0 in stage {seq:120424}.0 (TID {seq:96340}{spark.executor.id})\njava.net.SocketTimeoutException: Read timed out\n\tat java.net.SocketInputStream.socketRead0(Native Method)\n\tat java.net.SocketInputStream.socketRead(SocketInputStream.java:116)\n\tat java.net.SocketInputStream.read(SocketInputStream.java:171)\n\tat java.net.SocketInputStream.read(SocketInputStream.java:141)\n\tat sun.security.ssl.SSLSocketInputRecord.read(SSLSocketInputRecord.java:476)\n\tat sun.security.ssl.SSLSocketInputRecord.readHeader(SSLSocketInputRecord.java:470)\n\tat sun.security.ssl.SSLSocketInputRecord.bytesInCompletePacket(SSLSocketInputRecord.java:70)\n\tat sun.security.ssl.SSLSocketImpl.readApplicationRecord(SSLSocketImpl.java:1364)\n\tat sun.security.ssl.SSLSocketImpl.access$300(SSLSocketImpl.java:73)\n\tat sun.security.ssl.SSLSocketImpl$AppInputStream.read(SSLSocketImpl.java:973)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.org.apache.http.impl.io.SessionInputBufferImpl.streamRead(SessionInputBufferImpl.java:137)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.org.apache.http.impl.io.SessionInputBufferImpl.read(SessionInputBufferImpl.java:197)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.org.apache.http.impl.io.ContentLengthInputStream.read(ContentLengthInputStream.java:176)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.org.apache.http.conn.EofSensorInputStream.read(EofSensorInputStream.java:135)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.com.amazonaws.internal.SdkFilterInputStream.read(SdkFilterInputStream.java:90)\n\tat com.amazon.ws.emr.hadoop.fs.shaded.com.amazonaws.services.s3.internal.S3AbortableInputStream.read(S3AbortableInputStream.java:125)\n\tat com.amazon.ws.emr.hadoop.fs.s3n.S3NativeFileSystem$NativeS3FsInputStream.read(S3NativeFileSystem.java:207)\n\tat java.io.BufferedInputStream.read1(BufferedInputStream.java:284)\n\tat java.io.BufferedInputStream.read(BufferedInputStream.java:345)\n\tat java.io.DataInputStream.read(DataInputStream.java:149)\n\tat org.apache.hadoop.io.compress.DecompressorStream.getCompressedData(DecompressorStream.java:179)\n\tat org.apache.hadoop.io.compress.DecompressorStream.decompress(DecompressorStream.java:163)\n\tat org.apache.hadoop.io.compress.DecompressorStream.read(DecompressorStream.java:105)\n\tat java.io.InputStream.read(InputStream.java:101)\n\tat org.apache.hadoop.util.LineReader.fillBuffer(LineReader.java:182)\n\tat org.apache.hadoop.util.LineReader.readDefaultLine(LineReader.java:218)\n\tat org.apache.hadoop.util.LineReader.readLine(LineReader.java:176)\n\tat org.apache.hadoop.mapreduce.lib.input.LineRecordReader.nextKeyValue(LineRecordReader.java:200)\n\tat org.apache.spark.sql.execution.datasources.RecordReaderIterator.hasNext(RecordReaderIterator.scala:39)\n\tat org.apache.spark.sql.execution.datasources.HadoopFileLinesReader.hasNext(HadoopFileLinesReader.scala:67)\n\tat scala.collection.Iterator$$anon$10.hasNext(Iterator.scala:460)\n\tat org.apache.spark.sql.execution.datasources.FileScanRDD$$anon$1.hasNext(FileScanRDD.scala:116)\n\tat org.apache.spark.sql.execution.datasources.FileScanRDD$$anon$1.nextIterator(FileScanRDD.scala:274)\n\tat org.apache.spark.sql.execution.datasources.FileScanRDD$$anon$1.hasNext(FileScanRDD.scala:116)\n\tat scala.collection.Iterator$$anon$10.hasNext(Iterator.scala:460)\n\tat org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage1.agg_doAggregateWithKeys_0$(Unknown Source)\n\tat org.apache.spark.sql.catalyst.expressions.GeneratedClass$GeneratedIteratorForCodegenStage1.processNext(Unknown Source)\n\tat org.apache.spark.sql.execution.BufferedRowIterator.hasNext(BufferedRowIterator.java:43)\n\tat org.apache.spark.sql.execution.WholeStageCodegenExec$$anon$1.hasNext(WholeStageCodegenExec.scala:760)\n\tat scala.collection.Iterator$$anon$10.hasNext(Iterator.scala:460)\n\tat org.apache.spark.shuffle.sort.BypassMergeSortShuffleWriter.write(BypassMergeSortShuffleWriter.java:140)\n\tat org.apache.spark.shuffle.ShuffleWriteProcessor.write(ShuffleWriteProcessor.scala:59)\n\tat org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:99)\n\tat org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:52)\n\tat org.apache.spark.scheduler.Task.run(Task.scala:136)\n\tat org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$3(Executor.scala:548)\n\tat org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:1504)\n\tat org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:551)\n\tat java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)\n\tat java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)\n\tat java.lang.Thread.run(Thread.java:750)"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_{cid}/stderr"}
+  # Too busy collecting garbage to tell the driver it is alive.
+  - rate: 0
+    surge: 0.01
+    load: 0
+    role: saturation
+    severity: warn
+    entity: worker
+    resource: entity
+    body: "{time:yy}/{time:month}/{time:day} {time:hms} WARN Executor: Issue communicating with driver in heartbeater\norg.apache.spark.rpc.RpcTimeoutException: Futures timed out after [10000 milliseconds]. This timeout is controlled by spark.executor.heartbeatInterval\n\tat org.apache.spark.rpc.RpcTimeout.org$apache$spark$rpc$RpcTimeout$$createRpcTimeoutException(RpcTimeout.scala:47)\n\tat org.apache.spark.rpc.RpcTimeout$$anonfun$addMessageIfTimeout$1.applyOrElse(RpcTimeout.scala:62)\n\tat org.apache.spark.rpc.RpcTimeout$$anonfun$addMessageIfTimeout$1.applyOrElse(RpcTimeout.scala:58)\n\tat scala.runtime.AbstractPartialFunction.apply(AbstractPartialFunction.scala:38)\n\tat org.apache.spark.rpc.RpcTimeout.awaitResult(RpcTimeout.scala:76)\n\tat org.apache.spark.rpc.RpcEndpointRef.askSync(RpcEndpointRef.scala:103)\n\tat org.apache.spark.executor.Executor.reportHeartBeat(Executor.scala:1005)\n\tat org.apache.spark.executor.Executor.$anonfun$heartbeater$1(Executor.scala:212)\n\tat scala.runtime.java8.JFunction0$mcV$sp.apply(JFunction0$mcV$sp.java:23)\n\tat org.apache.spark.util.Utils$.logUncaughtExceptions(Utils.scala:2066)\n\tat org.apache.spark.Heartbeater$$anon$1.run(Heartbeater.scala:46)\n\tat java.util.concurrent.Executors$RunnableAdapter.call(Executors.java:511)\n\tat java.util.concurrent.FutureTask.runAndReset(FutureTask.java:308)\n\tat java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask.access$301(ScheduledThreadPoolExecutor.java:180)\n\tat java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask.run(ScheduledThreadPoolExecutor.java:294)\n\tat java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)\n\tat java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)\n\tat java.lang.Thread.run(Thread.java:750)\nCaused by: java.util.concurrent.TimeoutException: Futures timed out after [10000 milliseconds]\n\tat scala.concurrent.impl.Promise$DefaultPromise.ready(Promise.scala:259)\n\tat scala.concurrent.impl.Promise$DefaultPromise.result(Promise.scala:263)\n\tat org.apache.spark.util.ThreadUtils$.awaitResult(ThreadUtils.scala:293)\n\tat org.apache.spark.rpc.RpcTimeout.awaitResult(RpcTimeout.scala:75)\n\t... 13 more"
+    attrs: {log.file.name: stderr, log.file.path: "/var/log/hadoop-yarn/containers/application_{app}/container_{app}_01_{cid}/stderr"}

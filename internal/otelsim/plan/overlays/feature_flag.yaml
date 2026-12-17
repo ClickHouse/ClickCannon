@@ -1,0 +1,81 @@
+# Feature flag evaluations, as the service that evaluates the flags logs them.
+#
+# The checkout service decides four things by flag for every checkout, with
+# the OpenFeature SDK and a flagd provider (in-process, flags synced from the
+# cluster): whether the order may be split over two payments, whether the
+# one-page checkout is shown, how hard the fraud check looks, and from which
+# order value shipping is free. A hook writes one record per evaluation
+# through the service's logger. The targeting key is the user's id, the same
+# number the checkout's own log lines carry.
+#
+# A unit has one group of reporters, chosen by language and by what they use:
+# the Java service that publishes messages is the checkout service and no
+# other. With another topology the flags below may not fit the service that
+# is picked; its name and the environment still make the flag set's id.
+unit: feature_flag
+emitter: service
+languages: [java]
+uses: messaging
+# Written through the service's logger, like its other log records.
+scope_family: log
+
+events:
+  feature_flag.evaluation:
+    # Four evaluations per checkout request the pod handles, at any hour.
+    rate: 4
+    per: calls
+    load: 1
+    severity: info
+    rows:
+      # Still being built: on for the team's own test accounts only, and
+      # those do not shop in production, so the rule never matches.
+      - &split_off {feature_flag.key: split-payments, feature_flag.version: "2", feature_flag.result.reason: default, feature_flag.result.variant: "off", feature_flag.result.value: "false"}
+      - *split_off
+      - *split_off
+      - *split_off
+      - *split_off
+      - *split_off
+      - *split_off
+      - *split_off
+      - *split_off
+      - *split_off
+      # Rolled out to half of the users, by a fractional rule on the user id.
+      - &express_on {feature_flag.key: express-checkout, feature_flag.version: "7", feature_flag.result.reason: targeting_match, feature_flag.result.variant: "on", feature_flag.result.value: "true"}
+      - *express_on
+      - *express_on
+      - *express_on
+      - *express_on
+      - &express_off {feature_flag.key: express-checkout, feature_flag.version: "7", feature_flag.result.reason: targeting_match, feature_flag.result.variant: "off", feature_flag.result.value: "false"}
+      - *express_off
+      - *express_off
+      - *express_off
+      - *express_off
+      # Strict for accounts younger than a month, standard otherwise.
+      - &fraud_standard {feature_flag.key: fraud-check-mode, feature_flag.version: "4", feature_flag.result.reason: default, feature_flag.result.variant: standard, feature_flag.result.value: standard}
+      - *fraud_standard
+      - *fraud_standard
+      - *fraud_standard
+      - *fraud_standard
+      - *fraud_standard
+      - *fraud_standard
+      - *fraud_standard
+      - &fraud_strict {feature_flag.key: fraud-check-mode, feature_flag.version: "4", feature_flag.result.reason: targeting_match, feature_flag.result.variant: strict, feature_flag.result.value: strict}
+      - *fraud_strict
+      # No targeting: the same for everybody.
+      - &shipping {feature_flag.key: free-shipping-threshold, feature_flag.version: "3", feature_flag.result.reason: static, feature_flag.result.variant: eur-50, feature_flag.result.value: "50"}
+      - *shipping
+      - *shipping
+      - *shipping
+      - *shipping
+      - *shipping
+      - *shipping
+      - *shipping
+      - *shipping
+      - *shipping
+    attrs:
+      feature_flag.provider.name: [flagd]
+      feature_flag.set.id: ["{instance}/{env}"]
+      feature_flag.context.id: ["{int:100000:119999}"]
+      # An evaluation that worked has no error.
+      error.type: []
+      feature_flag.error.message: []

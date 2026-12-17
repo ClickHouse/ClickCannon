@@ -1,0 +1,726 @@
+# VMware vCenter as the collector's vcenter receiver reports it: one resource
+# per datacenter, cluster, datastore, host, resource pool and VM.
+#
+# The estate is the shop's on-premises side, the Dublin office and its server
+# room: one vSAN cluster of three Dell PowerEdge R650 hosts (2 x Xeon Silver
+# 4309Y = 16 cores at 2793 MHz, 128 GB, three 1.92 TB vSAN devices and two
+# 10 GbE uplinks each) running the nine infrastructure VMs the other
+# infrastructure units talk about, three to a host and each 4 vCPU / 16 GB:
+# the vCenter appliance, two domain controllers, the NSX manager and two NSX
+# edges, a SQL Server, a file server and the collector that scrapes all of it.
+#
+# The VMs are not alike, and `weights` by VM name say how: the NSX manager and
+# the SQL Server are the busy ones, the domain controllers idle, the file
+# server holds the data and the active edge carries the traffic. What is
+# above the VMs is their sum: the resource pool is the nine VMs, a host is its
+# three VMs and what the hypervisor and vSAN take for themselves, the
+# cluster's vSAN is its three hosts'. Change a VM's weight and the lines that
+# say "the sum of" want recomputing.
+#
+# In trouble: when things saturate, the guests' CPU and active memory fill
+# and the hosts follow as far as twelve vCPUs can take sixteen cores; what a
+# host has granted its VMs does not move, since they hold nearly all of their
+# memory whatever they do, and no disk fills. vSAN congests and receive rings
+# overflow. When storage is slow every latency rises. When things fail it is
+# on dub-esx11, the host whose fan the BMC reports (redfish): vCenter raises
+# its hardware alarm, and a vSAN device there stops answering, which turns
+# the cluster yellow.
+#
+# Nothing here is driven by the shop's traffic, so no rule uses `per: calls`;
+# the busy metrics follow the daily cycle through `load`.
+unit: vcenter
+
+resource:
+  # The receiver runs on a collector inside the estate, not on the appliance.
+  host.name: dub-otelcol10.corp.example.com
+
+entities:
+  datacenter:
+    attrs:
+      vcenter.datacenter.name: [Dublin]
+  cluster:
+    in: datacenter
+    attrs:
+      vcenter.cluster.name: [DUB-Prod-01]
+  datastore:
+    in: datacenter
+    attrs:
+      vcenter.datastore.name: [vsanDatastore]
+  host:
+    in: cluster
+    attrs:
+      vcenter.host.name:
+        - dub-esx10.corp.example.com
+        - dub-esx11.corp.example.com
+        - dub-esx12.corp.example.com
+  # No child pools: every VM sits in the cluster's root pool.
+  resource_pool:
+    in: cluster
+    rows:
+      - vcenter.resource_pool.name: Resources
+        vcenter.resource_pool.inventory_path: "/{vcenter.datacenter.name}/host/{vcenter.cluster.name}/Resources"
+  # vcenter.vm.id is the VM's instance UUID.
+  vm:
+    in: resource_pool
+    rows:
+      - {vcenter.host.name: dub-esx10.corp.example.com, vcenter.vm.name: dub-vcsa10, vcenter.vm.id: 5012c8f1-6a3b-9d47-2e15-8c0f4b7a91d3}
+      - {vcenter.host.name: dub-esx10.corp.example.com, vcenter.vm.name: DUB-DC10, vcenter.vm.id: 50127a94-0c5e-1b38-f6d2-3a9e5c41b807}
+      - {vcenter.host.name: dub-esx10.corp.example.com, vcenter.vm.name: dub-nsxedge10, vcenter.vm.id: 5012e3b6-48d1-7f02-a95c-61d08e3f2b4a}
+      - {vcenter.host.name: dub-esx11.corp.example.com, vcenter.vm.name: dub-nsxmgr10, vcenter.vm.id: 50123f0d-b72c-4e69-8a1f-d5c9027e6b38}
+      - {vcenter.host.name: dub-esx11.corp.example.com, vcenter.vm.name: DUB-DC11, vcenter.vm.id: 5012915c-e4a7-3d80-b26f-7f1c8a05d943}
+      - {vcenter.host.name: dub-esx11.corp.example.com, vcenter.vm.name: dub-nsxedge11, vcenter.vm.id: 5012d04a-1f96-c853-4b7e-0a2d6e9c3f15}
+      - {vcenter.host.name: dub-esx12.corp.example.com, vcenter.vm.name: DUB-SQL10, vcenter.vm.id: 50126be8-93f0-2a4d-c17b-e8405d2a7c69}
+      - {vcenter.host.name: dub-esx12.corp.example.com, vcenter.vm.name: DUB-FILE10, vcenter.vm.id: 5012a7d3-5e18-b6c4-09f2-4c7b1e83d5a0}
+      - {vcenter.host.name: dub-esx12.corp.example.com, vcenter.vm.name: dub-otelcol10, vcenter.vm.id: 501204f9-c2a5-6e71-d83b-92f6a0c41e7d}
+
+scopes:
+  - {prefix: vcenter.datacenter., entity: datacenter}
+  - {prefix: vcenter.cluster., entity: cluster}
+  - {prefix: vcenter.datastore., entity: datastore}
+  - {prefix: vcenter.host., entity: host}
+  - {prefix: vcenter.resource_pool., entity: resource_pool}
+  - {prefix: vcenter.vm., entity: vm}
+
+metrics:
+  # ---- datacenter: the inventory counts and the sums of what is below ----
+  # One series per status, as the receiver reports them. A cluster with a
+  # vSAN health alarm is yellow. The surges here and on the host's alarm are
+  # far more than the distance between 0 and 1, so that the states change in
+  # the same second.
+  vcenter.datacenter.cluster.count:
+    model: constant
+    value: 1
+    weights: {status: {green: 1, yellow: 0, red: 0, gray: 0}}
+    cases:
+      - {when: {status: green}, model: level, base: 1, load: 0, noise: 0, min: 0, max: 1, surge: -100000, role: errors}
+      - {when: {status: yellow}, model: level, base: 0, load: 0, noise: 0, min: 0, max: 1, surge: 100000, role: errors}
+  # Only the (status, power state) pairs that exist are reported.
+  vcenter.datacenter.host.count:
+    model: constant
+    value: 3
+    rows: [{status: green, power_state: "on"}]
+  vcenter.datacenter.vm.count:
+    model: constant
+    value: 9
+    rows: [{status: green, power_state: "on"}]
+  vcenter.datacenter.datastore.count: {model: constant, value: 1}
+  vcenter.datacenter.cpu.limit: {model: constant, value: 134064}            # 3 x 44688 MHz
+  vcenter.datacenter.memory.limit: {model: constant, value: 410976018432}   # 3 x 136992006144 bytes
+  # The one datastore, so the same numbers as vcenter.datastore.disk.usage.
+  vcenter.datacenter.disk.space:
+    model: share
+    by: disk_state
+    total: 17283450691584
+    shares: {used: 0.342, available: 0.658}
+    slack: none
+    load: 0
+    noise: 0
+
+  # ---- cluster ----
+  vcenter.cluster.cpu.limit: {model: constant, value: 134064}
+  vcenter.cluster.cpu.effective: {model: constant, value: 130584}
+  vcenter.cluster.memory.limit: {model: constant, value: 410976018432}
+  vcenter.cluster.memory.effective: {model: constant, value: 385141964800}  # 367300 MiB
+  vcenter.cluster.host.count:
+    model: constant
+    value: 3
+    attrs: {effective: [true, false]}
+    weights: {effective: {"true": 1, "false": 0}}
+  vcenter.cluster.vm.count:
+    model: constant
+    value: 9
+    attrs: {power_state: ["on", "off", suspended]}
+    weights: {power_state: {"on": 1, "off": 0, suspended: 0}}
+  vcenter.cluster.vm_template.count: {model: constant, value: 0}
+  # vSAN for the cluster is the sum of its three hosts', and for the latency
+  # (microseconds) their mean, weighted by what each host does.
+  # No congestion until the storage is saturated.
+  vcenter.cluster.vsan.congestions: {model: ratio, base: 0, max: 96, load: 0, noise: 0.12, role: saturation}
+  vcenter.cluster.vsan.latency.avg:
+    model: level
+    base: 1
+    weights: {type: {read: 476, write: 1144}}
+    load: 0.25
+    noise: 0.07
+    role: latency
+  vcenter.cluster.vsan.operations:
+    model: level
+    base: 1
+    weights: {type: {read: 1260, write: 764, unmap: 2.5}}
+    load: 0.5
+    noise: 0.04
+    role: none
+  vcenter.cluster.vsan.throughput:
+    model: level
+    base: 1
+    weights: {direction: {read: 25804800, write: 17633280}}
+    load: 0.5
+    noise: 0.04
+    role: none
+
+  # ---- datastore ----
+  vcenter.datastore.alarm.count: {model: constant, value: 0}
+  # Every object is mirrored, so used is twice what the nine VMs' disks and
+  # swap files hold, and a little over one percent for vSAN itself.
+  vcenter.datastore.disk.usage:
+    model: share
+    by: disk_state
+    total: 17283450691584        # 9 x 1.92 TB
+    shares: {used: 0.342, available: 0.658}
+    slack: none
+    load: 0
+    noise: 0
+  vcenter.datastore.disk.utilization: {model: ratio, base: 34.2, max: 100, load: 0, noise: 0, role: none}
+  vcenter.datastore.maintenance.status:
+    model: state
+    by: vcenter.datastore.maintenance.state
+    current: normal
+
+  # ---- hosts ----
+  # Triggered alarms, red and yellow. "Host hardware fan status" goes red on
+  # the host whose fan fails.
+  vcenter.host.alarm.count:
+    model: constant
+    value: 0
+    cases:
+      - when: {vcenter.host.name: dub-esx11.corp.example.com, vcenter.alarm.state: red}
+        model: level
+        base: 0
+        load: 0
+        noise: 0
+        min: 0
+        max: 1
+        surge: 100000
+        role: errors
+  vcenter.host.connection.status:
+    model: state
+    by: vcenter.host.connection.state
+    current: connected
+  vcenter.host.power.status: {model: state, by: power_state, current: "on"}
+  vcenter.host.uptime: {model: uptime}
+
+  vcenter.host.cpu.capacity: {model: constant, value: 44688}     # 16 cores x 2793 MHz
+  # total: what the host can hand out as reservations; used: what VMs reserve.
+  # Only the SQL Server has a reservation, of two cores.
+  vcenter.host.cpu.reserved:
+    model: constant
+    value: 1
+    weights: {cpu_reservation_type: {total: 42298, used: 0}}
+    cases:
+      - {when: {vcenter.host.name: dub-esx12.corp.example.com, cpu_reservation_type: used}, value: 5586}
+  # Usage and utilisation are one reading in two units: same draw, same
+  # stream. The weights are percent of the host: its three VMs' usage and
+  # 1500 MHz for the hypervisor and vSAN. `max` is not the host's capacity
+  # but what its VMs can make it use (four fifths of it: twelve busy vCPUs
+  # and the hypervisor), so that a saturated host is as busy as its VMs make
+  # it and no busier.
+  vcenter.host.cpu.usage:
+    model: ratio
+    base: 446.88
+    max: 35750.4
+    weights: {vcenter.host.name: {dub-esx10.corp.example.com: 10.607, dub-esx11.corp.example.com: 10.732, dub-esx12.corp.example.com: 10.357}}
+    load: 0.32
+    noise: 0.06
+    role: saturation
+  vcenter.host.cpu.utilization:
+    model: ratio
+    base: 1
+    max: 80
+    weights: {vcenter.host.name: {dub-esx10.corp.example.com: 10.607, dub-esx11.corp.example.com: 10.732, dub-esx12.corp.example.com: 10.357}}
+    load: 0.32
+    noise: 0.06
+    role: saturation
+    twin: vcenter.host.cpu.usage
+
+  # Memory in MiB. What a host uses is what its VMs have been granted and
+  # 11500 for the hypervisor and vSAN; the VMs hold nearly all they are
+  # configured with whatever they do, so it follows neither load nor
+  # saturation. What is active in the guests does: the sum of the host's VMs.
+  vcenter.host.memory.capacity: {model: constant, value: 130645.7578125}
+  vcenter.host.memory.usage:
+    model: ratio
+    base: 1306.457578125
+    max: 130645.7578125
+    weights: {vcenter.host.name: {dub-esx10.corp.example.com: 45.324, dub-esx11.corp.example.com: 46.307, dub-esx12.corp.example.com: 41.218}}
+    load: 0
+    noise: 0.002
+    role: none
+  vcenter.host.memory.utilization:
+    model: ratio
+    base: 1
+    max: 100
+    weights: {vcenter.host.name: {dub-esx10.corp.example.com: 45.324, dub-esx11.corp.example.com: 46.307, dub-esx12.corp.example.com: 41.218}}
+    load: 0
+    noise: 0.002
+    role: none
+    twin: vcenter.host.memory.usage
+  vcenter.host.memory.granted:
+    model: level
+    base: 1
+    weights: {vcenter.host.name: {dub-esx10.corp.example.com: 47714, dub-esx11.corp.example.com: 48998, dub-esx12.corp.example.com: 42350}}
+    load: 0
+    noise: 0.001
+    role: none
+  vcenter.host.memory.active:
+    model: ratio
+    base: 163.84
+    max: 49152
+    weights: {vcenter.host.name: {dub-esx10.corp.example.com: 58, dub-esx11.corp.example.com: 66, dub-esx12.corp.example.com: 68}}
+    load: 0.1
+    noise: 0.03
+    role: saturation
+  vcenter.host.memory.ballooned: {model: constant, value: 0}
+
+  # Physical devices: the boot volume and the three vSAN devices, which share
+  # the cluster's I/O equally wherever the VM runs (every write goes to two
+  # of them). SSDs, so their whole-millisecond latencies are 0 or 1; the boot
+  # volume is a pair of SATA drives and slower.
+  vcenter.host.disk.throughput:
+    model: level
+    base: 2800
+    attrs: {object: ["mpx.vmhba0:C0:T0:L0", "mpx.vmhba1:C0:T0:L0", "mpx.vmhba1:C0:T1:L0", "mpx.vmhba1:C0:T2:L0"]}
+    weights:
+      direction: {read: 1, write: 1.4}
+      object: {"mpx.vmhba0:C0:T0:L0": 0.004}
+    load: 0.5
+    noise: 0.15
+    role: none
+  vcenter.host.disk.latency.avg:
+    model: level
+    base: 0.45
+    attrs: {object: ["mpx.vmhba0:C0:T0:L0", "mpx.vmhba1:C0:T0:L0", "mpx.vmhba1:C0:T1:L0", "mpx.vmhba1:C0:T2:L0"]}
+    weights: {direction: {read: 0.8, write: 1.3}}
+    load: 0.3
+    noise: 0.3
+    role: latency
+    cases:
+      - {when: {object: "mpx.vmhba0:C0:T0:L0"}, base: 1.9, load: 0}
+  # The highest latency any device had in the sample, several times any
+  # average: one series, with no device name.
+  vcenter.host.disk.latency.max:
+    model: level
+    base: 6.5
+    attrs: {object: [""]}
+    load: 0.3
+    noise: 0.3
+    min: 1
+    role: latency
+
+  # The two 10 GbE uplinks are not alike: vmnic0 carries management and the
+  # host's VMs, vmnic1 vSAN, which is most of the traffic and heaviest on the
+  # host with the busy disks. KiB/s in each direction, and packets a second
+  # (vSAN's are jumbo frames).
+  vcenter.host.network.throughput:
+    model: level
+    base: 13250
+    attrs: {object: [vmnic0, vmnic1]}
+    weights:
+      direction: {transmitted: 0.97, received: 1.03}
+      vcenter.host.name: {dub-esx10.corp.example.com: 0.888, dub-esx11.corp.example.com: 0.906, dub-esx12.corp.example.com: 1.205}
+    load: 0.5
+    noise: 0.05
+    role: none
+    cases:
+      - {when: {object: vmnic0, vcenter.host.name: dub-esx10.corp.example.com}, base: 773}
+      - {when: {object: vmnic0, vcenter.host.name: dub-esx11.corp.example.com}, base: 201}
+      - {when: {object: vmnic0, vcenter.host.name: dub-esx12.corp.example.com}, base: 816}
+  # Both directions together.
+  vcenter.host.network.usage:
+    model: level
+    base: 26500
+    attrs: {object: [vmnic0, vmnic1]}
+    weights: {vcenter.host.name: {dub-esx10.corp.example.com: 0.888, dub-esx11.corp.example.com: 0.906, dub-esx12.corp.example.com: 1.205}}
+    load: 0.5
+    noise: 0.05
+    role: none
+    cases:
+      - {when: {object: vmnic0, vcenter.host.name: dub-esx10.corp.example.com}, base: 1546}
+      - {when: {object: vmnic0, vcenter.host.name: dub-esx11.corp.example.com}, base: 402}
+      - {when: {object: vmnic0, vcenter.host.name: dub-esx12.corp.example.com}, base: 1632}
+  vcenter.host.network.packet.rate:
+    model: level
+    base: 3300
+    attrs: {object: [vmnic0, vmnic1]}
+    weights:
+      direction: {transmitted: 0.97, received: 1.03}
+      vcenter.host.name: {dub-esx10.corp.example.com: 0.888, dub-esx11.corp.example.com: 0.906, dub-esx12.corp.example.com: 1.205}
+    load: 0.5
+    noise: 0.06
+    role: none
+    cases:
+      - {when: {object: vmnic0, vcenter.host.name: dub-esx10.corp.example.com}, base: 1280}
+      - {when: {object: vmnic0, vcenter.host.name: dub-esx11.corp.example.com}, base: 325}
+      - {when: {object: vmnic0, vcenter.host.name: dub-esx12.corp.example.com}, base: 1351}
+  # Nothing is dropped until a saturated host stops emptying its receive
+  # rings in time.
+  vcenter.host.network.packet.drop.rate:
+    model: ratio
+    base: 0
+    max: 9
+    attrs: {object: [vmnic0, vmnic1]}
+    load: 0
+    noise: 0.12
+    role: saturation
+    cases:
+      - {when: {direction: transmitted}, role: none}
+  vcenter.host.network.packet.error.rate:
+    model: constant
+    value: 0
+    attrs: {object: [vmnic0, vmnic1]}
+
+  # vSAN, per host: what the VMs that run on it do, so dub-esx12 with the
+  # SQL Server and the file server does three times what the others do.
+  vcenter.host.vsan.cache.hit_rate: {model: ratio, base: 28, max: 100, load: 0, noise: 0.08, role: none}
+  vcenter.host.vsan.congestions: {model: ratio, base: 0, max: 32, load: 0, noise: 0.12, role: saturation}
+  vcenter.host.vsan.latency.avg:
+    model: level
+    base: 1
+    weights:
+      type: {read: 470, write: 1130}
+      vcenter.host.name: {dub-esx10.corp.example.com: 0.96, dub-esx11.corp.example.com: 0.98, dub-esx12.corp.example.com: 1.04}
+    load: 0.25
+    noise: 0.08
+    role: latency
+  vcenter.host.vsan.operations:
+    model: level
+    base: 1
+    weights:
+      type: {read: 150, write: 91, unmap: 0.3}
+      vcenter.host.name: {dub-esx10.corp.example.com: 1.55, dub-esx11.corp.example.com: 1.75, dub-esx12.corp.example.com: 5.1}
+    load: 0.5
+    noise: 0.06
+    role: none
+  vcenter.host.vsan.throughput:
+    model: level
+    base: 1
+    weights:
+      direction: {read: 3072000, write: 2099200}
+      vcenter.host.name: {dub-esx10.corp.example.com: 1.55, dub-esx11.corp.example.com: 1.75, dub-esx12.corp.example.com: 5.1}
+    load: 0.5
+    noise: 0.06
+    role: none
+
+  # ---- resource pool: the sum of the nine VMs ----
+  vcenter.resource_pool.cpu.shares: {model: constant, value: 4000}
+  vcenter.resource_pool.memory.shares: {model: constant, value: 163840}
+  # 9664 MHz of the 9 x 11172 the VMs could use.
+  vcenter.resource_pool.cpu.usage: {model: ratio, base: 9664, max: 100548, load: 0.5, noise: 0.04, role: saturation}
+  # guest: what is active in the guests, of the 9 x 16384 MiB configured;
+  # host: what the hosts have granted them.
+  vcenter.resource_pool.memory.usage:
+    model: level
+    base: 1
+    weights: {type: {guest: 31457, host: 139062, overhead: 864}}
+    load: 0
+    noise: 0.002
+    role: none
+    cases:
+      - {when: {type: guest}, model: ratio, base: 31457, max: 147456, load: 0.1, noise: 0.015, role: saturation}
+  vcenter.resource_pool.memory.granted:
+    model: level
+    base: 1
+    weights: {type: {private: 134890, shared: 4172}}
+    load: 0
+    noise: 0.002
+    role: none
+  vcenter.resource_pool.memory.ballooned: {model: constant, value: 0}
+  vcenter.resource_pool.memory.swapped: {model: constant, value: 0}
+
+  # ---- VMs ----
+  vcenter.vm.power.status: {model: state, by: power_state, current: "on"}
+
+  # 4 vCPU x 2793 MHz = 11172 MHz. The weights are percent of it.
+  vcenter.vm.cpu.usage:
+    model: ratio
+    base: 111.72
+    max: 11172
+    weights: {vcenter.vm.name: {dub-vcsa10: 14, DUB-DC10: 3, DUB-DC11: 2.5, dub-nsxedge10: 12, dub-nsxedge11: 10, dub-nsxmgr10: 17, DUB-SQL10: 16, DUB-FILE10: 5, dub-otelcol10: 7}}
+    load: 0.5
+    noise: 0.1
+    role: saturation
+  vcenter.vm.cpu.utilization:
+    model: ratio
+    base: 1
+    max: 100
+    weights: {vcenter.vm.name: {dub-vcsa10: 14, DUB-DC10: 3, DUB-DC11: 2.5, dub-nsxedge10: 12, dub-nsxedge11: 10, dub-nsxmgr10: 17, DUB-SQL10: 16, DUB-FILE10: 5, dub-otelcol10: 7}}
+    load: 0.5
+    noise: 0.1
+    role: saturation
+    twin: vcenter.vm.cpu.usage
+  vcenter.vm.cpu.readiness: {model: level, base: 0.12, load: 0.5, noise: 0.5, role: saturation}
+  # Per vCPU, as a percentage of the 20 s sample. Three readings, not parts
+  # of a whole: wait is idle and waiting for I/O together, so a little above
+  # idle. What a VM idles is what its usage above leaves, less a percent or
+  # two (the weights by VM are that at mean load, against 87.5). It gives way
+  # as the usage follows the day and nearly all of it goes when the VM
+  # saturates, both by more the busier the VM is, so that idle, ready and
+  # the usage never come to more than the whole; ready is next to nothing
+  # until then.
+  vcenter.vm.cpu.time:
+    model: level
+    base: 1
+    attrs: {object: ["0", "1", "2", "3"]}
+    weights:
+      cpu_state: {idle: 87.5, wait: 88.9, ready: 0.12}
+      vcenter.vm.name: {dub-vcsa10: 0.934, DUB-DC10: 1.073, DUB-DC11: 1.079, dub-nsxedge10: 0.96, dub-nsxedge11: 0.984, dub-nsxmgr10: 0.896, DUB-SQL10: 0.9, DUB-FILE10: 1.049, dub-otelcol10: 1.026}
+    load: -0.014
+    noise: 0.003
+    max: 100
+    role: none
+    cases:
+      - {when: {cpu_state: [idle, wait], vcenter.vm.name: [DUB-DC10, DUB-DC11]}, surge: -100, role: saturation}
+      - {when: {cpu_state: [idle, wait], vcenter.vm.name: [DUB-FILE10, dub-otelcol10]}, load: -0.031, surge: -99, role: saturation}
+      - {when: {cpu_state: [idle, wait], vcenter.vm.name: [dub-nsxedge10, dub-nsxedge11]}, load: -0.06, surge: -96, role: saturation}
+      - {when: {cpu_state: [idle, wait], vcenter.vm.name: dub-vcsa10}, load: -0.079, surge: -89, role: saturation}
+      - {when: {cpu_state: [idle, wait], vcenter.vm.name: [dub-nsxmgr10, DUB-SQL10]}, load: -0.096, surge: -90, role: saturation}
+      - {when: {cpu_state: ready}, load: 0.5, noise: 0.5, role: saturation}
+
+  # 16384 MiB configured. Usage is what is active in the guest (the weights
+  # are percent); granted is what the host has given it, which for the
+  # Windows guests and the NSX appliances with their reservations is all.
+  vcenter.vm.memory.usage:
+    model: ratio
+    base: 163.84
+    max: 16384
+    weights: {vcenter.vm.name: {dub-vcsa10: 28, DUB-DC10: 9, DUB-DC11: 8, dub-nsxedge10: 21, dub-nsxedge11: 20, dub-nsxmgr10: 38, DUB-SQL10: 46, DUB-FILE10: 12, dub-otelcol10: 10}}
+    load: 0.1
+    noise: 0.03
+    role: saturation
+  vcenter.vm.memory.utilization:
+    model: ratio
+    base: 1
+    max: 100
+    weights: {vcenter.vm.name: {dub-vcsa10: 28, DUB-DC10: 9, DUB-DC11: 8, dub-nsxedge10: 21, dub-nsxedge11: 20, dub-nsxmgr10: 38, DUB-SQL10: 46, DUB-FILE10: 12, dub-otelcol10: 10}}
+    load: 0.1
+    noise: 0.03
+    role: saturation
+    twin: vcenter.vm.memory.usage
+  vcenter.vm.memory.granted:
+    model: level
+    base: 1
+    weights: {vcenter.vm.name: {dub-vcsa10: 15100, DUB-DC10: 16230, DUB-DC11: 16230, dub-nsxedge10: 16384, dub-nsxedge11: 16384, dub-nsxmgr10: 16384, DUB-SQL10: 16300, DUB-FILE10: 16250, dub-otelcol10: 9800}}
+    load: 0
+    noise: 0.001
+    max: 16384
+    role: none
+    cases:
+      - {when: {vcenter.vm.name: [dub-nsxedge10, dub-nsxedge11, dub-nsxmgr10]}, noise: 0}
+  vcenter.vm.memory.ballooned: {model: constant, value: 0}
+  vcenter.vm.memory.swapped: {model: constant, value: 0}
+  vcenter.vm.memory.swapped_ssd: {model: constant, value: 0}
+
+  # The guest's file systems, as VMware Tools reports them: how big they are
+  # and how full differs from VM to VM. One virtual disk and one vNIC each.
+  vcenter.vm.disk.usage:
+    model: share
+    by: disk_state
+    total: 100Gi
+    shares: {used: 0.23, available: 0.77}
+    slack: none
+    load: 0
+    noise: 0
+    cases:
+      - {when: {vcenter.vm.name: dub-vcsa10}, total: 468Gi, shares: {used: 0.13, available: 0.87}}
+      - {when: {vcenter.vm.name: DUB-DC10}, shares: {used: 0.41, available: 0.59}}
+      - {when: {vcenter.vm.name: DUB-DC11}, shares: {used: 0.38, available: 0.62}}
+      - {when: {vcenter.vm.name: [dub-nsxedge10, dub-nsxedge11]}, total: 200Gi, shares: {used: 0.07, available: 0.93}}
+      - {when: {vcenter.vm.name: dub-nsxmgr10}, total: 300Gi, shares: {used: 0.28, available: 0.72}}
+      - {when: {vcenter.vm.name: DUB-SQL10}, total: 1200Gi, shares: {used: 0.54, available: 0.46}}
+      - {when: {vcenter.vm.name: DUB-FILE10}, total: 2100Gi, shares: {used: 0.67, available: 0.33}}
+  vcenter.vm.disk.utilization:
+    model: ratio
+    base: 1
+    max: 100
+    weights: {vcenter.vm.name: {dub-vcsa10: 13, DUB-DC10: 41, DUB-DC11: 38, dub-nsxedge10: 7, dub-nsxedge11: 7, dub-nsxmgr10: 28, DUB-SQL10: 54, DUB-FILE10: 67, dub-otelcol10: 23}}
+    load: 0
+    noise: 0
+    role: none
+  # KiB/s. The weights by VM are its share of the cluster's I/O, the same in
+  # the vSAN metrics below.
+  vcenter.vm.disk.throughput:
+    model: level
+    base: 1
+    attrs: {object: ["scsi0:0"]}
+    weights:
+      direction: {read: 3000, write: 2050}
+      vcenter.vm.name: {dub-vcsa10: 1.3, DUB-DC10: 0.15, DUB-DC11: 0.15, dub-nsxedge10: 0.1, dub-nsxedge11: 0.1, dub-nsxmgr10: 1.5, DUB-SQL10: 3.2, DUB-FILE10: 1.6, dub-otelcol10: 0.3}
+    load: 0.5
+    noise: 0.07
+    role: none
+  vcenter.vm.disk.latency.avg:
+    model: level
+    base: 1
+    attrs: {disk_type: [virtual], object: ["scsi0:0"]}
+    weights: {direction: {read: 0.55, write: 1.2}}
+    load: 0.3
+    noise: 0.3
+    role: latency
+  vcenter.vm.disk.latency.max:
+    model: level
+    base: 2.2
+    attrs: {object: [""]}
+    load: 0.3
+    noise: 0.3
+    min: 1
+    role: latency
+
+  # The weights by VM are its share of the traffic: everything that leaves
+  # the estate goes through the active edge, the other one stands by.
+  vcenter.vm.network.throughput:
+    model: level
+    base: 1
+    attrs: {object: ["4000"]}
+    weights:
+      direction: {received: 190000, transmitted: 160000}
+      vcenter.vm.name: {dub-vcsa10: 0.9, DUB-DC10: 0.25, DUB-DC11: 0.2, dub-nsxedge10: 3.2, dub-nsxedge11: 0.3, dub-nsxmgr10: 0.5, DUB-SQL10: 1.4, DUB-FILE10: 2.6, dub-otelcol10: 0.6}
+    load: 0.6
+    noise: 0.06
+    role: none
+  vcenter.vm.network.usage:
+    model: level
+    base: 342
+    attrs: {object: ["4000"]}
+    weights: {vcenter.vm.name: {dub-vcsa10: 0.9, DUB-DC10: 0.25, DUB-DC11: 0.2, dub-nsxedge10: 3.2, dub-nsxedge11: 0.3, dub-nsxmgr10: 0.5, DUB-SQL10: 1.4, DUB-FILE10: 2.6, dub-otelcol10: 0.6}}
+    load: 0.6
+    noise: 0.06
+    role: none
+  vcenter.vm.network.packet.rate:
+    model: level
+    base: 1
+    attrs: {object: ["4000"]}
+    weights:
+      direction: {received: 310, transmitted: 260}
+      vcenter.vm.name: {dub-vcsa10: 0.9, DUB-DC10: 0.25, DUB-DC11: 0.2, dub-nsxedge10: 3.2, dub-nsxedge11: 0.3, dub-nsxmgr10: 0.5, DUB-SQL10: 1.4, DUB-FILE10: 2.6, dub-otelcol10: 0.6}
+    load: 0.6
+    noise: 0.06
+    role: none
+  vcenter.vm.network.broadcast.packet.rate:
+    model: level
+    base: 1
+    attrs: {object: ["4000"]}
+    weights: {direction: {received: 3.8, transmitted: 0.03}}
+    load: 0.1
+    noise: 0.25
+    role: none
+  vcenter.vm.network.multicast.packet.rate:
+    model: level
+    base: 1
+    attrs: {object: ["4000"]}
+    weights: {direction: {received: 1.4, transmitted: 0.05}}
+    load: 0.1
+    noise: 0.25
+    role: none
+  # A guest too busy to empty its receive ring drops what arrives.
+  vcenter.vm.network.packet.drop.rate:
+    model: ratio
+    base: 0
+    max: 14
+    attrs: {object: ["4000"]}
+    load: 0
+    noise: 0.12
+    role: saturation
+    cases:
+      - {when: {direction: transmitted}, role: none}
+
+  vcenter.vm.vsan.latency.avg:
+    model: level
+    base: 1
+    weights:
+      type: {read: 520, write: 1180}
+      vcenter.vm.name: {dub-vcsa10: 0.99, DUB-DC10: 0.93, DUB-DC11: 0.93, dub-nsxedge10: 0.9, dub-nsxedge11: 0.9, dub-nsxmgr10: 1.02, DUB-SQL10: 1.08, DUB-FILE10: 1.03, dub-otelcol10: 0.95}
+    load: 0.25
+    noise: 0.1
+    role: latency
+  vcenter.vm.vsan.operations:
+    model: level
+    base: 1
+    weights:
+      type: {read: 150, write: 91, unmap: 0.3}
+      vcenter.vm.name: {dub-vcsa10: 1.3, DUB-DC10: 0.15, DUB-DC11: 0.15, dub-nsxedge10: 0.1, dub-nsxedge11: 0.1, dub-nsxmgr10: 1.5, DUB-SQL10: 3.2, DUB-FILE10: 1.6, dub-otelcol10: 0.3}
+    load: 0.5
+    noise: 0.07
+    role: none
+  vcenter.vm.vsan.throughput:
+    model: level
+    base: 1
+    weights:
+      direction: {read: 3072000, write: 2099200}
+      vcenter.vm.name: {dub-vcsa10: 1.3, DUB-DC10: 0.15, DUB-DC11: 0.15, dub-nsxedge10: 0.1, dub-nsxedge11: 0.1, dub-nsxmgr10: 1.5, DUB-SQL10: 3.2, DUB-FILE10: 1.6, dub-otelcol10: 0.3}
+    load: 0.5
+    noise: 0.07
+    role: none
+
+# What the estate's syslog collector receives from the appliance and the
+# hosts. The bodies are the datagrams as they arrive.
+logs:
+  # vCenter's event stream (vpxd, "Streaming events to a remote syslog
+  # server"): Event [id] [part] [created] [type] [severity] [user] [target]
+  # [chain id] [description]. On a quiet vCenter it is mostly the solution
+  # users' sessions, and the collector's at every scrape.
+  - rate: 0.03
+    load: 0.3
+    severity: info
+    body: '<14>1 {time:date}T{time:hms}.{time:us}+00:00 dub-vcsa10 vpxd 6543 - - Event [{id=seq:5120394}] [1-1] [{time:date}T{time:hms}.{time:us}Z] [vim.event.UserLoginSessionEvent] [info] [{user}] [] [{id}] [User {user}@{from} logged in as {agent}]'
+    rows:
+      - {user: 'VSPHERE.LOCAL\vpxd-extension-6f1d2c4a-8b3e-4f7a-9c05-2e7d1a8b6c93', from: 127.0.0.1, agent: VMware vim-java 1.0}
+      - {user: 'VSPHERE.LOCAL\vpxd-extension-6f1d2c4a-8b3e-4f7a-9c05-2e7d1a8b6c93', from: 127.0.0.1, agent: VMware vim-java 1.0}
+      - {user: 'VSPHERE.LOCAL\vpxd-extension-6f1d2c4a-8b3e-4f7a-9c05-2e7d1a8b6c93', from: 127.0.0.1, agent: VMware vim-java 1.0}
+      - {user: 'VSPHERE.LOCAL\vpxd-extension-6f1d2c4a-8b3e-4f7a-9c05-2e7d1a8b6c93', from: 127.0.0.1, agent: VMware vim-java 1.0}
+      - {user: 'VSPHERE.LOCAL\vpxd-extension-6f1d2c4a-8b3e-4f7a-9c05-2e7d1a8b6c93', from: 127.0.0.1, agent: VMware vim-java 1.0}
+      - {user: 'VSPHERE.LOCAL\vsphere-webclient-6f1d2c4a-8b3e-4f7a-9c05-2e7d1a8b6c93', from: 127.0.0.1, agent: VMware vim-java 1.0}
+      - {user: 'VSPHERE.LOCAL\vsphere-webclient-6f1d2c4a-8b3e-4f7a-9c05-2e7d1a8b6c93', from: 127.0.0.1, agent: VMware vim-java 1.0}
+      - {user: 'CORP\svc-otelcol', from: 10.20.10.35, agent: Go-http-client/1.1}
+  # Alarms changing state, which a healthy estate's do not. A guest that
+  # stays above three quarters of its CPU trips "Virtual machine CPU usage".
+  - rate: 0
+    surge: 0.012
+    role: saturation
+    severity: info
+    body: "<14>1 {time:date}T{time:hms}.{time:us}+00:00 dub-vcsa10 vpxd 6543 - - Event [{id=seq:5126031}] [1-1] [{time:date}T{time:hms}.{time:us}Z] [vim.event.AlarmStatusChangedEvent] [info] [] [Dublin] [{id}] [Alarm 'Virtual machine CPU usage' on {pick:DUB-SQL10|dub-nsxmgr10|dub-vcsa10|dub-nsxedge10|dub-nsxedge11|dub-otelcol10|DUB-FILE10|DUB-DC10|DUB-DC11} changed from Green to Yellow]"
+  # The fan that fails on dub-esx11, as vCenter's hardware monitoring sees it.
+  - rate: 0
+    surge: 0.008
+    role: errors
+    severity: info
+    body: "<14>1 {time:date}T{time:hms}.{time:us}+00:00 dub-vcsa10 vpxd 6543 - - Event [{id=seq:5126712}] [1-1] [{time:date}T{time:hms}.{time:us}Z] [vim.event.AlarmStatusChangedEvent] [info] [] [Dublin] [{id}] [Alarm 'Host hardware fan status' on dub-esx11.corp.example.com changed from Green to Red]"
+
+  # ESXi hosts (7.0 U3), vmkernel. The boot device does not support MODE
+  # SENSE, and says so every few minutes.
+  - rate: 0.004
+    load: 0
+    severity: info
+    entity: host
+    body: '<181>{time:date}T{time:hms}.{time:ms}Z {vcenter.host.name} vmkernel: cpu{int:0:15}:{int:2097400:2099990})ScsiDeviceIO: 4325: Cmd(0x45b9{hex:8}) 0x1a, CmdSN 0x{hex:4} from world 0 to dev "mpx.vmhba0:C0:T0:L0" failed H:0x0 D:0x2 P:0x0 Valid sense data: 0x5 0x24 0x0.'
+  - rate: 0.00167
+    load: 0
+    severity: info
+    entity: host
+    body: '<181>{time:date}T{time:hms}.{time:ms}Z {vcenter.host.name} vmkernel: cpu{int:0:15}:{int:2097400:2099990})DVFilter: 6054: Checking disconnected filters for timeouts'
+  - rate: 0.02
+    load: 0.5
+    severity: info
+    entity: host
+    body: '<181>{time:date}T{time:hms}.{time:ms}Z {vcenter.host.name} vmkernel: cpu{int:0:15}:{int:2100000:2460000} opID={op=hex:8})World: 12458: VC opID {hex:8}-{hex:2}-{hex:4} maps to vmkernel opID {op}'
+
+  # A vSAN device that has become slow: the warning, and the all-clear. Once
+  # in days on a healthy host, every few minutes when the storage is slow.
+  - rate: 0.000005
+    load: 0.5
+    role: latency
+    surge: 0.005
+    severity: warn
+    entity: host
+    body: '<180>{time:date}T{time:hms}.{time:ms}Z {vcenter.host.name} vmkwarning: cpu{int:0:15}:{int:2097400:2099990})WARNING: ScsiDeviceIO: 1513: Device {pick:mpx.vmhba1:C0:T0:L0|mpx.vmhba1:C0:T1:L0|mpx.vmhba1:C0:T2:L0} performance has deteriorated. I/O latency increased from average value of {int:900:2400} microseconds to {int:18000:95000} microseconds.'
+  - rate: 0.000005
+    load: 0.5
+    role: latency
+    surge: 0.004
+    severity: info
+    entity: host
+    body: '<181>{time:date}T{time:hms}.{time:ms}Z {vcenter.host.name} vmkernel: cpu{int:0:15}:{int:2097400:2099990})ScsiDeviceIO: 1482: Device {pick:mpx.vmhba1:C0:T0:L0|mpx.vmhba1:C0:T1:L0|mpx.vmhba1:C0:T2:L0} performance has improved. I/O latency reduced from {int:18000:95000} microseconds to {int:3000:9000} microseconds.'
+  # The device on dub-esx11 that stops answering when things fail.
+  - rate: 0
+    surge: 0.05
+    role: errors
+    severity: warn
+    body: '<180>{time:date}T{time:hms}.{time:ms}Z dub-esx11.corp.example.com vmkwarning: cpu{int:0:15}:{int:2097400:2099990})WARNING: NMP: nmp_DeviceRequestFastDeviceProbe:237: NMP device "mpx.vmhba1:C0:T1:L0" state in doubt; requested fast path state update...'

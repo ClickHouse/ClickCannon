@@ -1,0 +1,342 @@
+# The semantic conventions' container.* metrics about every container of the
+# simulated cluster, as a collector reads them from each node's kubelet, which
+# has them from containerd and the containers' cgroups.
+#
+# These are the kubernetes unit's containers and its numbers. Ten of the
+# thirteen metrics have a namesake there (the kubeletstats receiver's
+# container.cpu.usage, container.memory.working_set, ...), and two of the
+# other three a counterpart (the pod's network, the kubelet's page fault
+# counts; only the disk IO is told here alone), so the rules here are the
+# rules there: a container is given 250m to 1 CPU and 512Mi to 1Gi of memory,
+# uses about 0.12 CPU and 400 MiB, and writes to the node's root volume. The
+# containers of a saturated service fill their CPU and their memory towards
+# the limits here as they do there. Change one file and the other needs the
+# same change.
+unit: container
+emitter: world
+
+entities:
+  container: {world: container}
+  # Only for the log: containerd runs once on every node.
+  node: {world: node}
+
+defaults:
+  entity: container
+
+dimensions:
+  # The node's root volume and the pod's interface.
+  system.device.name: [nvme0n1]
+  network.interface.name: [eth0]
+
+metrics:
+  container.uptime: {model: uptime}
+
+  # ---- CPU: 12% of the limit of one CPU at mean load, following the day's
+  # cycle. It is written against the limit and not per request: the limit
+  # does not move when the spec's load is raised, and usage has to stay under
+  # it. Usage is a ratio of that limit, which is where the containers of a
+  # saturated service end up.
+  #
+  # Neither metric has a cpu.mode. The attribute is for a source that splits
+  # a container's CPU into user and system time, as Docker's stats API does;
+  # the kubelet's summary, which these come from, has the one figure.
+  container.cpu.usage: {model: ratio, base: 0.12, max: 1, load: 0.85, noise: 0.05, role: saturation}
+  # The same CPU as a running total of seconds: it adds up what the gauge
+  # above reads, so the two agree at rest and at the limit.
+  container.cpu.time: {adds_up: container.cpu.usage}
+
+  # ---- memory. The working set is a ratio of the limit of 1 GiB: it rests at
+  # 400 MiB and a saturated container fills up towards the limit (about 870
+  # MiB at a saturation of 0.8). Working set plus available is the limit, so
+  # what is available falls by as many bytes as the working set rises:
+  # 0.97 x 1024 - 400 = 593 MiB at full strength. Usage is the working set
+  # and the page cache that could be dropped; it and the resident set go up
+  # with the working set.
+  container.memory.working_set: {model: ratio, base: 400Mi, max: 1Gi, load: 0.05, noise: 0.01, role: saturation}
+  container.memory.available: {model: level, base: 624Mi, load: -0.032, noise: 0.006, min: 0, surge: -593Mi, role: saturation}
+  container.memory.rss: {model: ratio, twin: container.memory.working_set, base: 360Mi, max: 920Mi, load: 0.05, noise: 0.01, role: saturation}
+  container.memory.usage: {model: ratio, twin: container.memory.working_set, base: 470Mi, max: 1Gi, load: 0.05, noise: 0.01, role: saturation}
+  # Minor faults are a running service's allocations. A major one is a page
+  # read back from disk: a dozen an hour, and several times that for a
+  # container that fills its limit, whose page cache is taken from it.
+  container.paging.faults:
+    model: rate
+    base: 150
+    load: 0.6
+    noise: 0.1
+    weights: {system.paging.fault.type: {minor: 1, major: 0.0000267}}
+    cases:
+      - {when: {system.paging.fault.type: major}, role: saturation}
+
+  # ---- filesystem. A container's writable layer is on the node's root
+  # filesystem, so capacity and available are the node's (200 GiB, 31% used
+  # and filling by a thousandth a day); usage is the layer itself.
+  container.filesystem.capacity: {model: constant, value: 0.9994, per: disk}
+  container.filesystem.available: {model: constant, value: 0.689586, per: disk, growth: -0.000449275362319}
+  container.filesystem.usage: {model: level, base: 8Mi, load: 0, noise: 0.01}
+
+  # ---- disk: what the container itself reads and writes, which for a
+  # stateless service is little (its output goes down a pipe to containerd,
+  # which writes the log file): temporary files and the odd page read back.
+  # Some write several times what others do.
+  container.disk.io:
+    model: rate
+    base: 3000
+    spread: 0.6
+    load: 0.3
+    noise: 0.3
+    weights: {disk.io.direction: {write: 1, read: 0.05}}
+
+  # ---- network: the pod's, since the container is the only one in it. About
+  # 2 kB in and a little more out for every request the shop's users make.
+  container.network.io:
+    model: rate
+    base: 2200
+    per: calls
+    load: 1
+    noise: 0.08
+    weights: {network.io.direction: {receive: 0.9, transmit: 1.1}}
+
+# containerd's log, as the journald receiver reads it from containerd's unit
+# on each node: logrus text lines, mostly the CRI calls the kubelet makes and
+# their results. At the default level a node whose pods stay up says nothing;
+# what there is to read is the coming and going of the cron jobs' pods (the
+# kubernetes unit has the cluster's events and the kubelet's lines about the
+# same runs) and, when a service is saturated, the restarts of its containers.
+#
+# Rates are per reporting entity: a line of a `node` is written by each of the
+# four nodes, a line of a `container` by each of the thirty. A line with
+# `rate: 0` and a `surge` is written only during an incident of its `role`.
+logs:
+  # A cron job's pod, from its sandbox to its removal: what the kubelet asks of
+  # containerd over the CRI, each answered. (cart-expiry-sweep runs four times
+  # for every run of catalog-feed-export: the rows.)
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="RunPodSandbox for &PodSandboxMetadata{Name:{cron}-{int:29956000:29957999}-{pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs},Uid:{uuid},Namespace:shop,Attempt:0,}"'
+    attrs: &containerd {_SYSTEMD_UNIT: containerd.service, SYSLOG_IDENTIFIER: containerd}
+    rows: &cron_runs
+      - {cron: cart-expiry-sweep}
+      - {cron: cart-expiry-sweep}
+      - {cron: cart-expiry-sweep}
+      - {cron: cart-expiry-sweep}
+      - {cron: catalog-feed-export}
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="RunPodSandbox for &PodSandboxMetadata{Name:{cron}-{int:29956000:29957999}-{pick:x7k2p|w9lbn|4hzqt|jd5vr|8mncz|qf2ts|zk6wg|c4plx|t7brh|n9dvj|5xgkm|v2swq|h8tfc|l6zjb|r4qnd|g7cwp|b5mhk|p2xvt|d9rlf|k4jzs},Uid:{uuid},Namespace:shop,Attempt:0,} returns sandbox id \"{hex:64}\""'
+    attrs: *containerd
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="CreateContainer within sandbox \"{hex:64}\" for container &ContainerMetadata{Name:{cron},Attempt:0,}"'
+    attrs: *containerd
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="CreateContainer within sandbox \"{hex:64}\" for &ContainerMetadata{Name:{cron},Attempt:0,} returns container id \"{hex:64}\""'
+    attrs: *containerd
+    rows: *cron_runs
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="StartContainer for \"{hex:64}\""'
+    attrs: *containerd
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="StartContainer for \"{hex:64}\" returns successfully"'
+    attrs: *containerd
+
+  # its container exits, and later its sandbox: two shims gone for every pod
+  - rate: 0.0006944444
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="shim disconnected" id={hex:64} namespace=k8s.io'
+    attrs: *containerd
+  - rate: 0.0006944444
+    entity: node
+    severity: warn
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=warning msg="cleaning up after shim disconnected" id={hex:64} namespace=k8s.io'
+    attrs: *containerd
+  - rate: 0.0006944444
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="cleaning up dead shim" namespace=k8s.io'
+    attrs: *containerd
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="StopPodSandbox for \"{hex:64}\""'
+    attrs: *containerd
+
+  # the network is torn down when the sandbox is stopped and again when it is
+  # removed
+  - rate: 0.0006944444
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="TearDown network for sandbox \"{hex:64}\" successfully"'
+    attrs: *containerd
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="StopPodSandbox for \"{hex:64}\" returns successfully"'
+    attrs: *containerd
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="RemoveContainer for \"{hex:64}\""'
+    attrs: *containerd
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="RemoveContainer for \"{hex:64}\" returns successfully"'
+    attrs: *containerd
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="RemovePodSandbox for \"{hex:64}\""'
+    attrs: *containerd
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="Forcibly stopping sandbox \"{hex:64}\""'
+    attrs: *containerd
+  - rate: 0.0003472222
+    entity: node
+    severity: info
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="RemovePodSandbox \"{hex:64}\" returns successfully"'
+    attrs: *containerd
+
+  # the kubelet asking after a container that has just been removed: an error to
+  # containerd, and routine
+  - rate: 0.0002083333
+    entity: node
+    severity: error
+    load: 0
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=error msg="ContainerStatus for \"{cid=hex:64}\" failed" error="rpc error: code = NotFound desc = an error occurred when try to find container \"{cid}\": not found"'
+    attrs: *containerd
+
+  # A container of the shop that is restarted because its service is saturated:
+  # as often as the kubernetes unit's k8s.container.restarts counts one (0.0008
+  # a second at full strength), and never on a healthy day. Six times in ten the
+  # kernel has killed it for running out of memory...
+  - rate: 0
+    surge: 0.00048
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="TaskOOM event container_id:\"{container.id}\""'
+    attrs: *containerd
+
+  # ...and otherwise the kubelet stops it for a liveness probe that timed out
+  - rate: 0
+    surge: 0.00032
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="StopContainer for \"{container.id}\" with timeout 30 (s)"'
+    attrs: *containerd
+  - rate: 0
+    surge: 0.00032
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="Stop container \"{container.id}\" with signal terminated"'
+    attrs: *containerd
+  - rate: 0
+    surge: 0.00032
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="StopContainer for \"{container.id}\" returns successfully"'
+    attrs: *containerd
+
+  # either way its shim goes...
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="shim disconnected" id={container.id} namespace=k8s.io'
+    attrs: *containerd
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: warn
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=warning msg="cleaning up after shim disconnected" id={container.id} namespace=k8s.io'
+    attrs: *containerd
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="cleaning up dead shim" namespace=k8s.io'
+    attrs: *containerd
+
+  # ...and the kubelet has a new one made in the pod's sandbox (its first
+  # restart is attempt 1, the next attempt 2) and removes the one before the
+  # last
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="CreateContainer within sandbox \"{hex:64}\" for container &ContainerMetadata{Name:{k8s.container.name},Attempt:{seq},}"'
+    attrs: *containerd
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="CreateContainer within sandbox \"{hex:64}\" for &ContainerMetadata{Name:{k8s.container.name},Attempt:{seq},} returns container id \"{hex:64}\""'
+    attrs: *containerd
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="StartContainer for \"{hex:64}\""'
+    attrs: *containerd
+  - rate: 0
+    surge: 0.0008
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="StartContainer for \"{hex:64}\" returns successfully"'
+    attrs: *containerd
+  - rate: 0
+    surge: 0.0004
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="RemoveContainer for \"{hex:64}\""'
+    attrs: *containerd
+  - rate: 0
+    surge: 0.0004
+    role: saturation
+    entity: container
+    severity: info
+    body: 'time="{time:date}T{time:hms}.{time:ns}Z" level=info msg="RemoveContainer for \"{hex:64}\" returns successfully"'
+    attrs: *containerd

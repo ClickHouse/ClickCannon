@@ -1,0 +1,48 @@
+# CPython's cyclic garbage collector, as the OpenTelemetry Python
+# instrumentation reports gc.get_stats() from every Python service
+# (CPython 3.12, default thresholds 700, 10, 10).
+#
+# A collection is counted once, under the oldest generation it covered: nine
+# in ten are of generation 0 alone, one in ten reaches generation 1 and one
+# in a hundred is a full collection.
+unit: cpython
+
+metrics:
+  # A request leaves enough container objects alive for about two
+  # collections of the young generation, and an idle worker (its exporters,
+  # the probes) enough for one every twenty seconds. The assistant, which
+  # builds prompts and parses what a model streams back, allocates three
+  # times as much for a request. A saturated worker collects as much more
+  # often as it works harder.
+  cpython.gc.collections:
+    base: 1
+    per: calls
+    load: 1
+    plus: 0.03
+    role: saturation
+    weights:
+      cpython.gc.generation: &generations {"0": 1.8, "1": 0.18, "2": 0.018}
+    cases:
+      - {when: {service.name: assistant-service}, base: 3}
+  # What the collector frees is only the garbage reference counting cannot:
+  # objects in cycles, most of them young. They are counted with the
+  # collection that freed them: about 25 in one of generation 0, 40 in one
+  # of generation 1 and 60 in a full one, and none when there was none.
+  cpython.gc.collected_objects:
+    twin: cpython.gc.collections
+    base: 1
+    per: calls
+    load: 1
+    plus: 0.03
+    role: saturation
+    each: 25
+    sigma: 0.8
+    weights:
+      cpython.gc.generation: *generations
+    cases:
+      - {when: {service.name: assistant-service}, base: 3}
+      - {when: {cpython.gc.generation: "1"}, each: 40}
+      - {when: {cpython.gc.generation: "2"}, each: 60}
+  # Nothing is uncollectable since object finalisation was made safe in
+  # Python 3.4: the counter stays at zero.
+  cpython.gc.uncollectable_objects: {base: 0}

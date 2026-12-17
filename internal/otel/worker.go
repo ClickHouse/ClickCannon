@@ -13,7 +13,7 @@ import (
 )
 
 // batch accumulates converted rows and flushes them as a single OTLP export.
-// Two implementations exist (logs and traces); the worker loop is shared.
+// Three implementations exist (logs, traces and metrics); the worker loop is shared.
 type batch interface {
 	// addBlock reads every row of blk into the batch. The block's data has
 	// already been copied into OTLP messages when this returns, so the caller
@@ -90,17 +90,58 @@ func (tb *tracesBatch) flush(ctx context.Context, c exporter) (int, int, error) 
 
 func (tb *tracesBatch) reset() { tb.b.reset() }
 
+type metricsBatch struct {
+	b   *metricsBuilder
+	row block.MetricRow
+}
+
+func (mb *metricsBatch) addBlock(blk block.SharedColumns) {
+	r, ok := blk.(block.MetricsReader)
+	if !ok {
+		return
+	}
+	n := r.Rows()
+	for i := 0; i < n; i++ {
+		r.ReadMetricRow(i, &mb.row)
+		mb.b.add(&mb.row)
+	}
+}
+
+func (mb *metricsBatch) len() int { return mb.b.len() }
+
+func (mb *metricsBatch) flush(ctx context.Context, c exporter) (int, int, error) {
+	req := mb.b.build()
+	size := proto.Size(req)
+	rows := mb.b.len()
+	if err := c.exportMetrics(ctx, req); err != nil {
+		return 0, 0, err
+	}
+	return size, rows, nil
+}
+
+func (mb *metricsBatch) reset() { mb.b.reset() }
+
 type worker struct {
 	id    int
 	idStr string
 	log   *slog.Logger
 
-	cfg      *Config
-	dataType string
+	cfg       *Config
+	dataType  string
+	attrTypes AttrTypes
 
 	blockPool block.Pool
 	queue     <-chan block.SharedColumns
 	metrics   metrics.Store
+
+	// dropped, when set, is told of every batch the worker gives up on.
+	dropped func(rows int)
+}
+
+func (w *worker) drop(rows int) {
+	if w.dropped != nil {
+		w.dropped(rows)
+	}
 }
 
 func newWorker(id int, log *slog.Logger, cfg *Config, dataType string, blockPool block.Pool, queue <-chan block.SharedColumns, m metrics.Store) *worker {
@@ -117,10 +158,19 @@ func newWorker(id int, log *slog.Logger, cfg *Config, dataType string, blockPool
 }
 
 func (w *worker) newBatch() batch {
-	if w.dataType == "traces" {
-		return &tracesBatch{b: newTracesBuilder()}
+	switch w.dataType {
+	case "traces":
+		b := newTracesBuilder()
+		b.types = w.attrTypes
+		return &tracesBatch{b: b}
+	case "metrics":
+		b := newMetricsBuilder()
+		b.types = w.attrTypes
+		return &metricsBatch{b: b}
 	}
-	return &logsBatch{b: newLogsBuilder()}
+	b := newLogsBuilder()
+	b.types = w.attrTypes
+	return &logsBatch{b: b}
 }
 
 // drainRelease returns any blocks still buffered in the queue to the pool. It is
@@ -194,6 +244,7 @@ func (w *worker) Run(ctx context.Context) error {
 			w.metrics.IncrementMetric(metrics.OTelExportsFailedTotal, 1)
 			if fctx.Err() != nil || attempt >= maxFlushAttempts {
 				w.log.Warn("export failed, dropping batch", "attempts", attempt, "rows", b.len(), "err", ferr)
+				w.drop(b.len())
 				b.reset()
 				return
 			}
@@ -201,6 +252,7 @@ func (w *worker) Run(ctx context.Context) error {
 			select {
 			case <-fctx.Done():
 				w.log.Warn("export failed, dropping batch on shutdown", "rows", b.len(), "err", ferr)
+				w.drop(b.len())
 				b.reset()
 				return
 			case <-time.After(backoff):

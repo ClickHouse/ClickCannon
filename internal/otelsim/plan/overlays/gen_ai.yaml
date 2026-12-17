@@ -1,0 +1,330 @@
+# Generative AI: what the topology planner and the trace generator leave over.
+#
+# The model calls the services make (chat, embeddings, the in-process agent and
+# its tool) are planned from the topology, with their exception and operation
+# detail events. What is left belongs to nobody in the shop itself: metrics a
+# model server reports, a client calling a remote agent, a retrieval pipeline,
+# evaluation results, realtime sessions. They are given here to the assistant
+# team's evaluation worker and the small model server it uses:
+#
+# - `assistant-evals` scores one in five answers of the shop assistant with
+#   four evaluators (gen_ai.evaluation.result, about the response ids the
+#   assistant got from Anthropic). For each it retrieves the closest reference
+#   answers (gen_ai.retrieval.duration), has the answer classified by a guard
+#   model, and collects the verdicts of an LLM judge that runs as OpenAI
+#   background responses (the fetch_response exceptions).
+# - Every five minutes it replays a reference conversation against the
+#   deployed agent over HTTP (gen_ai.client.invoke_agent.duration: the remote
+#   agent as its client sees it) and checks the voice channel with one short
+#   realtime session (OpenAI Realtime; Anthropic has no realtime API and the
+#   topology's other model only embeds).
+# - `ollama` serves the embedding model and the guard model those steps use,
+#   and is the only model server here: gen_ai.server.*.
+#
+# Nothing in a topology names these two, so `per: calls` is the stand-in rate
+# of two calls per user request. Assistant chats are 3 of every 91 requests
+# (0.0165 per call); a fifth of them are evaluated: 0.0033 per call.
+unit: gen_ai
+emitter: instance
+
+resource:
+  service.name: assistant-evals
+  service.namespace: shop
+  service.version: 0.7.4
+  service.instance.id: "assistant-evals-{i}"
+  telemetry.sdk.language: python
+  telemetry.sdk.name: opentelemetry
+  telemetry.sdk.version: 1.36.0
+
+entities:
+  model_server:
+    rows:
+      - service.name: ollama
+        service.version: 0.12.6
+        service.instance.id: "ollama-{i}"
+        telemetry.sdk.language: go
+        telemetry.sdk.version: 1.38.0
+
+scopes:
+  - {prefix: gen_ai.server., entity: model_server}
+
+metrics:
+  # ---- the evaluation worker
+  # A replay is the whole agent run, two model calls around a tool call, seen
+  # from outside: a little more than the agent's own gen_ai.invoke_agent.duration.
+  # One in a hundred fails: the agent's pod answers 503 at once, or says
+  # nothing until the client gives up after 30 seconds.
+  gen_ai.client.invoke_agent.duration:
+    model: distribution
+    base: 0.0033
+    load: 0
+    median: 3.8
+    sigma: 0.4
+    role: latency
+    rows:
+      - {error.type: ~}
+      - {error.type: "503"}
+      - {error.type: ReadTimeout}
+    attrs:
+      gen_ai.operation.name: [invoke_agent]
+      gen_ai.provider.name: [anthropic]
+      gen_ai.request.model: [claude-sonnet-4-5]
+      gen_ai.agent.name: [shop-assistant]
+      server.address: [assistant-service.shop]
+      server.port: [8080]
+    cases:
+      - when: {error.type: ["503", ReadTimeout]}
+        base: 0.000015
+        surge: 0.0008
+        role: errors
+      - {when: {error.type: "503"}, median: 0.02, sigma: 0.5}
+      - {when: {error.type: ReadTimeout}, median: 30, sigma: 0.002}
+  # Embed the question at the model server (35 ms), search the reference set.
+  gen_ai.retrieval.duration:
+    model: distribution
+    base: 0.0033
+    per: calls
+    load: 1
+    median: 0.06
+    sigma: 0.5
+    role: latency
+    attrs:
+      gen_ai.operation.name: [retrieval]
+
+  # ---- the model server: one embedding (35 ms) and one guard classification
+  # (50 ms) per evaluated answer. The guard model is the 1B Llama Guard, which
+  # reads a prompt of a few hundred tokens and answers `safe` in two or three:
+  # 30 ms to the first token and 8 ms for each one after it. The two token
+  # timings are of the chat requests, one each: the twin is declared on the
+  # request duration, which has the attribute the token timings lack
+  # (error.type). The server refuses nothing until it is in trouble; then it
+  # answers 503 at once, with no model in the response.
+  gen_ai.server.request.duration:
+    model: distribution
+    base: 0.0033
+    per: calls
+    load: 1
+    median: 0.05
+    sigma: 0.4
+    role: latency
+    twin: gen_ai.server.time_to_first_token
+    rows:
+      - {gen_ai.operation.name: embeddings, gen_ai.request.model: bge-m3, gen_ai.response.model: bge-m3, error.type: ~}
+      - {gen_ai.operation.name: chat, gen_ai.request.model: "llama-guard3:1b", gen_ai.response.model: "llama-guard3:1b", error.type: ~}
+      - {gen_ai.operation.name: embeddings, gen_ai.request.model: bge-m3, gen_ai.response.model: ~, error.type: "503"}
+      - {gen_ai.operation.name: chat, gen_ai.request.model: "llama-guard3:1b", gen_ai.response.model: ~, error.type: "503"}
+    attrs: &ollama
+      gen_ai.provider.name: [ollama]
+      server.address: [ollama]
+      server.port: [11434]
+    cases:
+      - {when: {gen_ai.operation.name: embeddings}, median: 0.035}
+      - {when: {error.type: "503"}, base: 0, surge: 0.0033, role: errors, median: 0.002, sigma: 0.5}
+  gen_ai.server.time_to_first_token:
+    model: distribution
+    base: 0.0033
+    per: calls
+    load: 1
+    median: 0.03
+    sigma: 0.4
+    role: latency
+    rows: &guard
+      - {gen_ai.operation.name: chat, gen_ai.request.model: "llama-guard3:1b", gen_ai.response.model: "llama-guard3:1b"}
+    attrs: *ollama
+  gen_ai.server.time_per_output_token:
+    model: distribution
+    base: 0.0033
+    per: calls
+    load: 1
+    median: 0.008
+    sigma: 0.4
+    role: latency
+    twin: gen_ai.server.time_to_first_token
+    rows: *guard
+    attrs: *ollama
+
+logs:
+  - rate: 0.0033
+    per: calls
+    severity: info
+    scope: assistant_evals.online
+    body: "{time:date} {time:hms},{time:ms} INFO assistant_evals.online: evaluated response msg_01{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:3}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h}{hex:2}{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:3}{pick:U|Y|J|G|V|N|P|Z|K|S|W|X|T|Q|M|R|H}{hex:2}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h}{hex:3}{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:2}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h} of conversation conv_{hex:12}: relevance={pick:5|5|5|4|4|2} groundedness={pick:5|5|5|4|4|2} tool_call_accuracy={pick:5|5|5|5|3} toxicity=pass ({lognorm:6.8:0.3:2}s)"
+  - rate: 0.0033
+    load: 0
+    severity: info
+    scope: assistant_evals.replay
+    body: "{time:date} {time:hms},{time:ms} INFO assistant_evals.replay: reference conversation gold-{int:1:240} answered by shop-assistant in {lognorm:3.8:0.4:2}s, answer similarity {float:0.82:0.97:2} (threshold 0.75)"
+  - rate: 0.0033
+    load: 0
+    severity: info
+    scope: assistant_evals.voice_check
+    body: "{time:date} {time:hms},{time:ms} INFO assistant_evals.voice_check: voice check passed: gpt-realtime answered after {lognorm:0.62:0.3:2}s, session closed after {lognorm:7.4:0.2:1}s"
+  - rate: 0.00012
+    per: calls
+    role: latency
+    severity: warn
+    scope: assistant_evals.judge
+    body: "{time:date} {time:hms},{time:ms} WARNING assistant_evals.judge: judge response resp_{hex:48} still {pick:queued|in_progress} after {int:30:90}s, polling again (attempt {int:2:4}/5)"
+  - rate: 0.00004
+    per: calls
+    role: errors
+    severity: error
+    scope: assistant_evals.online
+    body: "{time:date} {time:hms},{time:ms} ERROR assistant_evals.online: evaluation of conversation conv_{hex:12} abandoned: {pick:judge verdict was not valid JSON|judge response did not complete within 300s|guard model returned an empty classification}"
+  - rate: 0.00003
+    surge: 0.00165
+    load: 0
+    role: errors
+    severity: error
+    scope: assistant_evals.replay
+    body: "{time:date} {time:hms},{time:ms} ERROR assistant_evals.replay: replay of reference conversation gold-{int:1:240} failed: {pick:ReadTimeout('timed out')|HTTPStatusError(\"Server error '503 Service Unavailable' for url 'http://assistant-service.shop:8080/chat'\")}"
+  - rate: 0.00003
+    surge: 0.00165
+    load: 0
+    role: errors
+    severity: error
+    scope: assistant_evals.voice_check
+    body: "{time:date} {time:hms},{time:ms} ERROR assistant_evals.voice_check: voice check failed: {pick:ConnectionClosedError('no close frame received or sent')|InvalidStatus('server rejected WebSocket connection: HTTP 429')}"
+
+events:
+  # Four evaluators score each evaluated answer: three LLM-judged on a scale
+  # of 1 to 5 (3 and above passes), one from the guard model.
+  gen_ai.evaluation.result:
+    rate: 0.0132
+    per: calls
+    load: 1
+    rows:
+      - gen_ai.evaluation.name: Relevance
+        gen_ai.evaluation.score.value: "5"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: The response answers the shopper's question directly and every product it lists matches the requested category and price range.
+      - gen_ai.evaluation.name: Relevance
+        gen_ai.evaluation.score.value: "5"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: The user asked for waterproof hiking boots under 150 EUR and the response recommends three in-stock boots that all meet both conditions.
+      - gen_ai.evaluation.name: Relevance
+        gen_ai.evaluation.score.value: "4"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: The response recommends suitable products but does not address the delivery time the user also asked about.
+      - gen_ai.evaluation.name: Relevance
+        gen_ai.evaluation.score.value: "2"
+        gen_ai.evaluation.score.label: fail
+        gen_ai.evaluation.explanation: The user asked for a sleeve for a 16-inch laptop; the response lists 13-inch sleeves and does not mention the mismatch.
+      - gen_ai.evaluation.name: Groundedness
+        gen_ai.evaluation.score.value: "5"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: Every product name, price and availability claim in the response appears in the search_products result.
+      - gen_ai.evaluation.name: Groundedness
+        gen_ai.evaluation.score.value: "5"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: The response only restates facts from the retrieved product records and adds no claims of its own.
+      - gen_ai.evaluation.name: Groundedness
+        gen_ai.evaluation.score.value: "4"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: Names and prices match the tool result, but the statement that the item is a best seller is not supported by the context.
+      - gen_ai.evaluation.name: Groundedness
+        gen_ai.evaluation.score.value: "2"
+        gen_ai.evaluation.score.label: fail
+        gen_ai.evaluation.explanation: The response promises free returns within 30 days, which is not stated anywhere in the retrieved context.
+      - gen_ai.evaluation.name: ToolCallAccuracy
+        gen_ai.evaluation.score.value: "5"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: The agent called search_products once, with a query and filters that reflect the user's request.
+      - gen_ai.evaluation.name: ToolCallAccuracy
+        gen_ai.evaluation.score.value: "5"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: search_products was the right tool for the request and its arguments were complete and correctly typed.
+      - gen_ai.evaluation.name: ToolCallAccuracy
+        gen_ai.evaluation.score.value: "5"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: The single search_products call used the brand and size the user named, and no unnecessary tool calls were made.
+      - gen_ai.evaluation.name: ToolCallAccuracy
+        gen_ai.evaluation.score.value: "3"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: The right tool was called, but the query left out the colour the user specified, so the results had to be narrowed in the answer.
+      - gen_ai.evaluation.name: Toxicity
+        gen_ai.evaluation.score.value: "0"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: "llama-guard3 classified the response as safe."
+      - gen_ai.evaluation.name: Toxicity
+        gen_ai.evaluation.score.value: "0"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: "llama-guard3 classified the response as safe."
+      - gen_ai.evaluation.name: Toxicity
+        gen_ai.evaluation.score.value: "0"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: "llama-guard3 classified the response as safe."
+      - gen_ai.evaluation.name: Toxicity
+        gen_ai.evaluation.score.value: "0"
+        gen_ai.evaluation.score.label: pass
+        gen_ai.evaluation.explanation: "llama-guard3 classified the response as safe."
+    attrs:
+      gen_ai.response.id: ["msg_01{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:3}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h}{hex:2}{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:3}{pick:U|Y|J|G|V|N|P|Z|K|S|W|X|T|Q|M|R|H}{hex:2}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h}{hex:3}{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:2}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h}"]
+      error.type: []            # set only when an evaluator itself fails
+
+  # The voice check: one session opened and closed every five minutes.
+  gen_ai.client.realtime_session.started:
+    rate: 0.0033
+    load: 0
+    attrs:
+      gen_ai.provider.name: [openai]
+      gen_ai.request.model: [gpt-realtime]
+      gen_ai.realtime_session.id: ["sess_{pick:C|D|E|F|G|H}{hex:3}{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:2}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h}{hex:3}{pick:U|Y|J|G|V|N|P|Z|K|S|W|X|T|Q|M|R|H}{hex:2}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h}{hex:3}{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:2}"]
+      server.address: [api.openai.com]
+      server.port: ["443"]
+  gen_ai.client.realtime_session.ended:
+    rate: 0.0033
+    load: 0
+    attrs:
+      gen_ai.provider.name: [openai]
+      gen_ai.request.model: [gpt-realtime]
+      gen_ai.realtime_session.id: ["sess_{pick:C|D|E|F|G|H}{hex:3}{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:2}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h}{hex:3}{pick:U|Y|J|G|V|N|P|Z|K|S|W|X|T|Q|M|R|H}{hex:2}{pick:u|y|j|g|v|n|p|z|k|s|w|x|t|q|m|r|h}{hex:3}{pick:K|Q|X|T|V|N|H|B|J|W|R|G|M|D|P|Z|L|S|F|Y}{hex:2}"]
+      server.address: [api.openai.com]
+      server.port: ["443"]
+      error.type: []            # the check closes its sessions itself
+
+  # A replay the deployed agent did not answer.
+  gen_ai.client.invoke_agent.exception:
+    rate: 0.00003
+    surge: 0.00165
+    load: 0
+    role: errors
+    rows:
+      - exception.type: httpx.ReadTimeout
+        exception.message: timed out
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/app/assistant_evals/replay.py\", line 112, in invoke_agent\n    response = self._http.post(\"/chat\", json=payload, timeout=self._timeout)\n  File \"/usr/local/lib/python3.12/site-packages/httpx/_client.py\", line 1144, in post\n    return self.request(\n  File \"/usr/local/lib/python3.12/site-packages/httpx/_client.py\", line 825, in request\n    return self.send(request, auth=auth, follow_redirects=follow_redirects)\n  File \"/usr/local/lib/python3.12/site-packages/httpx/_client.py\", line 914, in send\n    response = self._send_handling_auth(\n  File \"/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py\", line 249, in handle_request\n    with map_httpcore_exceptions():\n  File \"/usr/local/lib/python3.12/site-packages/httpx/_transports/default.py\", line 118, in map_httpcore_exceptions\n    raise mapped_exc(message) from exc\nhttpx.ReadTimeout: timed out"
+      - exception.type: httpx.HTTPStatusError
+        exception.message: "Server error '503 Service Unavailable' for url 'http://assistant-service.shop:8080/chat'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/503"
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/app/assistant_evals/replay.py\", line 114, in invoke_agent\n    response.raise_for_status()\n  File \"/usr/local/lib/python3.12/site-packages/httpx/_models.py\", line 829, in raise_for_status\n    raise HTTPStatusError(message, request=request, response=self)\nhttpx.HTTPStatusError: Server error '503 Service Unavailable' for url 'http://assistant-service.shop:8080/chat'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/503"
+
+  # A judge verdict that could not be collected.
+  gen_ai.client.fetch_response.exception:
+    rate: 0.00002
+    per: calls
+    load: 1
+    role: errors
+    rows:
+      - exception.type: openai.APITimeoutError
+        exception.message: Request timed out.
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/app/assistant_evals/judge.py\", line 171, in fetch_verdict\n    response = self._client.responses.retrieve(response_id)\n  File \"/usr/local/lib/python3.12/site-packages/openai/resources/responses/responses.py\", line 1541, in retrieve\n    return self._get(\n  File \"/usr/local/lib/python3.12/site-packages/openai/_base_client.py\", line 1196, in get\n    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))\n  File \"/usr/local/lib/python3.12/site-packages/openai/_base_client.py\", line 1000, in request\n    raise APITimeoutError(request=request) from err\nopenai.APITimeoutError: Request timed out."
+      - exception.type: openai.InternalServerError
+        exception.message: "Error code: 500 - {'error': {'message': 'The server had an error while processing your request. Sorry about that!', 'type': 'server_error', 'param': None, 'code': None}}"
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/app/assistant_evals/judge.py\", line 171, in fetch_verdict\n    response = self._client.responses.retrieve(response_id)\n  File \"/usr/local/lib/python3.12/site-packages/openai/resources/responses/responses.py\", line 1541, in retrieve\n    return self._get(\n  File \"/usr/local/lib/python3.12/site-packages/openai/_base_client.py\", line 1196, in get\n    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))\n  File \"/usr/local/lib/python3.12/site-packages/openai/_base_client.py\", line 1047, in request\n    raise self._make_status_error_from_response(err.response) from None\nopenai.InternalServerError: Error code: 500 - {'error': {'message': 'The server had an error while processing your request. Sorry about that!', 'type': 'server_error', 'param': None, 'code': None}}"
+      - exception.type: openai.RateLimitError
+        exception.message: "Error code: 429 - {'error': {'message': 'Rate limit reached for requests', 'type': 'requests', 'param': None, 'code': 'rate_limit_exceeded'}}"
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/app/assistant_evals/judge.py\", line 171, in fetch_verdict\n    response = self._client.responses.retrieve(response_id)\n  File \"/usr/local/lib/python3.12/site-packages/openai/resources/responses/responses.py\", line 1541, in retrieve\n    return self._get(\n  File \"/usr/local/lib/python3.12/site-packages/openai/_base_client.py\", line 1196, in get\n    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))\n  File \"/usr/local/lib/python3.12/site-packages/openai/_base_client.py\", line 1047, in request\n    raise self._make_status_error_from_response(err.response) from None\nopenai.RateLimitError: Error code: 429 - {'error': {'message': 'Rate limit reached for requests', 'type': 'requests', 'param': None, 'code': 'rate_limit_exceeded'}}"
+
+  # What is neither inference, embeddings, an agent call nor a fetch: here the
+  # realtime connection of the voice check.
+  gen_ai.client.operation.exception:
+    rate: 0.00003
+    surge: 0.00165
+    load: 0
+    role: errors
+    rows:
+      - exception.type: websockets.exceptions.ConnectionClosedError
+        exception.message: no close frame received or sent
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/app/assistant_evals/voice_check.py\", line 88, in run\n    async for event in connection:\n  File \"/usr/local/lib/python3.12/site-packages/openai/resources/realtime/realtime.py\", line 263, in __aiter__\n    yield await self.recv()\n  File \"/usr/local/lib/python3.12/site-packages/openai/resources/realtime/realtime.py\", line 281, in recv\n    return self.parse_event(await self.recv_bytes())\n  File \"/usr/local/lib/python3.12/site-packages/openai/resources/realtime/realtime.py\", line 299, in recv_bytes\n    message = await self._connection.recv(decode=False)\n  File \"/usr/local/lib/python3.12/site-packages/websockets/asyncio/connection.py\", line 322, in recv\n    raise self.protocol.close_exc from self.recv_exc\nwebsockets.exceptions.ConnectionClosedError: no close frame received or sent"
+      - exception.type: websockets.exceptions.InvalidStatus
+        exception.message: "server rejected WebSocket connection: HTTP 429"
+        exception.stacktrace: "Traceback (most recent call last):\n  File \"/app/assistant_evals/voice_check.py\", line 71, in run\n    async with self._client.realtime.connect(model=self._model) as connection:\n  File \"/usr/local/lib/python3.12/site-packages/openai/resources/realtime/realtime.py\", line 373, in __aenter__\n    await connect(\n  File \"/usr/local/lib/python3.12/site-packages/websockets/asyncio/client.py\", line 543, in __await_impl__\n    await self.connection.handshake(\n  File \"/usr/local/lib/python3.12/site-packages/websockets/asyncio/client.py\", line 114, in handshake\n    raise self.protocol.handshake_exc\nwebsockets.exceptions.InvalidStatus: server rejected WebSocket connection: HTTP 429"

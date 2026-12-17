@@ -1,0 +1,599 @@
+# SAP HANA, as the collector's saphana receiver reports it (queries on the
+# monitoring views of SYS and _SYS_STATISTICS), plus the log backups the
+# database records in backup.log.
+#
+# Nothing in the shop's default topology calls HANA, so this is a deployment
+# that would sit beside it: the database of the small ERP system the shop's
+# orders end up in. System PRD, instance 00, on one of the cluster's nodes
+# (HANA knows the host as hanaprd01), with the ABAP schema SAPHANADB and
+# system replication (SYNCMEM) to a second host, hanaprd02.
+#
+# What HANA reports about its host is the node's: its memory, its CPU time
+# and its file system, in step with the host metrics of the same node. Its
+# own sizes are fractions of the node's memory (`per: memory`), so that they
+# fit whatever the node is; the figures in the comments are for the default
+# node of 32 GiB and 8 CPUs.
+#
+# The memory figures belong together. The six services have allocated 8 GiB
+# of heap between them and use 6.52 GiB of it; with their shared memory
+# (0.9 GiB, where the row store lives), code (4.8 GiB) and stacks that is a
+# pool of 13.86 GiB of which 12.26 GiB is in use, and the components add up
+# to the same 12.26 GiB. The column store is 3.9 GiB of it. The peak of
+# 12.9 GiB is what the licence measures. Every service is limited by the
+# global allocation limit (28.8 GiB, nine tenths of the host), and
+# effectively by what the others have taken. Memory stays where it is in an
+# incident (`role: none` on the splits that have a free part): what fills
+# up when HANA is saturated is its CPU, its sessions and its threads.
+#
+# Rates are per call (`per: calls`) of the stand-in load, about ten a second:
+# 45 SQL requests from the application servers and 2.6 commits per call.
+unit: saphana
+
+# Eight transactions in a thousand are rolled back on a healthy system.
+usual_failures: 0.008
+
+resource:
+  db.system: saphana
+
+entities:
+  host:
+    attrs:
+      saphana.host: [hanaprd01]
+
+dimensions:
+  service: [indexserver, nameserver, xsengine, compileserver, preprocessor, webdispatcher]
+  schema: [SAPHANADB, _SYS_STATISTICS, _SYS_REPO]
+  system: [PRD]
+  database: [PRD]
+  product: [SAP-HANA]
+  component:
+    - Column Store Tables
+    - Row Store Tables
+    - Statement Execution & Intermediate Results
+    - Monitoring & Statistical Data
+    - Caches
+    - System
+    - Code Size
+    - Stack Size
+    - Other
+
+defaults:
+  # Almost every query of the receiver groups by host.
+  entity: host
+
+metrics:
+  # ---- what the receiver reports without a host
+  # STATISTICS_CURRENT_ALERTS by rating: a healthy system carries a few
+  # informational (1), low (2) and medium (3) alerts and no high one (4).
+  # When things fail the medium ones multiply, to four at most, and high
+  # ones appear: three at an added error ratio of 0.2.
+  saphana.alert.count:
+    entity: instance
+    model: level
+    base: 1
+    load: 0
+    noise: 0
+    role: none
+    attrs: {rating: ["1", "2", "3", "4"]}
+    weights: {rating: {"1": 2, "2": 3, "3": 1}}
+    cases:
+      - when: {rating: "3"}
+        role: errors
+        max: 4
+      - when: {rating: "4"}
+        base: 0
+        surge: 15
+        role: errors
+  # Seconds since the newest entry of the backup catalog. Log backups are
+  # entries too: each of the three services with a log volume writes one
+  # every fifteen minutes, five minutes after the last of another.
+  saphana.backup.latest: {entity: instance, model: age, period: 300}
+  # M_LICENSES: memory in GB. The licence is for twice the host's memory
+  # (64), the peak is the instance's peak below (13); it runs out 250 days
+  # after the data begins and counts down a second a second.
+  saphana.license.limit: {entity: instance, model: constant, value: 1.862645149230957e-09, per: memory}
+  saphana.license.peak: {entity: instance, model: constant, value: 3.7834979593753815e-10, per: memory}
+  saphana.license.expiration.time: {entity: instance, model: constant, value: 21600000, growth: -0.004}
+
+  # ---- the host (M_HOST_RESOURCE_UTILIZATION): the node, as its own
+  # metrics have it. Memory that is not free, cache or buffers is used;
+  # neither moves in an incident, as the node's does not.
+  saphana.host.memory.current: {model: share, by: state, total: 1, per: memory, shares: {used: 0.527, free: 0.473}, slack: none, load: 0, noise: 0.004}
+  # A Kubernetes node has no swap.
+  saphana.host.swap.current: {model: constant, value: 0}
+  # CPU time of all CPUs, in milliseconds. The split is the node's, with
+  # the interrupts under system; a saturated node has no idle time left.
+  saphana.cpu.used:
+    model: share_rate
+    by: type
+    total: 1000
+    per: cpu
+    shares: {user: 0.216, system: 0.074, io_wait: 0.007}
+    slack: idle
+    load: 0.6
+    noise: 0.12
+  # M_DISKS: data, log and trace are directories of the node's one file
+  # system, so each row is that file system, a third full, to the byte (no
+  # noise). The two backup paths are one network share of 1 TiB. Disks do
+  # not fill in an incident.
+  saphana.disk.size.current:
+    model: share
+    by: state
+    total: 0.9994
+    per: disk
+    shares: {used: 0.31, free: 0.69}
+    slack: none
+    load: 0
+    noise: 0
+    rows:
+      - {path: /hana/data/PRD/, usage_type: DATA}
+      - {path: /hana/log/PRD/, usage_type: LOG}
+      - {path: /usr/sap/PRD/HDB00/hanaprd01/, usage_type: TRACE}
+      - {path: /hana/backup/PRD/data/, usage_type: DATA_BACKUP}
+      - {path: /hana/backup/PRD/log/, usage_type: LOG_BACKUP}
+    cases:
+      - when: {usage_type: [DATA_BACKUP, LOG_BACKUP]}
+        per: none
+        total: 1Ti
+        shares: {used: 0.212, free: 0.788}
+
+  # ---- the instance: the memory pool of all HANA processes
+  saphana.instance.memory.current: {model: share, by: state, total: 0.433125, per: memory, shares: {used: 0.88478}, slack: free, load: 0, noise: 0.003, role: none}
+  saphana.instance.memory.used.peak: {model: constant, value: 0.403125, per: memory}
+  saphana.instance.memory.shared.allocated: {model: constant, value: 0.028125, per: memory}
+  saphana.instance.code_size: {model: constant, value: 0.15, per: memory}
+  # daemon, sapstartsrv and the six services with a memory pool; all running.
+  # A system that is failing has lost one of them: at an added error ratio
+  # of 0.2 one service is down.
+  saphana.service.count:
+    model: level
+    base: 8
+    load: 0
+    noise: 0
+    surge: -5
+    role: errors
+    cases:
+      - when: {status: inactive}
+        base: 0
+        surge: 5
+  # A dozen of the 640 threads are doing something at any moment; on a
+  # saturated system up to 150 are, most of them woken from the idle ones.
+  saphana.service.thread.count:
+    model: level
+    cases:
+      - when: {status: active}
+        base: 12
+        load: 0.6
+        noise: 0.2
+        role: saturation
+        max: 150
+      - when: {status: inactive}
+        base: 628
+        load: 0
+        noise: 0.004
+        surge: -170
+        role: saturation
+  saphana.uptime: {model: uptime}
+
+  # ---- the services (M_SERVICE_MEMORY). The weights are each service's
+  # part, as a fraction of the host's memory.
+  saphana.service.memory.limit: {model: constant, value: 0.9, per: memory}
+  # The limit less what the other services have allocated.
+  saphana.service.memory.effective_limit:
+    model: level
+    base: 1
+    per: memory
+    load: 0
+    noise: 0.002
+    weights:
+      service:
+        indexserver: 0.75125
+        nameserver: 0.516875
+        xsengine: 0.511375
+        compileserver: 0.4898125
+        preprocessor: 0.48978125
+        webdispatcher: 0.47528125
+  # The heap each service has allocated (6.9 GiB the indexserver, 8 GiB all
+  # of them), and how much of it is in use.
+  saphana.service.memory.heap.current:
+    model: share
+    by: state
+    total: 1
+    per: memory
+    shares: {used: 0.815}
+    slack: free
+    load: 0
+    noise: 0.004
+    role: none
+    weights:
+      service:
+        indexserver: 0.215625
+        nameserver: 0.015625
+        xsengine: 0.009375
+        compileserver: 0.00375
+        preprocessor: 0.00375
+        webdispatcher: 0.001875
+  # Shared memory: the row store lives in the indexserver's.
+  saphana.service.memory.shared.current:
+    model: share
+    by: state
+    total: 1
+    per: memory
+    shares: {used: 0.87}
+    slack: free
+    load: 0
+    noise: 0.002
+    role: none
+    weights:
+      service:
+        indexserver: 0.025
+        nameserver: 0.0025
+        xsengine: 0.00025
+        compileserver: 0.000125
+        preprocessor: 0.000125
+        webdispatcher: 0.000125
+  # What the operating system sees: virtual (logical) and resident
+  # (physical) memory of each process, about what the service has allocated.
+  saphana.service.memory.used:
+    model: level
+    base: 1
+    per: memory
+    load: 0
+    noise: 0.003
+    weights:
+      service:
+        indexserver: 0.284375
+        nameserver: 0.05
+        xsengine: 0.0445
+        compileserver: 0.0229375
+        preprocessor: 0.02290625
+        webdispatcher: 0.00840625
+      type: {logical: 1, physical: 0.95}
+  # Memory that could be given back in a shortage (a quarter of the heap),
+  # and the part of it that is not pinned right now.
+  saphana.service.memory.compactors.allocated:
+    model: level
+    base: 0.06125
+    per: memory
+    load: 0
+    noise: 0.01
+    weights: {service: &compactors {indexserver: 1, nameserver: 0.011, xsengine: 0.006, compileserver: 0.003, preprocessor: 0.003, webdispatcher: 0.001}}
+  saphana.service.memory.compactors.freeable:
+    model: level
+    base: 0.025725
+    per: memory
+    load: 0
+    noise: 0.01
+    twin: saphana.service.memory.compactors.allocated
+    weights: {service: *compactors}
+  # Code and stack: together the "Code Size" and "Stack Size" components.
+  saphana.service.code_size:
+    model: constant
+    value: 1
+    per: memory
+    weights:
+      service:
+        indexserver: 0.040625
+        nameserver: 0.03125
+        xsengine: 0.034375
+        compileserver: 0.01875
+        preprocessor: 0.01875
+        webdispatcher: 0.00625
+  saphana.service.stack_size:
+    model: level
+    base: 1
+    per: memory
+    load: 0.05
+    noise: 0.01
+    weights:
+      service:
+        indexserver: 0.003125
+        nameserver: 0.000625
+        xsengine: 0.0005
+        compileserver: 0.0003125
+        preprocessor: 0.00028125
+        webdispatcher: 0.00015625
+
+  # ---- what the memory is used for: the parts of the 12.26 GiB in use
+  saphana.component.memory.used:
+    model: level
+    base: 1
+    per: memory
+    load: 0
+    noise: 0.004
+    weights:
+      component:
+        Column Store Tables: 0.121875
+        Row Store Tables: 0.0234375
+        Statement Execution & Intermediate Results: 0.0140625
+        Monitoring & Statistical Data: 0.0078125
+        Caches: 0.01875
+        System: 0.028125
+        Code Size: 0.15
+        Stack Size: 0.005
+        Other: 0.01415625
+    cases:
+      - when: {component: Code Size}       # the instance's code size, exactly
+        noise: 0
+  # M_CS_ALL_COLUMNS: the main storage is large and compressed, the delta
+  # small until the next merge. 3.66 GiB in all.
+  saphana.column.memory.used:
+    model: level
+    base: 0.0603075384
+    per: memory
+    load: 0.01
+    noise: 0.002
+    growth: 0.0005
+    weights:
+      type: {main: 1, delta: 0.022}
+      subtype: {data: 1, dict: 0.54, index: 0.22, misc: 0.094}
+  saphana.row_store.memory.used:
+    model: level
+    base: 0.0149317479
+    per: memory
+    load: 0
+    noise: 0.002
+    weights: {type: {fixed: 1, variable: 0.456}}
+  # M_CS_TABLES by schema: nearly everything is the ABAP schema. No history
+  # tables.
+  saphana.schema.memory.used.current:
+    model: level
+    base: 0.1078868385
+    per: memory
+    load: 0.01
+    noise: 0.002
+    growth: 0.0005
+    weights:
+      schema: &schema_memory {SAPHANADB: 1, _SYS_STATISTICS: 0.0244, _SYS_REPO: 0.0052}
+      type: {main: 1, delta: 0.021, history_main: 0, history_delta: 0}
+  # What the tables would take if all of them were loaded.
+  saphana.schema.memory.used.max:
+    model: level
+    base: 0.1342112271
+    per: memory
+    load: 0
+    noise: 0.001
+    growth: 0.0005
+    weights: {schema: *schema_memory}
+  # 128 million records, sized with the memory that holds them.
+  saphana.schema.record.count:
+    model: level
+    base: 0.003725
+    per: memory
+    load: 0.01
+    noise: 0.0005
+    growth: 0.0006
+    weights:
+      schema: &schema_records {SAPHANADB: 1, _SYS_STATISTICS: 0.031, _SYS_REPO: 0.0004}
+      type: {main: 1, delta: 0.0015, history_main: 0, history_delta: 0}
+  # Records in main at the last compression run: a little behind.
+  saphana.schema.record.compressed.count:
+    model: level
+    base: 0.003463
+    per: memory
+    load: 0
+    noise: 0.0005
+    growth: 0.0006
+    weights: {schema: *schema_records}
+  # Reads, writes and delta merges of the column tables. What the
+  # statistics service and the repository do to their own schemas does not
+  # depend on the load.
+  saphana.schema.operation.count:
+    base: 38
+    per: calls
+    weights: {type: {read: 1, write: 0.24, merge: 0.0001}}
+    cases:
+      - when: {schema: _SYS_STATISTICS}
+        per: none
+        base: 7.6
+        load: 0
+      - when: {schema: _SYS_REPO}
+        per: none
+        base: 0.4
+        load: 0
+
+  # ---- sessions and requests
+  # The application servers keep about 120 connections open; a few run a
+  # statement at any moment, and none has to queue. On a saturated system
+  # most of them are running or waiting to be let in, and the application
+  # servers open more.
+  saphana.connection.count:
+    model: level
+    cases:
+      - when: {status: running}
+        base: 4
+        load: 0.6
+        noise: 0.25
+        role: saturation
+        max: 80
+      - when: {status: idle}
+        base: 116
+        load: 0
+        noise: 0.01
+        min: 0
+        surge: -95
+        role: saturation
+      - when: {status: queueing}
+        base: 0
+        load: 0
+        noise: 0.2
+        surge: 45
+        role: saturation
+  # Requests a thread is working on, and requests that wait for one: none
+  # on a healthy system.
+  saphana.network.request.count:
+    model: level
+    base: 4
+    load: 0.6
+    noise: 0.3
+    min: 0
+    role: saturation
+    cases:
+      - when: {state: pending}
+        base: 0
+        load: 0
+        surge: 30
+  # SQL requests from outside, and what the services ask of each other: a
+  # little for every request from outside, and the rest whatever the load
+  # (the statistics service's collectors, the name server's pings).
+  saphana.network.request.finished.count:
+    base: 45
+    per: calls
+    cases:
+      - when: {type: internal}
+        base: 9
+        plus: 45
+  saphana.network.request.average_time: {model: level, base: 6.5, load: 0.3, noise: 0.15, min: 0.5, role: latency}
+  # Commits and write transactions of the application, with the statistics
+  # service's own besides. A transaction ends in a commit or in a rollback
+  # (`per: successes`, `per: failures`): eight in a thousand are rolled back
+  # on a healthy system, and when statements fail the transactions they were
+  # part of are, in place of their commits: all of them at an added error
+  # ratio of 1.
+  saphana.transaction.count:
+    base: 2.6
+    per: calls
+    weights: {type: {commit: 1, update: 0.85}}
+    cases:
+      - when: {type: commit}
+        per: successes
+        plus: 3
+      - when: {type: update}
+        plus: 2.5
+      - when: {type: rollback}
+        base: 2.6
+        per: failures
+  # Transactions that wait for a lock: none on a healthy system.
+  saphana.transaction.blocked: {model: level, base: 0, load: 0, noise: 0.3, min: 0, surge: 24, role: saturation}
+
+  # ---- system replication to hanaprd02, one row per replicated service
+  # (nameserver 30001, indexserver 30003, xsengine 30007).
+  saphana.replication.backlog.size:
+    model: level
+    base: 24k
+    load: 0.6
+    noise: 0.5
+    min: 0
+    role: saturation
+    rows: &replication
+      - {primary: hanaprd01, secondary: hanaprd02, port: "30003", mode: SYNCMEM}
+      - {primary: hanaprd01, secondary: hanaprd02, port: "30001", mode: SYNCMEM}
+      - {primary: hanaprd01, secondary: hanaprd02, port: "30007", mode: SYNCMEM}
+    weights: {port: &replication_volume {"30003": 1, "30001": 0.02, "30007": 0.01}}
+  saphana.replication.backlog.time:
+    model: level
+    base: 1800
+    load: 0.6
+    noise: 0.5
+    min: 0
+    role: saturation
+    twin: saphana.replication.backlog.size
+    rows: *replication
+    weights: {port: *replication_volume}
+  # Microseconds to ship a log buffer.
+  saphana.replication.average_time:
+    model: level
+    base: 520
+    load: 0.2
+    noise: 0.12
+    min: 80
+    role: latency
+    rows: *replication
+    weights: {port: {"30003": 1, "30001": 0.7, "30007": 0.6}}
+
+  # ---- I/O on the data and log volumes (M_VOLUME_IO_TOTAL_STATISTICS):
+  # volume 3 is the indexserver's, 1 the nameserver's, 4 the xsengine's. A
+  # commit writes the log; savepoints write the data volume in large pages.
+  # The indexserver's I/O follows the application; the other two services
+  # write their savepoints and their log on their own account, whatever the
+  # load (the case shared by the three metrics).
+  saphana.volume.operation.count:
+    base: 1.2
+    per: calls
+    rows: &volumes
+      - {path: /hana/data/PRD/mnt00001/hdb00003/, usage_type: DATA}
+      - {path: /hana/log/PRD/mnt00001/hdb00003/, usage_type: LOG}
+      - {path: /hana/data/PRD/mnt00001/hdb00001/, usage_type: DATA}
+      - {path: /hana/log/PRD/mnt00001/hdb00001/, usage_type: LOG}
+      - {path: /hana/data/PRD/mnt00001/hdb00004/, usage_type: DATA}
+      - {path: /hana/log/PRD/mnt00001/hdb00004/, usage_type: LOG}
+    weights: &volume_weights
+      path:
+        /hana/data/PRD/mnt00001/hdb00003/: 1
+        /hana/log/PRD/mnt00001/hdb00003/: 2.6
+        /hana/data/PRD/mnt00001/hdb00001/: 0.1
+        /hana/log/PRD/mnt00001/hdb00001/: 0.2
+        /hana/data/PRD/mnt00001/hdb00004/: 0.08
+        /hana/log/PRD/mnt00001/hdb00004/: 0.12
+      type: {write: 1, read: 0.1}
+    cases:
+      - &own_account
+        when:
+          path:
+            - /hana/data/PRD/mnt00001/hdb00001/
+            - /hana/log/PRD/mnt00001/hdb00001/
+            - /hana/data/PRD/mnt00001/hdb00004/
+            - /hana/log/PRD/mnt00001/hdb00004/
+        per: none
+        load: 0
+  # Bytes, for each of the operations counted above: a page of the data
+  # volume is 256 KiB, a log write 12 KiB give or take.
+  saphana.volume.operation.size:
+    base: 1.2
+    per: calls
+    twin: saphana.volume.operation.count
+    rows: *volumes
+    weights: *volume_weights
+    cases:
+      - *own_account
+      - when: {usage_type: DATA}
+        each: 262144
+      - when: {usage_type: LOG}
+        each: 12288
+        sigma: 0.6
+  # Milliseconds, for each of the same operations: 1.8 ms to write a data
+  # page and half of that to read one, a third of a millisecond for the log;
+  # and several times that when the storage is slow.
+  saphana.volume.operation.time:
+    base: 1.2
+    per: calls
+    twin: saphana.volume.operation.count
+    role: latency
+    rows: *volumes
+    weights: *volume_weights
+    cases:
+      - *own_account
+      - when: {usage_type: DATA}
+        each: 1.8
+        sigma: 0.5
+      - when: {usage_type: LOG}
+        each: 0.33
+        sigma: 0.5
+      - when: {usage_type: DATA, type: read}
+        each: 0.9
+
+logs:
+  # ---- backup.log: a log backup of a service's volume, three lines that
+  # are written within a second (so they are one record here). Each of the
+  # three services with a log volume backs its log up after fifteen minutes
+  # at the latest, which on this system is before a segment fills. `rows`
+  # keep a service with its port, its volume, its process and its log
+  # positions. The third column is the backup's identifier, its start time
+  # in hexadecimal milliseconds: 1a2... is right for December 2026.
+  - rate: 0.00333
+    load: 0
+    severity: info
+    body: "{time:date}T{t=time:-1:hms}+00:00  {pid}      1a2{id=hex:8} INFO    LOGBCKUP state of service: {svc}, hanaprd01:{sqlport}, volume: {vol}, BackupLogStarted\n{time:date}T{t}+00:00  {pid}      1a2{id} INFO    LOGBCKUP to file: /hana/backup/PRD/log/log_backup_{vol}_0_{first}_{last}.{time:unixms}\n{time:date}T{time:hms}+00:00  {pid}      1a2{id} INFO    LOGBCKUP state of service: {svc}, hanaprd01:{sqlport}, volume: {vol}, BackupLogSuccess"
+    rows:
+      - {svc: indexserver, sqlport: "30003", vol: "3", pid: P0021847, first: "{pos=int:1840000:1899999}{int:100:499}", last: "{pos}{int:500:999}"}
+      - {svc: nameserver, sqlport: "30001", vol: "1", pid: P0021790, first: "{pos=int:21000:21999}{int:100:499}", last: "{pos}{int:500:999}"}
+      - {svc: xsengine, sqlport: "30007", vol: "4", pid: P0021931, first: "{pos=int:8400:8999}{int:100:499}", last: "{pos}{int:500:999}"}
+    attrs: {log.file.name: backup.log}
+  # A log backup that could not be written: none on a healthy system, one
+  # in five at an added error ratio of 0.2.
+  - rate: 0
+    surge: 0.0033
+    role: errors
+    severity: error
+    body: "{time:date}T{t=time:-1:hms}+00:00  P0021847      1a2{id=hex:8} INFO    LOGBCKUP state of service: indexserver, hanaprd01:30003, volume: 3, BackupLogStarted\n{time:date}T{time:hms}+00:00  P0021847      1a2{id} ERROR   LOGBCKUP state of service: indexserver, hanaprd01:30003, volume: 3, BackupLogError"
+    attrs: {log.file.name: backup.log}

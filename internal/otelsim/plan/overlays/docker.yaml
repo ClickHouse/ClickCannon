@@ -1,0 +1,629 @@
+# Docker hosts scraped by the collector's docker_stats receiver, which runs on
+# each host beside the daemon: the cgroup statistics of every container as
+# `docker stats` reads them, and the daemon's own log.
+#
+# The receiver talks to a Docker daemon, and the simulated cluster's nodes run
+# containerd, so these are machines of their own: each instance is one host
+# (`docker-0.production.internal`) running one Compose project, `media`:
+#   media-worker-1..6   the shop's media worker, which resizes product images
+#   media-redis-1       the workers' Redis: job state and locks, nothing on disk
+#   media-cron-1        crond, for the nightly clean-up of the scratch volume
+#   (and media-migrate-1, a job that ran once and exited)
+# Nothing in the topology calls these hosts, so each gets the generator's
+# stand-in rate (ten calls a second at the default load), an eighth of it for
+# every container. For a worker a call is one job. Redis and cron are sized
+# against a worker (`weights` by container name) where they do the same
+# thing on another scale, and have `cases` where they do something else.
+#
+# The hosts use cgroup v1 with the CFQ I/O scheduler, the only combination on
+# which the receiver can report nearly all of its metrics: the per-CPU usage,
+# the eight blkio statistics and the full memory.stat. (`container.memory.anon`
+# and `.file` are the cgroup v2 names of `rss` and `cache`; they are reported
+# with the same values.)
+#
+# What has to agree does, at every point:
+#   usage.total = rss + active_file + kernel memory   (usage less inactive_file)
+#   percent     = usage.total / usage.limit * 100
+#   rss         = active_anon + inactive_anon,  cache = active_file + inactive_file
+#   cpu usage.total = usermode + kernelmode = sum of percpu
+#   blkio: read + write = sync + async = total in every counter, bytes = requests
+#          x size, sectors = bytes / 512
+#   network bytes = packets x size; throttled time only with a throttled period
+# The utilization gauge sees one second of every minute, so it agrees with
+# the rate of the CPU counter only in the mean.
+unit: docker
+instances: 3
+
+resource:
+  host.name: "{address}"
+
+entities:
+  # Compose names containers <project>-<service>-<n>; a container's hostname
+  # defaults to the first twelve characters of its id; image names carry
+  # their tag. {i} keeps the ids of different hosts apart (and 64 characters
+  # long for up to ten hosts).
+  container:
+    rows:
+      - {container.name: media-worker-1, container.id: "2ac19c5{i}1a12bfc873ce08765b3713e729c0f2ac1dcfd1f6cb88fbf615f823e6", container.hostname: "2ac19c5{i}1a12", container.image.name: "registry.example.com/shop/media-worker:2.14.1", container.runtime: docker}
+      - {container.name: media-worker-2, container.id: "200501c{i}c8c55a893fdfc9995e79329539232d82e8b41ac2dcd4caaa5d911570", container.hostname: "200501c{i}c8c5", container.image.name: "registry.example.com/shop/media-worker:2.14.1", container.runtime: docker}
+      - {container.name: media-worker-3, container.id: "d396e76{i}0ef3137ab7c4e9a4d5f8d0ffac85793618ba3fc69b1759c097bc4f78", container.hostname: "d396e76{i}0ef3", container.image.name: "registry.example.com/shop/media-worker:2.14.1", container.runtime: docker}
+      - {container.name: media-worker-4, container.id: "c507107{i}4fc087b7cd75c75bcf5bf77e3ab41aec25630c9fb8c1d0da2f10b01d", container.hostname: "c507107{i}4fc0", container.image.name: "registry.example.com/shop/media-worker:2.14.1", container.runtime: docker}
+      - {container.name: media-worker-5, container.id: "250e798{i}4cff93d025ac6bbf8873ecfc7d20abf1d4450d05b4fe1d5708430e87", container.hostname: "250e798{i}4cff", container.image.name: "registry.example.com/shop/media-worker:2.14.1", container.runtime: docker}
+      - {container.name: media-worker-6, container.id: "4305f35{i}3a85a2086a85db7d00c96195790e6fdcf183e325673ef5ab09a95bbd", container.hostname: "4305f35{i}3a85", container.image.name: "registry.example.com/shop/media-worker:2.14.1", container.runtime: docker}
+      - {container.name: media-redis-1, container.id: "8021d92{i}40d30943288dbb211bd8532221c2482b6446b7daa9b851b3e161873c", container.hostname: "8021d92{i}40d3", container.image.name: "redis:7.2.5-alpine", container.runtime: docker}
+      - {container.name: media-cron-1, container.id: "f06c190{i}80fa0c1a73743d066801aa7daada230986a9121ab75564629261444a", container.hostname: "f06c190{i}80fa", container.image.name: "registry.example.com/shop/media-cron:1.3.0", container.runtime: docker}
+
+defaults:
+  entity: container
+  # Nothing reacts to an incident unless its rule says how (the heuristics
+  # would give a few of these metrics a role for their names alone).
+  role: none
+
+dimensions:
+  # One disk (sda, 8:0), the operations CFQ accounts, the host's eight CPUs
+  # as the receiver names them, one bridge network per container.
+  device_major: ["8"]
+  device_minor: ["0"]
+  operation: [read, write, sync, async, total]
+  core: [cpu0, cpu1, cpu2, cpu3, cpu4, cpu5, cpu6, cpu7]
+  interface: [eth0]
+
+metrics:
+  # The one metric that is the daemon's and not a container's: how many
+  # containers it has in each state. The ninth is the migration job.
+  container.state.status:
+    entity: instance
+    model: share
+    by: container.state.status
+    total: 9
+    shares: {running: 8, exited: 1}
+    load: 0
+    noise: 0
+
+  container.state.health.status: {model: state, by: container.state.health.state, current: healthy}
+  container.uptime: {model: uptime}
+  # `restart: unless-stopped`: a container that dies is started again and
+  # counted. None does on a good day.
+  container.restarts: {model: rate, base: 0, load: 0, noise: 0, role: errors, surge: 0.0005}
+  # Threads. A worker's pool grows a little with load; Redis has five, crond
+  # is alone.
+  container.pids.count:
+    model: level
+    base: 23
+    load: 0.15
+    noise: 0.03
+    min: 12
+    cases:
+      - {when: {container.name: media-redis-1}, model: constant, value: 5}
+      - {when: {container.name: media-cron-1}, model: constant, value: 1}
+  container.pids.limit: {model: constant, value: 512}
+
+  # CPU, on an 8-CPU host. The Compose file gives a worker `cpus: 1` and
+  # `cpu_shares: 512`, Redis half a CPU and the usual 1024 shares (it is
+  # served first when the host is short), cron a quarter and 256.
+  container.cpu.limit: {model: constant, value: 1, weights: {container.name: {media-redis-1: 0.5, media-cron-1: 0.25}}}
+  container.cpu.shares: {model: constant, value: 512, weights: {container.name: {media-redis-1: 2, media-cron-1: 0.5}}}
+  container.cpu.logical.count: {model: constant, value: 8}
+  # A job costs a worker about 100 ms of CPU, 82% of it in user mode: an
+  # eighth of a core at the default load. Redis spends a twenty-fifth of
+  # that on the jobs' commands, most of it in the kernel (0.0398 x 100M =
+  # 0.02 x 82M + 0.13 x 18M). crond wakes once a minute whatever the shop
+  # is doing, for 150 microseconds or so (2500 ns a second, no load). A
+  # saturated worker wants more than its quota (`surge`) and gets the
+  # quota (`max`): one CPU-second a second. It is the workers that are
+  # saturated; Redis and cron go on as before. The three counters share one
+  # stream and the same proportions, so total = usermode + kernelmode at
+  # every point, at the quota too.
+  container.cpu.usage.total:
+    model: rate
+    base: 100M
+    per: calls
+    load: 1
+    noise: 0.05
+    role: saturation
+    surge: 1280M
+    max: 1G
+    weights: {container.name: {media-redis-1: 0.0398}}
+    cases:
+      - {when: {container.name: media-redis-1}, role: none, surge: 0}
+      - {when: {container.name: media-cron-1}, base: 2500, per: none, load: 0, role: none, surge: 0}
+  container.cpu.usage.usermode:
+    model: rate
+    base: 82M
+    per: calls
+    load: 1
+    noise: 0.05
+    role: saturation
+    surge: 1049.6M
+    max: 820M
+    twin: container.cpu.usage.total
+    weights: {container.name: {media-redis-1: 0.02}}
+    cases:
+      - {when: {container.name: media-redis-1}, role: none, surge: 0}
+      - {when: {container.name: media-cron-1}, base: 1000, per: none, load: 0, role: none, surge: 0}
+  container.cpu.usage.kernelmode:
+    model: rate
+    base: 18M
+    per: calls
+    load: 1
+    noise: 0.05
+    role: saturation
+    surge: 230.4M
+    max: 180M
+    twin: container.cpu.usage.total
+    weights: {container.name: {media-redis-1: 0.13}}
+    cases:
+      - {when: {container.name: media-redis-1}, role: none, surge: 0}
+      - {when: {container.name: media-cron-1}, base: 1500, per: none, load: 0, role: none, surge: 0}
+  # Per CPU: the same stream once more, in fixed parts (the scheduler favours
+  # the lower-numbered CPUs a little; the weights add up to 8), each with its
+  # part of the quota, so that the eight always add up to usage.total.
+  container.cpu.usage.percpu:
+    model: rate
+    base: 12.5M
+    per: calls
+    load: 1
+    noise: 0.05
+    role: saturation
+    surge: 160M
+    twin: container.cpu.usage.total
+    weights:
+      core: {cpu0: 1.21, cpu1: 1.12, cpu2: 1.05, cpu3: 1.02, cpu4: 0.97, cpu5: 0.93, cpu6: 0.88, cpu7: 0.82}
+      container.name: {media-redis-1: 0.0398}
+    cases:
+      - {when: {core: cpu0}, max: 151.25M}
+      - {when: {core: cpu1}, max: 140M}
+      - {when: {core: cpu2}, max: 131.25M}
+      - {when: {core: cpu3}, max: 127.5M}
+      - {when: {core: cpu4}, max: 121.25M}
+      - {when: {core: cpu5}, max: 116.25M}
+      - {when: {core: cpu6}, max: 110M}
+      - {when: {core: cpu7}, max: 102.5M}
+      - {when: {container.name: media-redis-1}, role: none, surge: 0}
+      - {when: {container.name: media-cron-1}, base: 312.5, per: none, load: 0, role: none, surge: 0}
+  # The host's CPU time, all modes and all CPUs: 8 seconds a second.
+  container.cpu.usage.system: {model: rate, base: 8G, load: 0, noise: 0}
+  # Percent of one core over the last second, so jumpier than the counters.
+  # (A level climbs with saturation by another curve than a counter; with
+  # this surge the two stay within a quarter of each other on the way to
+  # the quota, where they meet.)
+  container.cpu.utilization:
+    model: level
+    base: 10
+    per: calls
+    load: 1
+    noise: 0.3
+    max: 100
+    role: saturation
+    surge: 88
+    weights: {container.name: {media-redis-1: 0.0398}}
+    cases:
+      - {when: {container.name: media-redis-1}, role: none, surge: 0}
+      - {when: {container.name: media-cron-1}, base: 0.00025, per: none, load: 0, role: none, surge: 0}
+  # CFS periods (100 ms) in which the container ran: a worker in under half
+  # of them, a saturated one in all ten a second; Redis, whose timer wakes it
+  # ten times a second, in most; crond in the one a minute it wakes in.
+  container.cpu.throttling_data.periods:
+    model: rate
+    base: 4.6
+    load: 0.6
+    noise: 0
+    role: saturation
+    max: 10
+    cases:
+      - {when: {container.name: media-redis-1}, base: 8.4, load: 0, role: none}
+      - {when: {container.name: media-cron-1}, base: 0.017, load: 0, role: none}
+  # Now and then a worker's threads spend a period's quota at once (one job
+  # in fifty brings a throttled period on); a saturated worker does so in
+  # more than half of its periods. Each throttled period is 35 ms or so of
+  # waiting for the next quota, so the time moves only when the count does.
+  # Redis and cron never reach their quotas.
+  container.cpu.throttling_data.throttled_periods:
+    model: rate
+    base: 0.02
+    per: calls
+    load: 1
+    noise: 0
+    role: saturation
+    surge: 5.6
+    weights: &workers_only {container.name: {media-redis-1: 0, media-cron-1: 0}}
+  container.cpu.throttling_data.throttled_time:
+    model: rate
+    base: 0.02
+    per: calls
+    load: 1
+    noise: 0
+    role: saturation
+    surge: 5.6
+    each: 35M
+    sigma: 0.35
+    twin: container.cpu.throttling_data.throttled_periods
+    weights: *workers_only
+
+  # Memory. `mem_limit` is 1g for a worker, 512m for Redis and 64m for cron;
+  # Docker sets memory+swap to twice that.
+  container.memory.usage.limit: &limit {model: constant, value: 1Gi, weights: {container.name: {media-redis-1: 0.5, media-cron-1: 0.0625}}}
+  container.memory.hierarchical_memory_limit: *limit
+  container.memory.hierarchical_memsw_limit: {model: constant, value: 2Gi, weights: {container.name: {media-redis-1: 0.5, media-cron-1: 0.0625}}}
+  # The high-water mark, which counts page cache too. Every worker has come
+  # within a few percent of its limit at some time; a saturated one is at
+  # it. Redis peaks when it forks.
+  container.memory.usage.max:
+    model: level
+    base: 996Mi
+    spread: 0.006
+    load: 0
+    noise: 0
+    max: 1Gi
+    role: saturation
+    cases:
+      - {when: {container.name: media-redis-1}, base: 131Mi, max: 512Mi, role: none}
+      - {when: {container.name: media-cron-1}, base: 9Mi, max: 64Mi, role: none}
+  # Times the limit was hit: none on a good day; a saturated worker's
+  # allocations run into it every few seconds.
+  container.memory.fails: {model: rate, base: 0, load: 0, noise: 0, role: saturation, surge: 0.5, weights: *workers_only}
+  # A worker's usage and its anonymous parts move together (one random
+  # stream, and one draw for how one container differs from the next), and
+  # so do percent and usage, so the sums hold at every point. The heap of a
+  # saturated worker grows until usage is nine tenths of the limit (each
+  # part towards its own `max`), and the kernel takes the room from the
+  # page cache (below). Redis and cron stay as they are.
+  container.memory.usage.total:
+    model: ratio
+    base: 320Mi
+    max: 948Mi
+    spread: 0.03
+    load: 0.08
+    noise: 0.02
+    role: saturation
+    cases:
+      - {when: {container.name: media-redis-1}, base: 102.4Mi, role: none}
+      - {when: {container.name: media-cron-1}, base: 1.6Mi, load: 0, role: none}
+  container.memory.percent:
+    model: ratio
+    base: 31.25
+    max: 92.578125
+    spread: 0.03
+    load: 0.08
+    noise: 0.02
+    role: saturation
+    twin: container.memory.usage.total
+    cases:
+      - {when: {container.name: media-redis-1}, base: 20, role: none}
+      - {when: {container.name: media-cron-1}, base: 2.5, load: 0, role: none}
+  container.memory.rss: &rss
+    model: ratio
+    base: 272Mi
+    max: 884Mi
+    spread: 0.03
+    load: 0.08
+    noise: 0.02
+    role: saturation
+    twin: container.memory.usage.total
+    cases:
+      - {when: {container.name: media-redis-1}, base: 95Mi, role: none}
+      - {when: {container.name: media-cron-1}, base: 560Ki, load: 0, role: none}
+  container.memory.total_rss: *rss
+  container.memory.anon: *rss
+  container.memory.active_anon: &active_anon
+    model: ratio
+    base: 264Mi
+    max: 858Mi
+    spread: 0.03
+    load: 0.08
+    noise: 0.02
+    role: saturation
+    twin: container.memory.usage.total
+    cases:
+      - {when: {container.name: media-redis-1}, base: 93Mi, role: none}
+      - {when: {container.name: media-cron-1}, base: 544Ki, load: 0, role: none}
+  container.memory.total_active_anon: *active_anon
+  container.memory.inactive_anon: &inactive_anon
+    model: ratio
+    base: 8Mi
+    max: 26Mi
+    spread: 0.03
+    load: 0.08
+    noise: 0.02
+    role: saturation
+    twin: container.memory.usage.total
+    cases:
+      - {when: {container.name: media-redis-1}, base: 2Mi, role: none}
+      - {when: {container.name: media-cron-1}, base: 16Ki, load: 0, role: none}
+  container.memory.total_inactive_anon: *inactive_anon
+  # Transparent huge pages: a third of a worker's heap; Redis turns them off
+  # for itself.
+  container.memory.rss_huge: &rss_huge
+    model: ratio
+    base: 92Mi
+    max: 299Mi
+    spread: 0.03
+    load: 0.08
+    noise: 0.02
+    role: saturation
+    twin: container.memory.usage.total
+    cases:
+      - {when: {container.name: [media-redis-1, media-cron-1]}, base: 0, role: none}
+  container.memory.total_rss_huge: *rss_huge
+  # Page cache: how much a container holds depends on its history, not on
+  # load, so it differs from one to the next (`spread`). A worker that is
+  # short of memory loses most of its inactive pages.
+  container.memory.cache: &cache
+    model: level
+    base: 140Mi
+    spread: 0.12
+    load: 0
+    noise: 0.04
+    role: saturation
+    surge: -100Mi
+    cases:
+      - {when: {container.name: media-redis-1}, base: 5600Ki, role: none, surge: 0}
+      - {when: {container.name: media-cron-1}, base: 2800Ki, role: none, surge: 0}
+  container.memory.total_cache: {<<: *cache, twin: container.memory.cache}
+  container.memory.file: {<<: *cache, twin: container.memory.cache}
+  container.memory.inactive_file: &inactive_file
+    model: level
+    base: 122Mi
+    spread: 0.12
+    load: 0
+    noise: 0.04
+    role: saturation
+    surge: -100Mi
+    twin: container.memory.cache
+    cases:
+      - {when: {container.name: media-redis-1}, base: 4880Ki, role: none, surge: 0}
+      - {when: {container.name: media-cron-1}, base: 2440Ki, role: none, surge: 0}
+  container.memory.total_inactive_file: *inactive_file
+  container.memory.active_file: &active_file
+    model: level
+    base: 18Mi
+    spread: 0.12
+    load: 0
+    noise: 0.04
+    twin: container.memory.cache
+    cases:
+      - {when: {container.name: media-redis-1}, base: 720Ki}
+      - {when: {container.name: media-cron-1}, base: 360Ki}
+  container.memory.total_active_file: *active_file
+  container.memory.mapped_file: &mapped_file
+    model: level
+    base: 9Mi
+    spread: 0.12
+    load: 0
+    noise: 0.02
+    cases:
+      - {when: {container.name: media-redis-1}, base: 1840Ki}
+      - {when: {container.name: media-cron-1}, base: 460Ki}
+  container.memory.total_mapped_file: {<<: *mapped_file, twin: container.memory.mapped_file}
+  # Only the workers write files.
+  container.memory.dirty: {model: level, base: 1536Ki, load: 0.6, noise: 0.5, weights: *workers_only}
+  container.memory.total_dirty: {model: level, base: 1536Ki, load: 0.6, noise: 0.5, twin: container.memory.dirty, weights: *workers_only}
+  container.memory.writeback: {model: constant, value: 0}
+  container.memory.total_writeback: {model: constant, value: 0}
+  container.memory.unevictable: {model: constant, value: 0}
+  container.memory.total_unevictable: {model: constant, value: 0}
+  # Paging counters. Pages are charged and uncharged at the same rate while
+  # usage holds steady; major faults are rare. crond touches a few pages
+  # each time it wakes.
+  container.memory.pgfault: &pgfault
+    model: rate
+    base: 2600
+    per: calls
+    load: 1
+    noise: 0.06
+    weights: {container.name: {media-redis-1: 0.02}}
+    cases:
+      - {when: {container.name: media-cron-1}, base: 0.3, per: none, load: 0}
+  container.memory.total_pgfault: {<<: *pgfault, twin: container.memory.pgfault}
+  container.memory.pgmajfault: {model: rate, base: 0.016, per: calls, load: 1, noise: 0.3, weights: *workers_only}
+  container.memory.total_pgmajfault: {model: rate, base: 0.016, per: calls, load: 1, noise: 0.3, twin: container.memory.pgmajfault, weights: *workers_only}
+  container.memory.pgpgin: &pgpg
+    model: rate
+    base: 2200
+    per: calls
+    load: 1
+    noise: 0.06
+    weights: {container.name: {media-redis-1: 0.02}}
+    cases:
+      - {when: {container.name: media-cron-1}, base: 0.25, per: none, load: 0}
+  container.memory.total_pgpgin: &pgpg_twin {<<: *pgpg, twin: container.memory.pgpgin}
+  container.memory.pgpgout: *pgpg_twin
+  container.memory.total_pgpgout: *pgpg_twin
+
+  # Network. A job downloads an original of about 1.5 MB and uploads its
+  # renditions: full packets in, acknowledgements and smaller packets out.
+  # Bytes come with packets, so many for each, give or take. Redis exchanges
+  # some sixty small packets a second each way at the default load (the six
+  # workers' commands and their one-line answers); cron has no traffic at
+  # all.
+  container.network.io.usage.rx_packets: {model: rate, base: 1180, per: calls, load: 1, noise: 0.07, weights: {container.name: {media-redis-1: 0.044, media-cron-1: 0}}}
+  container.network.io.usage.rx_bytes:
+    model: rate
+    base: 1180
+    per: calls
+    load: 1
+    noise: 0.07
+    each: 1356
+    sigma: 0.5
+    twin: container.network.io.usage.rx_packets
+    weights: {container.name: {media-redis-1: 0.044, media-cron-1: 0}}
+    cases:
+      - {when: {container.name: media-redis-1}, each: 110, sigma: 0.3}
+  container.network.io.usage.tx_packets: {model: rate, base: 640, per: calls, load: 1, noise: 0.07, weights: {container.name: {media-redis-1: 0.078, media-cron-1: 0}}}
+  container.network.io.usage.tx_bytes:
+    model: rate
+    base: 640
+    per: calls
+    load: 1
+    noise: 0.07
+    each: 437
+    sigma: 0.9
+    twin: container.network.io.usage.tx_packets
+    weights: {container.name: {media-redis-1: 0.078, media-cron-1: 0}}
+    cases:
+      - {when: {container.name: media-redis-1}, each: 72, sigma: 0.3}
+  # The bridge drops the odd frame, more of them when things go wrong (none
+  # of cron's, which has no traffic); a veth pair does not err.
+  container.network.io.usage.rx_dropped: {model: rate, base: 0.0004, load: 0, noise: 0, role: errors, surge: 0.02, weights: {container.name: {media-cron-1: 0}}}
+  container.network.io.usage.tx_dropped: {model: rate, base: 0, load: 0, noise: 0, role: errors, surge: 0.005, weights: {container.name: {media-cron-1: 0}}}
+  container.network.io.usage.rx_errors: {model: rate, base: 0, load: 0, noise: 0}
+  container.network.io.usage.tx_errors: {model: rate, base: 0, load: 0, noise: 0}
+
+  # Block I/O, which only the workers do (Redis persists nothing, cron works
+  # at night). A job makes ten requests: four reads of 20 KiB and six
+  # synchronous writes of 40 KiB. cgroup v1 charges a container only for its
+  # reads and synchronous writes (buffered writeback belongs to the root
+  # cgroup), so `async` stays at zero. CFQ counts every request in three rows
+  # (read or write, sync or async, total), and the rows have to add up: so
+  # every counter here is so much for each request (`each`) of one stream of
+  # requests. They take the stream from the worker's CPU time (more work,
+  # more requests); that metric has no attributes, so every row of every
+  # counter follows the same series.
+  container.blockio.io_serviced_recursive:
+    model: rate
+    base: 10
+    per: calls
+    load: 1
+    noise: 0.03
+    each: 1
+    twin: container.cpu.usage.total
+    weights: *workers_only
+    cases:
+      - {when: {operation: read}, each: 0.4}
+      - {when: {operation: write}, each: 0.6}
+      - {when: {operation: async}, base: 0}
+  container.blockio.io_service_bytes_recursive:
+    model: rate
+    base: 10
+    per: calls
+    load: 1
+    noise: 0.03
+    each: 32768
+    twin: container.cpu.usage.total
+    weights: *workers_only
+    cases:
+      - {when: {operation: read}, each: 8192}
+      - {when: {operation: write}, each: 24576}
+      - {when: {operation: async}, base: 0}
+  # One request in twelve was merged into its neighbour, nearly always a write.
+  container.blockio.io_merged_recursive:
+    model: rate
+    base: 10
+    per: calls
+    load: 1
+    noise: 0.03
+    each: 0.08
+    twin: container.cpu.usage.total
+    weights: *workers_only
+    cases:
+      - {when: {operation: read}, each: 0.01}
+      - {when: {operation: write}, each: 0.07}
+      - {when: {operation: async}, base: 0}
+  # Time is not counted per request but follows the same stream: about
+  # 0.8 ms to serve a read and 1.5 ms a write, after 0.15 ms in the queue,
+  # and as many times longer as the disk is slower.
+  container.blockio.io_service_time_recursive:
+    model: rate
+    base: 1M
+    per: calls
+    load: 1
+    noise: 0.03
+    role: latency
+    twin: container.cpu.usage.total
+    weights:
+      operation: {read: 3.2, write: 9, sync: 12.2, async: 0, total: 12.2}
+      container.name: {media-redis-1: 0, media-cron-1: 0}
+  container.blockio.io_wait_time_recursive:
+    model: rate
+    base: 1M
+    per: calls
+    load: 1
+    noise: 0.03
+    role: latency
+    twin: container.cpu.usage.total
+    weights:
+      operation: {read: 0.6, write: 0.9, sync: 1.5, async: 0, total: 1.5}
+      container.name: {media-redis-1: 0, media-cron-1: 0}
+  # Requests queued at the instant of the scrape: none, on a disk that keeps up.
+  container.blockio.io_queued_recursive: {model: constant, value: 0}
+  # These two files have one value per device and no operation: the receiver
+  # sends the attribute empty. Disk time is the milliseconds the scheduler
+  # allots to the container: 9 ms a job, which is seven percent of the disk
+  # between the six workers, so that a disk several times slower still has
+  # time for all of them. Sectors are the bytes of `total` in units of 512.
+  container.blockio.io_time_recursive:
+    model: rate
+    base: 9
+    per: calls
+    load: 1
+    noise: 0.03
+    role: latency
+    twin: container.cpu.usage.total
+    attrs: {operation: [""]}
+    weights: *workers_only
+  container.blockio.sectors_recursive:
+    model: rate
+    base: 10
+    per: calls
+    load: 1
+    noise: 0.03
+    each: 64
+    twin: container.cpu.usage.total
+    attrs: {operation: [""]}
+    weights: *workers_only
+
+logs:
+  # dockerd (24.0) writes logrus text lines to the journal, and little on a
+  # quiet day. Housekeeping scripts start short-lived containers
+  # (`docker run --rm`) a dozen times an hour; their exit is the daemon's
+  # commonest line.
+  - rate: 0.0033
+    load: 0
+    severity: info
+    body: 'time="{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z" level=info msg="ignoring event" container={hex:64} module=libcontainerd namespace=moby topic=/tasks/delete type="*events.TaskDelete"'
+
+  # A health check the daemon could not start within its 30 seconds: only
+  # for a saturated worker, where one check in fifteen or so goes that way.
+  # (The rows are the six workers' ids, written around the host's {i}.)
+  - rate: 0
+    surge: 0.018
+    load: 0
+    role: saturation
+    severity: warn
+    body: 'time="{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z" level=warning msg="Health check for container {a}{i}{b} error: timed out starting health check for container {a}{i}{b}"'
+    rows:
+      - {a: "2ac19c5", b: "1a12bfc873ce08765b3713e729c0f2ac1dcfd1f6cb88fbf615f823e6"}
+      - {a: "200501c", b: "c8c55a893fdfc9995e79329539232d82e8b41ac2dcd4caaa5d911570"}
+      - {a: "d396e76", b: "0ef3137ab7c4e9a4d5f8d0ffac85793618ba3fc69b1759c097bc4f78"}
+      - {a: "c507107", b: "4fc087b7cd75c75bcf5bf77e3ab41aec25630c9fb8c1d0da2f10b01d"}
+      - {a: "250e798", b: "4cff93d025ac6bbf8873ecfc7d20abf1d4450d05b4fe1d5708430e87"}
+      - {a: "4305f35", b: "3a85a2086a85db7d00c96195790e6fdcf183e325673ef5ab09a95bbd"}
+
+  # ...and the output pipe of a check that went away, which also happens on
+  # a good day, a few times in one.
+  - rate: 0.00005
+    surge: 0.01
+    load: 0
+    role: saturation
+    severity: error
+    body: 'time="{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z" level=error msg="stream copy error: reading from a closed fifo"'
+
+  # A container that died and was started again by its restart policy
+  # (container.restarts counts these, at the same rate).
+  - rate: 0
+    surge: 0.0005
+    load: 0
+    role: errors
+    severity: info
+    entity: container
+    body: 'time="{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z" level=info msg="ignoring event" container={container.id} module=libcontainerd namespace=moby topic=/tasks/delete type="*events.TaskDelete"'
+
+  # The embedded DNS server failing to reach the network's resolver for a
+  # worker: a lost datagram now and then, a stream of them when the resolver
+  # is in trouble.
+  - rate: 0.00005
+    surge: 0.05
+    load: 0
+    role: errors
+    severity: error
+    body: 'time="{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z" level=error msg="[resolver] failed to query DNS server: 10.0.0.2:53, query: ;{pick:media-origin|media-origin|jobs|statsd}.{env}.internal.\tIN\t A" error="read udp 172.18.0.{int:2:9}:{int:32768:60999}->10.0.0.2:53: i/o timeout"'

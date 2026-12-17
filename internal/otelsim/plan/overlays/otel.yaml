@@ -1,0 +1,202 @@
+# The OpenTelemetry SDK's metrics about itself (otel.sdk.*): every simulated
+# service's SDK reports them.
+#
+# Each service exports spans, log records and metrics over OTLP/gRPC to the
+# collector DaemonSet, through a batching span processor, a batching log
+# record processor and a periodic metric reader, all with the SDK defaults
+# (queues of 2048, spans flushed every 5 s, log records every second, metrics
+# every minute). Everything that is created is processed and exported: what a
+# processor has processed its exporter has exported, to the last record,
+# queues stay far below their capacity, and nothing is in flight for longer
+# than one export takes. No export fails, so no counter has an error.type: an
+# SDK reports that series from its first failure on.
+#
+# Rates are per operation the service handles (`per: calls`). A shop request
+# makes about 11.7 spans and 5.4 log records over 4.5 service operations, so
+# one operation is 2.6 spans (the server span, whose parent is remote, and 1.6
+# client and internal spans under it) and 1.2 log records.
+#
+# The counters of a service all count what its requests make, so they are
+# twins: of otel.sdk.log.created, the one metric here without attributes. (A
+# twin follows the series with its own values for the attributes the two
+# metrics share; a processor and its exporter differ in otel.component.name,
+# so neither can follow the other.) The log counters are equal to it; the
+# span counters have their own rate and are equal to each other.
+#
+# What a service's own trouble does to its SDK: slow requests leave more
+# spans open, and a saturated process drains its queues and exports more
+# slowly. Its exports do not fail because its requests do.
+unit: otel
+emitter: service
+scope_family: otel
+
+dimensions:
+  server.address: [otel-collector.observability.svc.cluster.local]
+  server.port: [4317]
+  # ParentBased(AlwaysOn): every span is recorded and sampled.
+  otel.span.sampling_result: [RECORD_AND_SAMPLE]
+
+metrics:
+  # ---- spans: started -> processed -> exported
+  otel.sdk.span.started:
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    twin: otel.sdk.log.created
+    weights: {otel.span.parent.origin: {remote: 0.96, local: 1.6, none: 0.04}}
+  # Spans that have started and not ended: the requests in progress.
+  otel.sdk.span.live: {model: level, base: 0.16, per: calls, load: 1, noise: 0.5, min: 0, role: latency}
+  otel.sdk.processor.span.processed:
+    base: 2.6
+    per: calls
+    load: 1
+    noise: 0
+    twin: otel.sdk.log.created
+    attrs:
+      otel.component.name: [batching_span_processor/0]
+      otel.component.type: [batching_span_processor]
+  # Half of what arrives in one 5 s schedule delay, on average.
+  otel.sdk.processor.span.queue.size:
+    model: level
+    base: 6.5
+    per: calls
+    load: 1
+    noise: 0.5
+    min: 0
+    max: 2048
+    role: saturation
+    attrs:
+      otel.component.name: [batching_span_processor/0]
+      otel.component.type: [batching_span_processor]
+  otel.sdk.processor.span.queue.capacity:
+    model: constant
+    value: 2048
+    attrs:
+      otel.component.name: [batching_span_processor/0]
+      otel.component.type: [batching_span_processor]
+  otel.sdk.exporter.span.exported:
+    base: 2.6
+    per: calls
+    load: 1
+    noise: 0
+    twin: otel.sdk.log.created
+    attrs:
+      otel.component.name: [otlp_grpc_span_exporter/0]
+      otel.component.type: [otlp_grpc_span_exporter]
+  # A batch is in flight for a few milliseconds every five seconds.
+  otel.sdk.exporter.span.inflight:
+    model: level
+    base: 0.02
+    per: calls
+    load: 1
+    noise: 1
+    min: 0
+    max: 512
+    role: saturation
+    attrs:
+      otel.component.name: [otlp_grpc_span_exporter/0]
+      otel.component.type: [otlp_grpc_span_exporter]
+
+  # ---- log records: created -> processed -> exported
+  otel.sdk.log.created: {base: 1.2, per: calls, load: 1, noise: 0}
+  otel.sdk.processor.log.processed:
+    base: 1.2
+    per: calls
+    load: 1
+    noise: 0
+    twin: otel.sdk.log.created
+    attrs:
+      otel.component.name: [batching_log_processor/0]
+      otel.component.type: [batching_log_processor]
+  # Half of what arrives in one 1 s schedule delay.
+  otel.sdk.processor.log.queue.size:
+    model: level
+    base: 0.6
+    per: calls
+    load: 1
+    noise: 0.5
+    min: 0
+    max: 2048
+    role: saturation
+    attrs:
+      otel.component.name: [batching_log_processor/0]
+      otel.component.type: [batching_log_processor]
+  otel.sdk.processor.log.queue.capacity:
+    model: constant
+    value: 2048
+    attrs:
+      otel.component.name: [batching_log_processor/0]
+      otel.component.type: [batching_log_processor]
+  otel.sdk.exporter.log.exported:
+    base: 1.2
+    per: calls
+    load: 1
+    noise: 0
+    twin: otel.sdk.log.created
+    attrs:
+      otel.component.name: [otlp_grpc_log_exporter/0]
+      otel.component.type: [otlp_grpc_log_exporter]
+  otel.sdk.exporter.log.inflight:
+    model: level
+    base: 0.01
+    per: calls
+    load: 1
+    noise: 1
+    min: 0
+    max: 512
+    role: saturation
+    attrs:
+      otel.component.name: [otlp_grpc_log_exporter/0]
+      otel.component.type: [otlp_grpc_log_exporter]
+
+  # ---- metrics: one collection and one export a minute, of every series the
+  # service reports (about 170 data points). The reader's collections and the
+  # metric exporter's exports (below) follow the same counter as everything
+  # else here, so that there are as many of the one as of the other.
+  otel.sdk.metric_reader.collection.duration:
+    twin: otel.sdk.log.created
+    base: 0.0167
+    load: 0
+    median: 0.0035
+    sigma: 0.4
+    role: saturation
+    attrs:
+      otel.component.name: [periodic_metric_reader/0]
+      otel.component.type: [periodic_metric_reader]
+      error.type: []          # set only when a collection fails
+  otel.sdk.exporter.metric_data_point.exported:
+    base: 2.8
+    load: 0
+    noise: 0
+    attrs:
+      otel.component.name: [otlp_grpc_metric_exporter/0]
+      otel.component.type: [otlp_grpc_metric_exporter]
+  otel.sdk.exporter.metric_data_point.inflight:
+    model: level
+    base: 0.01
+    load: 0
+    noise: 1
+    min: 0
+    attrs:
+      otel.component.name: [otlp_grpc_metric_exporter/0]
+      otel.component.type: [otlp_grpc_metric_exporter]
+
+  # ---- the export calls of the three exporters: spans every 5 s, log records
+  # every second while there are any, metrics every minute.
+  otel.sdk.exporter.operation.duration:
+    twin: otel.sdk.log.created
+    base: 1
+    load: 0
+    median: 0.006
+    sigma: 0.5
+    role: saturation
+    rows:
+      - {otel.component.name: otlp_grpc_span_exporter/0, otel.component.type: otlp_grpc_span_exporter}
+      - {otel.component.name: otlp_grpc_log_exporter/0, otel.component.type: otlp_grpc_log_exporter}
+      - {otel.component.name: otlp_grpc_metric_exporter/0, otel.component.type: otlp_grpc_metric_exporter}
+    weights:
+      otel.component.type: {otlp_grpc_span_exporter: 0.2, otlp_grpc_log_exporter: 0.8, otlp_grpc_metric_exporter: 0.0167}
+    attrs:
+      rpc.status_code: [OK]
+      http.response.status_code: []     # the exporters speak gRPC

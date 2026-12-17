@@ -1,0 +1,1266 @@
+# Oracle Database, as the collector's oracledb receiver reports it, plus the
+# instance's alert log and its listener's log.
+#
+# The instance is a single-instance 19c container database, PRODCDB, with a
+# 12 GiB SGA and processes=300, its files in two ASM disk groups. Its host is
+# the node the world gives it. Each namespace the simulated services connect
+# to is a pluggable database of that name, with a schema and a service of the
+# same name, so the events here carry the statements, ids and clients of the
+# db spans in the traces. The receiver logs on to the root container:
+# v$sysstat and v$sysmetric are instance-wide, the tablespaces are the root's
+# own.
+#
+# Rates are per call the services make (`per: calls`): a call is one
+# statement, about half of them single-row lookups and half single-row inserts
+# that commit. What the instance does on its own account (its background
+# processes, the scheduler's jobs, the sessions that monitor it) is the
+# `plus` beside that, and it is most of what an instance this quiet does.
+#
+# In an incident: saturation is a storm of connections (the process table
+# and the shared pool fill, parses go hard, the listener turns clients away,
+# and the sessions that change rows queue behind one that is slow to
+# commit: the blocked sessions and their blocker in the query samples), a
+# slow-down is slow storage (waits, response times and sessions in a call
+# grow, a checkpoint falls behind a log switch), and a failed call is the
+# victim of a deadlock.
+unit: oracledb
+
+resource:
+  oracle.db.hosting_type: self-managed
+  oracle.db.open_mode: READ WRITE
+  oracle.db.role: PRIMARY
+  oracle.db.version: 19.0.0.0.0          # v$instance.version, not the release update
+  oracledb.instance.name: "{address}:{port}/PRODCDB"
+  service.instance.id: "{address}:{port}/PRODCDB"
+
+entities:
+  # The pluggable databases. The alert log writes about each; the metrics
+  # are the instance's (the receiver's per-PDB attribute is opt-in).
+  pdb:
+    attrs:
+      oracle.db.pdb: {topology: namespaces, default: [RISK]}
+
+dimensions:
+  tablespace_name: [SYSTEM, SYSAUX, UNDOTBS1, TEMP, USERS]
+  oracledb.asm.disk_group.name: [DATA, RECO]
+  oracledb.sga.component.name: [buffer_cache, shared_pool, shared_io_pool, large_pool, java_pool, streams_pool, redo_buffers, fixed_sga, data_transfer_cache, in_memory_area]
+
+defaults:
+  entity: instance
+
+metrics:
+  # ---- the host (v$osstat, v$sysmetric). It is the node the world puts the
+  # instance on, and the host unit reports the same machine: its CPUs and
+  # memory, three tenths of the CPU busy, two or three runnable tasks.
+  oracledb.system.cpu.count: {model: constant, value: 1, per: cpu}
+  oracledb.system.memory.limit: {model: constant, value: 1, per: memory}
+  oracledb.system.process.count: {model: ratio, base: 2.6, max: 8, load: 0.6, noise: 0.22, role: saturation}
+  oracledb.host.cpu.utilization: {model: ratio, base: 29, max: 100, load: 0.6, noise: 0.12, role: saturation}
+  # CPU seconds per second over the node's 8 CPUs: the same curve as the
+  # percentage. (Written out: `per: cpu` scales a ratio's base, not its range.)
+  oracledb.host.cpu.usage.rate: {model: ratio, base: 2.32, max: 8, load: 0.6, noise: 0.12, role: saturation, twin: oracledb.host.cpu.utilization}
+  oracledb.os.swaps: {base: 0, load: 0}
+
+  # ---- memory
+  oracledb.sga.limit: {model: constant, value: 12884901888}       # sga_max_size = 12G
+  oracledb.sga.usage:
+    model: constant
+    value: 1
+    weights:
+      oracledb.sga.component.name:
+        buffer_cache: 8992587776        # 268 granules of 32M
+        shared_pool: 2516582400
+        shared_io_pool: 536870912
+        large_pool: 134217728
+        java_pool: 67108864
+        streams_pool: 33554432
+        redo_buffers: 28090368
+        fixed_sga: 9143256
+        data_transfer_cache: 0
+        in_memory_area: 0
+  # v$sysstat's "session pga memory" is what the sessions hold now, and the
+  # receiver reports it so under a sum declared to only go up
+  # (`not_monotonic`): 5 MB a process, and three times as much between them
+  # when the process table is full.
+  oracledb.pga_memory: {model: ratio, not_monotonic: true, base: 412M, max: 1250M, noise: 0.02, load: 0.1, role: saturation}
+  oracledb.session.stored_procedure.memory: {model: constant, value: 0}
+  oracledb.jvm.memory.*: {model: constant, value: 0}              # no Java in the database
+  # Percent free. A storm of connections fills the shared pool (ORA-04031 in
+  # the alert log) and costs the library and dictionary caches their hits.
+  oracledb.shared_pool.utilization: {model: ratio, base: 17.5, max: 100, noise: 0.04, load: 0, role: saturation, surge: -15}
+  oracledb.data_dictionary.hit_ratio: {model: ratio, base: 99.3, max: 100, noise: 0.001, load: 0, role: saturation, surge: -4}
+  # (A ratio is held to 99.5% of its range: the hit ratios that rest above
+  # that are levels with a ceiling.)
+  oracledb.library_cache.utilization: {model: level, base: 99.6, max: 100, noise: 0.001, load: 0, role: saturation, surge: -7}
+  # Work areas stay in memory: the sessions a storm adds are idle.
+  oracledb.pga.cache.utilization: {model: level, base: 99.97, max: 100, noise: 0.0003, load: 0, role: none}
+
+  # ---- v$resource_limit; UNLIMITED is reported as -1. Too many connections
+  # fill the process table: the listener then refuses new ones (TNS-12519)
+  # and the alert log says ORA-00020.
+  oracledb.processes.limit: {model: constant, value: 300}
+  oracledb.processes.usage: {model: level, base: 86, noise: 0.015, load: 0.05, max: 300, role: saturation}
+  oracledb.sessions.limit: {model: constant, value: 472}          # 1.5 * processes + 22
+  oracledb.sessions.usage:
+    model: level
+    rows:
+      - {session_type: BACKGROUND, session_status: ACTIVE}
+      - {session_type: USER, session_status: INACTIVE}
+      - {session_type: USER, session_status: ACTIVE}
+    cases:
+      - when: {session_type: BACKGROUND}                        # the instance's own processes
+        base: 64
+        load: 0
+        noise: 0.01
+      - when: {session_type: USER, session_status: INACTIVE}    # pooled connections, and what a storm of them leaves
+        base: 18
+        load: 0.05
+        noise: 0.03
+        role: saturation
+        surge: 250                                              # with the role's own growth, never more than the processes hold
+        max: 230
+      - when: {session_type: USER, session_status: ACTIVE}      # the receiver's own session, and whoever is in a call
+        base: 1.4
+        load: 0.3
+        noise: 0.25
+        role: latency
+  oracledb.enqueue_locks.limit: {model: constant, value: 5745}
+  oracledb.enqueue_locks.usage: {model: level, base: 61, noise: 0.06, load: 0.1}
+  oracledb.enqueue_resources.limit: {model: constant, value: -1}
+  oracledb.enqueue_resources.usage: {model: level, base: 46, noise: 0.05, load: 0.1}
+  oracledb.dml_locks.limit: {model: constant, value: -1}
+  oracledb.dml_locks.usage: {model: level, base: 0.3, noise: 0.5, load: 0.2, role: latency}
+  oracledb.transactions.limit: {model: constant, value: -1}
+  oracledb.transactions.usage: {model: level, base: 0.3, noise: 0.5, load: 0.2, role: latency}
+
+  # ---- executions and time. A call of the services is a statement and half
+  # a recursive one; the instance's own sessions (background processes,
+  # scheduler jobs, the sessions that monitor it) execute eighteen statements
+  # a second besides. An execution takes 0.39 ms of database time, 0.2 ms of
+  # it on the CPU: 0.58 ms and 0.3 ms for a call.
+  oracledb.executions: &executions {base: 1.5, per: calls, load: 1, plus: 18}
+  oracledb.executions.rate: {model: level, base: 1.5, per: calls, load: 1, plus: 18, noise: 0.12}
+  # The receiver only reads "DB time", which is the foreground's.
+  oracledb.db.time: {<<: *executions, each: 0.000387, sigma: 0.8, twin: oracledb.executions, role: latency, attrs: {oracledb.session.type: [foreground]}}
+  oracledb.cpu_time: {<<: *executions, each: 0.0002, sigma: 0.8, twin: oracledb.executions}
+  oracledb.call.recursive.cpu.time: {<<: *executions, each: 0.000053, sigma: 0.8, twin: oracledb.executions}
+  oracledb.cpu.usage.rate: {model: level, base: 0.0003, per: calls, load: 1, plus: 0.0036, noise: 0.12}
+  # Average active sessions: database time per second.
+  oracledb.session.average: {model: level, base: 0.00058, per: calls, load: 1, plus: 0.007, noise: 0.2, role: latency, attrs: {session_status: [active]}}
+  # The two shares of database time, a hundred between them (hence the
+  # little noise). What a slow-down adds is all waiting.
+  oracledb.database.cpu.utilization: {model: ratio, base: 52, max: 100, noise: 0.006, load: 0, role: latency, surge: -52}
+  oracledb.database.wait.utilization: {model: ratio, base: 48, max: 100, noise: 0.006, load: 0, role: latency, surge: 52}
+  # Database time over user calls and over transactions. Most of it is the
+  # monitoring sessions', spread over more of both as traffic rises.
+  oracledb.sql_service.response.duration: {model: level, base: 0.0025, noise: 0.15, load: -0.16, role: latency}
+  oracledb.transaction.response.time: {model: level, base: 0.027, noise: 0.2, load: -0.75, role: latency}
+  # Waits that are not idle, 0.16 ms each: the sessions' own, and the
+  # writers' for their I/O.
+  oracledb.session.waits: &waits {base: 3.6, per: calls, load: 1, plus: 30}
+  oracledb.session.wait.time: {<<: *waits, each: 0.000156, sigma: 0.5, twin: oracledb.session.waits, role: latency}
+  oracledb.lock.time:
+    base: 0.00004
+    per: calls
+    load: 1
+    role: latency
+    weights: {oracledb.session.type: {background: 0}}
+  oracledb.gc.current_block.time: {base: 0, load: 0, role: none, attrs: {network.io.direction: [receive]}}   # not RAC
+
+  # ---- calls, parses and cursors
+  oracledb.call.count:
+    per: calls
+    load: 1
+    cases:
+      - when: {oracledb.call.type: user}          # the services' round trips, and the monitoring sessions'
+        base: 1.5
+        plus: 2.2
+      - when: {oracledb.call.type: recursive}     # dictionary lookups, and the background's own SQL
+        base: 3
+        plus: 60
+  # The driver caches statements: one execution in seven is parsed first. A
+  # parse call costs 0.1 ms of CPU.
+  oracledb.parse_calls: &parses {base: 0.21, per: calls, load: 1, plus: 2.6}
+  oracledb.parse.cpu.time: {<<: *parses, each: 0.000095, sigma: 0.6, twin: oracledb.parse_calls}
+  oracledb.parse.elapsed.time: {<<: *parses, each: 0.000124, sigma: 0.6, twin: oracledb.parse_calls}
+  oracledb.execution.utilization: {model: ratio, base: 86, max: 100, noise: 0.02, load: 0, role: none}
+  # A full shared pool ages cursors out, and they are parsed again from
+  # nothing. (A gauge's own response to saturation is the stronger one: the
+  # counter's surge makes up the difference.)
+  oracledb.hard_parses: {base: 0.001, per: calls, load: 1, plus: 0.018, role: saturation, surge: 1.17}
+  oracledb.hard_parses.rate: {model: level, base: 0.001, per: calls, load: 1, plus: 0.018, noise: 0.5, role: saturation}
+  oracledb.parse.utilization: {model: ratio, base: 99.3, max: 100, noise: 0.0008, load: 0, role: saturation, surge: -22}
+  oracledb.parse.rate: {model: constant, value: 0}                # parse failures
+  oracledb.cursor.cache.hits: {base: 0.17, per: calls, load: 1, plus: 2.1}
+  oracledb.cursor.cache.utilization: {model: ratio, base: 81, max: 100, noise: 0.03, load: 0, role: none}
+  oracledb.cursor.cache.size: {model: level, base: 2650, noise: 0.01, load: 0}
+  oracledb.cursor.open: {model: level, base: 412, noise: 0.03, load: 0.1}
+  oracledb.cursor.open.rate: {model: level, base: 1.2, per: calls, load: 1, plus: 14, noise: 0.12}
+  # Pooled connections are replaced every half hour; monitoring logs on too.
+  oracledb.logons: {base: 0.012, load: 0.3}
+  oracledb.logons.rate: {model: level, base: 0.012, load: 0.3, noise: 0.3}
+
+  # ---- transactions and locks: every insert commits. A call that fails in
+  # the traces is the victim of a deadlock (ORA-00060), and the service rolls
+  # back: one of each for every failed call.
+  oracledb.user_commits: {base: 0.5, per: calls, load: 1, plus: 0.05}
+  oracledb.user_rollbacks: {base: 0.0004, per: calls, load: 1, role: errors, surge: 1}
+  oracledb.transaction.rollbacks: {base: 0.0005, per: calls, load: 1, role: errors, surge: 0.5}
+  oracledb.transactions.rate:
+    model: level
+    per: calls
+    load: 1
+    noise: 0.12
+    cases:
+      - when: {oracledb.transaction.type: commit}
+        base: 0.5
+        plus: 0.05
+      - when: {oracledb.transaction.type: rollback}
+        base: 0.0004
+        role: errors
+        surge: 1
+  oracledb.enqueue.operations:
+    per: calls
+    load: 1
+    cases:
+      - when: {oracledb.enqueue.type: [requests, releases]}
+        base: 1.6
+        plus: 9
+      - when: {oracledb.enqueue.type: conversions}
+        base: 0.02
+        plus: 0.3
+      - when: {oracledb.enqueue.type: waits}       # a deadlock begins as a wait
+        base: 0.003
+        plus: 0.002
+        role: errors
+        surge: 1
+      - when: {oracledb.enqueue.type: timeouts}    # the background's own, which it expects
+        base: 0.0003
+        plus: 0.02
+  # No role: the counter of the same timeouts, above, has none either.
+  oracledb.enqueue.timeouts.rate: {model: level, base: 0.0003, per: calls, load: 1, plus: 0.02, noise: 0.3, role: none}
+  # One ORA-00060 in the alert log for each.
+  oracledb.enqueue_deadlocks: {base: 0, per: calls, load: 1, role: errors, surge: 1}
+  oracledb.enqueue.deadlocks.rate: {model: level, base: 0, per: calls, load: 1, role: errors, surge: 1}
+  oracledb.exchange_deadlocks: {base: 0, load: 0, role: none}
+
+  # ---- logical I/O: 9.2 buffer gets for an execution, 1.1 of them in
+  # current mode and all of those from the cache (the same counter twice).
+  oracledb.logical_reads: {<<: *executions, each: 9.2, sigma: 0.3, twin: oracledb.executions}
+  oracledb.logical_reads.rate: {model: level, base: 13.8, per: calls, load: 1, plus: 165.6, noise: 0.12}
+  oracledb.consistent_gets: {<<: *executions, each: 8.1, sigma: 0.3, twin: oracledb.executions}
+  oracledb.db_block_gets: {<<: *executions, each: 1.1, sigma: 0.3, twin: oracledb.executions}
+  oracledb.buffer_cache.block.gets: {<<: *executions, each: 1.1, sigma: 0.3, twin: oracledb.executions}
+  oracledb.buffer_cache.block.changes: {base: 3, per: calls, load: 1, plus: 9}
+  oracledb.buffer_cache.block.changes.rate: {model: level, base: 3, per: calls, load: 1, plus: 9, noise: 0.12}
+  # One logical read in 350 goes to disk (below). No incident here reads
+  # more blocks, so this ratio stays where its counters put it.
+  oracledb.buffer_cache.utilization: {model: level, base: 99.72, max: 100, noise: 0.0012, load: 0, role: none}
+  oracledb.buffer.requests: {base: 0.5, per: calls, load: 1, plus: 1.5}
+  oracledb.buffer.inspected:
+    base: 0.02
+    per: calls
+    load: 1
+    plus: 0.06
+    weights: {oracledb.buffer.state: {dirty: 0.04}}
+  oracledb.sort.operations:
+    base: 0.06
+    per: calls
+    load: 1
+    plus: 1.6
+    weights: {oracledb.sort.type: {disk: 0}}
+  oracledb.sort.rows: {base: 1.1, per: calls, load: 1, plus: 70}
+  # "Memory Sorts Ratio" is recorded as v$sysmetric has it, in percent.
+  oracledb.sort.ratio: {model: constant, value: 100, attrs: {oracledb.sort.type: [memory]}}
+  # Full scans of long tables are what the nightly jobs do, not the services.
+  oracledb.scan.count:
+    base: 0.0001
+    load: 0
+    rows:
+      - {oracledb.scan.type: table, oracledb.scan.mode: long_tables}
+      - {oracledb.scan.type: table, oracledb.scan.mode: rowid_ranges}
+      - {oracledb.scan.type: table, oracledb.scan.mode: direct_read}
+      - {oracledb.scan.type: index_fast_full, oracledb.scan.mode: full}
+      - {oracledb.scan.type: index_fast_full, oracledb.scan.mode: rowid_ranges}
+      - {oracledb.scan.type: index_fast_full, oracledb.scan.mode: direct_read}
+    weights:
+      oracledb.scan.mode: {long_tables: 0.3, rowid_ranges: 0, direct_read: 0.05}
+  # The rows are those of the dictionary's short tables, which recursive SQL
+  # scans all day.
+  oracledb.scan.table.rows: {base: 380, load: 0}
+  oracledb.lob.operations:
+    base: 0.004
+    load: 0
+    weights: {disk.io.direction: {write: 0.25}}
+
+  # ---- physical I/O of the data files. One logical read in 350 misses the
+  # cache, and a read request fetches one block. The writer takes 1.9 blocks
+  # at a time, three in four of them for a checkpoint; nothing sorts to disk
+  # or loads by direct path, so every block written comes from the cache.
+  oracledb.physical_read_io_requests: &reads {base: 0.02, per: calls, load: 1, plus: 0.48}
+  oracledb.physical_reads: {<<: *reads, each: 1, twin: oracledb.physical_read_io_requests}
+  oracledb.physical_reads_direct: {base: 0.03, load: 0}           # the jobs' LOBs
+  oracledb.physical_write_io_requests: &writes {base: 0.9, per: calls, load: 1, plus: 0.8}
+  oracledb.physical_writes: {<<: *writes, each: 1.9, sigma: 0.3, twin: oracledb.physical_write_io_requests}
+  oracledb.physical_io.cache_writes: {<<: *writes, each: 1.9, sigma: 0.3, twin: oracledb.physical_write_io_requests}
+  oracledb.physical_writes_direct: {base: 0, load: 0}
+  oracledb.checkpoint.buffers: {<<: *writes, each: 1.43, sigma: 0.3, twin: oracledb.physical_write_io_requests}
+  oracledb.checkpoint.completed: {base: 0.0007, load: 0}          # one for each log switch
+  oracledb.physical_operations.rate:
+    model: level
+    per: calls
+    load: 1
+    noise: 0.12
+    cases:
+      - when: {disk.io.direction: read}
+        base: 0.02
+        plus: 0.48
+      - when: {disk.io.direction: write}
+        base: 1.71
+        plus: 1.52
+  # I/O to all files: the above, and the redo log, its archiving and the
+  # control file, which the checkpoint process writes every three seconds
+  # and every v$ query of the monitoring reads.
+  oracledb.physical_io.requests:
+    per: calls
+    load: 1
+    cases:
+      - when: {disk.io.direction: read, disk.io.block_size: all}
+        base: 0.0204
+        plus: 1.88
+      - when: {disk.io.direction: read, disk.io.block_size: multi}    # the archiver reading the log
+        base: 0.0004
+        plus: 0.004
+      - when: {disk.io.direction: write, disk.io.block_size: all}
+        base: 1.4
+        plus: 2.5
+      - when: {disk.io.direction: write, disk.io.block_size: multi}
+        base: 0.42
+        plus: 0.75
+  oracledb.physical_io.requests.rate:
+    model: level
+    per: calls
+    load: 1
+    noise: 0.12
+    cases:
+      - when: {disk.io.direction: read}
+        base: 0.0204
+        plus: 1.88
+      - when: {disk.io.direction: write}
+        base: 1.4
+        plus: 2.5
+  # Bytes, in blocks of 8192 (`base` and `plus` count blocks). What is read
+  # from the data files is exactly the blocks of oracledb.physical_reads.
+  oracledb.physical_io.transferred:
+    per: calls
+    load: 1
+    each: 8192
+    twin: oracledb.physical_read_io_requests
+    cases:
+      - when: {disk.io.direction: read, disk.io.type: buffered}
+        base: 0.02
+        plus: 0.48
+      - when: {disk.io.direction: read, disk.io.type: total}
+        base: 0.0713
+        plus: 3.463
+      - when: {disk.io.direction: write, disk.io.type: buffered}
+        base: 1.71
+        plus: 1.52
+      - when: {disk.io.direction: write, disk.io.type: total}
+        base: 1.852
+        plus: 2.92
+  oracledb.physical_io.transferred.rate:
+    model: level
+    per: calls
+    load: 1
+    noise: 0.12
+    cases:
+      - when: {disk.io.direction: read}
+        base: 584
+        plus: 28370
+      - when: {disk.io.direction: write}
+        base: 15170
+        plus: 23920
+  oracledb.io.requests.rate: {model: level, base: 1.42, per: calls, load: 1, plus: 4.38, noise: 0.12}
+  oracledb.io.throughput.rate: {model: level, base: 15754, per: calls, load: 1, plus: 52290, noise: 0.12}
+  oracledb.io.single_block.read.latency: {model: level, base: 0.0007, noise: 0.2, load: 0.1, role: latency}
+
+  # ---- redo: 840 bytes for an insert and its commit, and 1500 a second of
+  # the instance's own. The log writer writes 2.9 blocks of 512 bytes at a
+  # time, a quarter of that padding.
+  oracledb.redo.size: {base: 420, per: calls, load: 1, plus: 1500}
+  oracledb.redo.size.rate: {model: level, base: 420, per: calls, load: 1, plus: 1500, noise: 0.12}
+  oracledb.redo.operations: &redo_writes {base: 0.5, per: calls, load: 1, plus: 1.2, attrs: {disk.io.direction: [write]}}
+  oracledb.redo.blocks: {<<: *redo_writes, each: 2.9, sigma: 0.4, twin: oracledb.redo.operations}
+  oracledb.redo.time:
+    per: calls
+    load: 1
+    role: latency
+    cases:
+      - when: {oracledb.redo.type: write}             # 0.4 ms a write
+        base: 0.0002
+        plus: 0.00048
+      - when: {oracledb.redo.type: sync}              # 0.6 ms a commit
+        base: 0.0003
+        plus: 0.00003
+      # Next to nothing, until slow storage keeps a checkpoint from finishing
+      # before the next log switch ("Checkpoint not complete" in the alert
+      # log): whoever writes redo then asks for log space and waits a second
+      # for it, half a dozen sessions each time.
+      - when: {oracledb.redo.type: log_space_wait}
+        base: 0.000001
+        surge: 0.009
+  oracledb.redo.requests: {base: 0.00002, per: calls, load: 1, role: latency, surge: 0.009}
+  oracledb.redo.retries: {base: 0.0002, per: calls, load: 1, role: none}
+  oracledb.redo_allocation.utilization: {model: level, base: 99.99, max: 100, noise: 0.0001, load: 0, role: none}
+
+  # ---- SQL*Net: a request of 270 bytes and an answer of 210 for the
+  # services; the monitoring sessions fetch far more than they send.
+  oracledb.sqlnet.io.transferred:
+    base: 0
+    per: calls
+    load: 1
+    cases:
+      - when: {destination.type: client, network.io.direction: receive}
+        base: 270
+        plus: 420
+      - when: {destination.type: client, network.io.direction: transmit}
+        base: 210
+        plus: 2600
+
+  # ---- things a healthy single instance never does
+  oracledb.recovery.blocks: {base: 0, load: 0}
+  oracledb.smon.posts: {base: 0, load: 0}
+  oracledb.ddl_statements_parallelized: {base: 0, load: 0}
+  oracledb.dml_statements_parallelized: {base: 0, load: 0}
+  oracledb.parallel_operations_downgraded_*: {base: 0, load: 0}
+  # ... and the statistics job's parallel queries, a few a night.
+  oracledb.queries_parallelized: {base: 0.0002, load: 0}
+  oracledb.parallel_operations_not_downgraded: {base: 0.0002, load: 0, twin: oracledb.queries_parallelized}
+
+  # ---- the root container's tablespaces (8K blocks, one autoextensible
+  # file each). They hold the dictionary and the instance's own history, not
+  # the services' tables: nothing here follows traffic.
+  oracledb.tablespace_size.limit: {model: constant, value: 34359721984}
+  oracledb.tablespace.limit: {model: constant, value: 34359721984}
+  oracledb.tablespace_size.usage:
+    model: level
+    load: 0
+    noise: 0
+    cases:
+      - when: {tablespace_name: SYSTEM}
+        base: 1297612800
+      - when: {tablespace_name: SYSAUX}        # the workload repository and statistics history: it grows
+        base: 2071592960
+        growth: 0.0005
+      - when: {tablespace_name: UNDOTBS1}      # undo of the instance's own transactions comes and goes
+        base: 117440512
+        noise: 0.08
+      - when: {tablespace_name: TEMP}
+        base: 31457280
+      - when: {tablespace_name: USERS}
+        base: 2818048
+  # Used over maximum size: the same numbers divided by the limit.
+  oracledb.tablespace.utilization:
+    model: level
+    load: 0
+    noise: 0
+    role: none
+    twin: oracledb.tablespace_size.usage
+    cases:
+      - when: {tablespace_name: SYSTEM}
+        base: 0.037766
+      - when: {tablespace_name: SYSAUX}
+        base: 0.060291
+        growth: 0.0005
+      - when: {tablespace_name: UNDOTBS1}
+        base: 0.003418
+        noise: 0.08
+      - when: {tablespace_name: TEMP}
+        base: 0.000916
+      - when: {tablespace_name: USERS}
+        base: 0.000082
+  oracledb.tablespace.status: {model: state, by: oracledb.tablespace.state, current: online}
+  # Used bytes of the data files (4135 MiB allocated), and the same as a
+  # fraction: undo extents count here, so it is more than the tablespaces' sum.
+  oracledb.storage.usage: {model: level, base: 3770482688, load: 0, noise: 0, growth: 0.0003}
+  oracledb.storage.utilization: {model: level, base: 0.8696, load: 0, noise: 0, growth: 0.0003, max: 0.98, role: none}
+  oracledb.recycle_bin.limit: {model: constant, value: 0}
+
+  # ---- ASM: external redundancy, so all free space is usable
+  oracledb.asm.disk_group.capacity:
+    model: constant
+    value: 200Gi
+    weights: {oracledb.asm.disk_group.name: {DATA: 2, RECO: 1}}
+  oracledb.asm.disk_group.free:
+    model: level
+    base: 100Gi
+    load: 0
+    noise: 0.0003
+    growth: -0.0003
+    weights: {oracledb.asm.disk_group.name: {DATA: 3.21, RECO: 1.46}}
+  oracledb.asm.disk_group.usable_free:
+    model: level
+    base: 100Gi
+    load: 0
+    noise: 0.0003
+    growth: -0.0003
+    weights: {oracledb.asm.disk_group.name: {DATA: 3.21, RECO: 1.46}}
+    twin: oracledb.asm.disk_group.free
+  oracledb.asm.disk_group.offline_disks: {model: constant, value: 0}
+  oracledb.asm.disk.errors:
+    base: 0
+    load: 0
+    role: none
+    rows:
+      - {oracledb.asm.disk_group.name: DATA, oracledb.asm.disk.name: DATA_0000}
+      - {oracledb.asm.disk_group.name: DATA, oracledb.asm.disk.name: DATA_0001}
+      - {oracledb.asm.disk_group.name: RECO, oracledb.asm.disk.name: RECO_0000}
+
+logs:
+  # ---- alert_PRODCDB.log. An entry is a timestamp line and the message
+  # under it. Routine entries first: a log switch every twenty minutes or so
+  # (archive_lag_target and the hourly archived log backup), its archiving and
+  # its checkpoint (log_checkpoints_to_alert is on). The run begins at log
+  # sequence 4128 (0x1020), and every line counts on from there for itself.
+  - rate: 0.0007
+    load: 0
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nThread 1 advanced to log sequence {seq:4128} (LGWR switch),  current SCN: {time:unix}{int:10:99}\n  Current log# {g=pick:1|2|3} seq# {seq:4128} mem# 0: +DATA/PRODCDB/ONLINELOG/group_{g}.26{g}.110897765{g}\n  Current log# {g} seq# {seq:4128} mem# 1: +RECO/PRODCDB/ONLINELOG/group_{g}.25{g}.110897765{g}"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  - rate: 0.0007
+    load: 0
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nARC{a=pick:0|1|2|3} (PID:2387{a}): Archived Log entry {seq:8213} added for T-1.S-{seq:4127} ID 0x9b3d6c21 LAD:1"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  - rate: 0.0007
+    load: 0
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nBeginning log switch checkpoint up to RBA [0x{seq:1020}.2.10], SCN: {time:unix}{int:10:99}"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  - rate: 0.0007
+    load: 0
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nCompleted checkpoint up to RBA [0x{seq:1020}.2.10], SCN: {time:unix}{int:10:99}"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  # The hourly backup switches the log itself ...
+  - rate: 0.00028
+    load: 0
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nALTER SYSTEM ARCHIVE LOG"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  # ... and deletes the archived logs it has copied.
+  - rate: 0.0007
+    load: 0
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nDeleted Oracle managed file +RECO/PRODCDB/ARCHIVELOG/{time:year}_{time:month}_{time:day}/thread_1_seq_{seq:4125}.{int:300:899}.1252{int:200000:899999}"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  # The scheduler's maintenance window, in the root and in each PDB, and the
+  # jobs that run in it.
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nSetting Resource Manager plan SCHEDULER[0x4D5{pick:0|1|2|3|4|5|6}]:DEFAULT_MAINTENANCE_PLAN via scheduler window\nSetting Resource Manager CDB plan DEFAULT_MAINTENANCE_PLAN via parameter"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nClosing scheduler window\nClosing Resource Manager plan via scheduler window\nClearing Resource Manager CDB plan via parameter"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: pdb
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{oracle.db.pdb}(3):Setting Resource Manager plan SCHEDULER[0x4D5{pick:0|1|2|3|4|5|6}]:DEFAULT_MAINTENANCE_PLAN via scheduler window"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: pdb
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{oracle.db.pdb}(3):Begin automatic SQL Tuning Advisor run for special tuning task  \"SYS_AUTO_SQL_TUNING_TASK\""
+    attrs: {log.file.name: alert_PRODCDB.log}
+  - rate: 0.0000116
+    load: 0
+    severity: info
+    entity: pdb
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{oracle.db.pdb}(3):End automatic SQL Tuning Advisor run for special tuning task  \"SYS_AUTO_SQL_TUNING_TASK\""
+    attrs: {log.file.name: alert_PRODCDB.log}
+  # A data file of the PDB grows by its next 10 000K: once for some 170 000
+  # calls, and each time from where the last one left it.
+  - rate: 0.000006
+    per: calls
+    severity: info
+    entity: pdb
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{oracle.db.pdb}(3):Resize operation completed for file# 12, fname +DATA/PRODCDB/2A7F0C1E5B8D4E93E0630B000A0C7D15/DATAFILE/users.275.1189422233, old size {seq:1801}0000K, new size {seq:1802}0000K"
+    attrs: {log.file.name: alert_PRODCDB.log}
+
+  # A connection of one of the services that died without a word (a firewall
+  # dropped it, a pod was killed): a few on a normal day.
+  - rate: 0.00003
+    load: 0
+    severity: warn
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n\n\n***********************************************************************\n\nFatal NI connect error 12170.\n\n  VERSION INFORMATION:\n\tTNS for Linux: Version 19.0.0.0.0 - Production\n\tOracle Bequeath NT Protocol Adapter for Linux: Version 19.0.0.0.0 - Production\n\tTCP/IP NT Protocol Adapter for Linux: Version 19.0.0.0.0 - Production\n  Version {version}\n  Time: {time:day}-{time:MON}-{time:year} {time:hms}\n  Tracing not turned on.\n  Tns error struct:\n    ns main err code: 12535\n    \nTNS-12535: TNS:operation timed out\n    ns secondary err code: 12560\n    nt main err code: 505\n    \nTNS-00505: Operation timed out\n    nt secondary err code: 110\n    nt OS err code: 0\n  Client address: (ADDRESS=(PROTOCOL=tcp)(HOST={peer})(PORT={int:32768:60999}))"
+    attrs: {log.file.name: alert_PRODCDB.log}
+    from_topology: {peer: client_address}
+    rows:
+      - {peer: 10.244.3.17}
+  # A client that took longer than inbound_connect_timeout to log on: rare
+  # until the instance is slow. Oracle writes these two entries one after the
+  # other.
+  - rate: 0.00002
+    load: 0.5
+    role: latency
+    surge: 0.004
+    severity: warn
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n\n\n***********************************************************************\n\nFatal NI connect error 12170.\n\n  VERSION INFORMATION:\n\tTNS for Linux: Version 19.0.0.0.0 - Production\n\tOracle Bequeath NT Protocol Adapter for Linux: Version 19.0.0.0.0 - Production\n\tTCP/IP NT Protocol Adapter for Linux: Version 19.0.0.0.0 - Production\n  Version {version}\n  Time: {time:day}-{time:MON}-{time:year} {time:hms}\n  Tracing not turned on.\n  Tns error struct:\n    ns main err code: 12535\n    \nTNS-12535: TNS:operation timed out\n    ns secondary err code: 12606\n    nt main err code: 0\n    nt secondary err code: 0\n    nt OS err code: 0\n  Client address: (ADDRESS=(PROTOCOL=tcp)(HOST={peer})(PORT={int:32768:60999}))"
+    attrs: {log.file.name: alert_PRODCDB.log}
+    from_topology: {peer: client_address}
+    rows:
+      - {peer: 10.244.3.17}
+  - rate: 0.00002
+    load: 0.5
+    role: latency
+    surge: 0.004
+    severity: warn
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nWARNING: inbound connection timed out (ORA-3136)"
+    attrs: {log.file.name: alert_PRODCDB.log}
+
+  # ---- what only an incident writes. A deadlock is the failure the
+  # services' db spans report (ORA-00060): one entry for every failed call,
+  # as oracledb.enqueue_deadlocks counts them.
+  - rate: 0
+    surge: 1
+    per: calls
+    role: errors
+    severity: error
+    entity: pdb
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{oracle.db.pdb}(3):ORA-00060: Deadlock detected. See Note 60.1 at My Oracle Support for Troubleshooting ORA-60 Errors. More info in file /u01/app/oracle/diag/rdbms/prodcdb/PRODCDB/trace/PRODCDB_ora_{int:3200:64000}.trc."
+    attrs: {log.file.name: alert_PRODCDB.log}
+  # Slow storage: the checkpoint of the last log switch is not done when the
+  # next one is due (oracledb.redo.requests counts who then waits), and a
+  # long extract of the audit trail outlives its undo.
+  - rate: 0
+    surge: 0.0007
+    role: latency
+    severity: warn
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nThread 1 cannot allocate new log, sequence {seq:4129}\nCheckpoint not complete\n  Current log# {g=pick:1|2|3} seq# {seq:4128} mem# 0: +DATA/PRODCDB/ONLINELOG/group_{g}.26{g}.110897765{g}\n  Current log# {g} seq# {seq:4128} mem# 1: +RECO/PRODCDB/ONLINELOG/group_{g}.25{g}.110897765{g}"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  - rate: 0.000002
+    load: 0
+    surge: 0.0015
+    role: latency
+    severity: error
+    entity: pdb
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{oracle.db.pdb}(3):ORA-01555 caused by SQL statement below (SQL ID: 3wg7dnzyb5q0u, Query Duration={int:1840:9600} sec, SCN: 0x00000029{hex:8}):\n{oracle.db.pdb}(3):SELECT * FROM unified_audit_trail WHERE event_timestamp > :1 ORDER BY event_timestamp"
+    attrs: {log.file.name: alert_PRODCDB.log}
+  # A storm of connections: the shared pool has nothing left for another
+  # session's state or another cursor ...
+  - rate: 0
+    surge: 0.01
+    role: saturation
+    severity: error
+    entity: pdb
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nErrors in file /u01/app/oracle/diag/rdbms/prodcdb/PRODCDB/trace/PRODCDB_ora_{p=int:3200:64000}.trc  (incident={i=int:184000:189999}) (PDBNAME={oracle.db.pdb}):\nORA-04031: unable to allocate {bytes} bytes of shared memory ({what})\n{oracle.db.pdb}(3):Incident details in: /u01/app/oracle/diag/rdbms/prodcdb/PRODCDB/incident/incdir_{i}/PRODCDB_ora_{p}_i{i}.trc\n{oracle.db.pdb}(3):Use ADRCI or Support Workbench to package the incident.\nSee Note 411.1 at My Oracle Support for error and packaging details."
+    attrs: {log.file.name: alert_PRODCDB.log}
+    rows:
+      - {bytes: "56", what: '"shared pool","unknown object","KKSSP^{int:72:471}","kglseshtTable"'}
+      - {bytes: "56", what: '"shared pool","unknown object","KKSSP^{int:72:471}","kglseshtTable"'}
+      - {bytes: "4160", what: '"shared pool","unknown object","sga heap(1,0)","modification "'}
+      - {bytes: "4096", what: '"shared pool","unknown object","sga heap(2,0)","kglsim object batch"'}
+      - {bytes: "32", what: '"shared pool","unknown object","KGLH0^6c1f3a9e","kglHeapInitialize:temp"'}
+  # ... and the process table is full. Oracle says so once a minute at most:
+  # the rate is low, so that two entries seldom come closer than that.
+  - rate: 0
+    surge: 0.006
+    role: saturation
+    severity: error
+    body: "{time:date}T{time:hms}.{time:us}+00:00\nORA-00020: maximum number of processes (300) exceeded\n ORA-20 errors will not be written to the alert log for\n the next 60 second period. Please look at trace files\n to see all the ORA-20 errors."
+    attrs: {log.file.name: alert_PRODCDB.log}
+
+  # ---- listener.log, the busiest file on the host. Oracle Restart asks the
+  # listener for its status every minute ...
+  - rate: 0.0167
+    load: 0
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{time:day}-{time:MON}-{time:year} {time:hms} * (CONNECT_DATA=(CID=(PROGRAM=)(HOST={node})(USER=grid))(COMMAND=status)(ARGUMENTS=64)(SERVICE=LISTENER)(VERSION=318767104)) * status * 0"
+    attrs: {log.file.name: listener.log}
+  # ... the instances tell it how busy they are ...
+  - rate: 0.0055
+    load: 0.2
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{time:day}-{time:MON}-{time:year} {time:hms} * service_update * {pick:PRODCDB|PRODCDB|PRODCDB|+ASM} * 0"
+    attrs: {log.file.name: listener.log}
+  # ... and every logon goes through it: the rate of oracledb.logons, from
+  # the pods of the services that use the instance.
+  - rate: 0.012
+    load: 0.3
+    severity: info
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{time:day}-{time:MON}-{time:year} {time:hms} * (CONNECT_DATA=(CID=(PROGRAM=JDBC Thin Client)(HOST=__jdbc__)(USER=app))(SERVICE_NAME={svc})) * (ADDRESS=(PROTOCOL=tcp)(HOST={peer})(PORT={int:32768:60999})) * establish * {svc} * 0"
+    attrs: {log.file.name: listener.log}
+    from_topology: {svc: namespace, peer: client_address}
+    rows:
+      - {svc: RISK, peer: 10.244.3.17}
+  # With no process left the instance takes no more connections, and the
+  # pools keep asking.
+  - rate: 0
+    surge: 0.3
+    role: saturation
+    severity: error
+    body: "{time:date}T{time:hms}.{time:us}+00:00\n{time:day}-{time:MON}-{time:year} {time:hms} * (CONNECT_DATA=(CID=(PROGRAM=JDBC Thin Client)(HOST=__jdbc__)(USER=app))(SERVICE_NAME={svc})) * (ADDRESS=(PROTOCOL=tcp)(HOST={peer})(PORT={int:32768:60999})) * establish * {svc} * 12519\nTNS-12519: TNS:no appropriate service handler found"
+    attrs: {log.file.name: listener.log}
+    from_topology: {svc: namespace, peer: client_address}
+    rows:
+      - {svc: RISK, peer: 10.244.3.17}
+
+events:
+  # What the application's sessions were doing when the receiver looked at
+  # v$session: the statements, ids and clients are the ones in the traces
+  # (the text as the receiver's obfuscator leaves it), the address the
+  # pod's. A pluggable database's application service and schema carry its
+  # name. At mean load four looks in ten find a session in a call, and more
+  # the slower the calls are: the active user sessions
+  # oracledb.sessions.usage counts beside the receiver's own. (Calls of half
+  # a millisecond would be caught less often than that; the rate keeps the
+  # samples in sight.)
+  db.server.query_sample:
+    rate: 0.015
+    per: calls
+    load: 1
+    role: latency
+    from_topology: &session
+      db.query.text: obfuscated
+      db.namespace: namespace
+      oracle.db.service: namespace
+      user.name: namespace
+      oracledb.schemaname: namespace
+      oracledb.sql_id: id_base32
+      oracledb.plan_hash_value: id_short
+      oracledb.module: client
+      client.address: client_address
+      network.peer.address: client_address
+    rows:
+      - &lookup_session
+        db.query.text: "SELECT risk_tier, chargeback_count, account_age_days FROM customer_profile WHERE customer_id = :1"
+        db.namespace: RISK
+        oracle.db.service: RISK
+        user.name: RISK
+        oracledb.schemaname: RISK
+        oracledb.sql_id: 4x9m2kqs7d1pz
+        oracledb.plan_hash_value: "2863714589"
+        oracledb.module: fraud-service
+        client.address: 10.244.3.17
+        network.peer.address: 10.244.3.17
+      - &insert_session
+        <<: *lookup_session
+        db.query.text: "INSERT INTO risk_decision ( order_id, customer_id, score, decision, decided_at ) VALUES ( :1, :2, :3, :4, SYSTIMESTAMP )"
+        oracledb.sql_id: bq7r0f5ytn3ga
+        oracledb.plan_hash_value: "0"
+    sets:
+      # A look usually finds the session on the CPU: its statement began
+      # this second, and the receiver blanks the wait it is no longer in.
+      1-running:
+        - oracledb.state: "{pick:WAITED SHORT TIME|WAITED SHORT TIME|WAITED KNOWN TIME}"
+          oracledb.wait_class: ""
+          oracledb.event: ""
+          oracledb.query.wait_time: "0"
+          oracledb.wait.start_time: ""
+          oracledb.duration_sec: "0"
+          oracledb.query.started: "{time:iso}"
+          oracledb.blocking.blocker.sid: ""
+          oracledb.blocking.blocker.root_sid: ""
+          oracledb.blocking.blocker.state: NOT IN WAIT
+          oracledb.blocking.start_time: ""
+          oracledb.blocking.wait_duration: "0"
+      # Eight looks in forty find it waiting instead. The waits are ones a
+      # lookup can meet as well as an insert. (A session that waits for
+      # another's row is the next rule's.)
+      2-waiting: [
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+        # For a block that is not in the cache, or for the client to take
+        # the answer.
+        &read {oracledb.state: WAITING, oracledb.wait_class: User I/O, oracledb.event: db file sequential read, oracledb.query.wait_time: "{float:0.0002:0.0031:4}", oracledb.wait.start_time: "{time:iso}", oracledb.blocking.blocker.state: NO HOLDER},
+        *read, *read,
+        &net {oracledb.state: WAITING, oracledb.wait_class: Network, oracledb.event: "SQL*Net message to client", oracledb.wait.start_time: "{time:iso}", oracledb.blocking.blocker.state: NO HOLDER},
+        *net, *net,
+        # For a moment, behind a session that is parsing the same cursor.
+        {oracledb.state: WAITING, oracledb.wait_class: Concurrency, oracledb.event: "cursor: pin S wait on X", oracledb.query.wait_time: "{float:0.0011:0.0104:4}", oracledb.wait.start_time: "{time:iso}", oracledb.blocking.blocker.sid: "{b=int:72:199}", oracledb.blocking.blocker.root_sid: "{b}", oracledb.blocking.blocker.state: VALID, oracledb.blocking.start_time: "{time:iso}"},
+        # For seconds, behind a job that changes a table the statement uses:
+        # the wait, the statement and the blocking began that many seconds
+        # ago.
+        {oracledb.state: WAITING, oracledb.wait_class: Concurrency, oracledb.event: library cache lock, oracledb.query.wait_time: "{w=int:1:7}.{int:0:9}{int:0:9}{int:0:9}{int:1:9}", oracledb.wait.start_time: "{time:-w:iso}", oracledb.duration_sec: "{w}", oracledb.query.started: "{time:-w:iso}", oracledb.blocking.blocker.sid: "{b=int:72:199}", oracledb.blocking.blocker.root_sid: "{b}", oracledb.blocking.blocker.state: VALID, oracledb.blocking.start_time: "{time:-w:iso}", oracledb.blocking.wait_duration: "{w}"},
+      ]
+    attrs:
+      db.system.name: [oracle]
+      oracledb.status: [ACTIVE]
+      oracledb.blocking.lock.type: [""]       # no enqueue is asked for, no row waited for
+      oracledb.blocking.lock.mode: [""]
+      oracledb.blocking.object.owner: [""]
+      oracledb.blocking.object.name: [""]
+      client.port: ["{port=int:32768:60999}"]
+      network.peer.port: ["{port}"]
+      oracledb.child_number: &child ["0"]
+      oracledb.child_address: &child_address ["00000000A7C1D3E8"]
+      oracledb.sid: ["{int:72:199}"]
+      oracledb.serial: ["{int:1000:65000}"]
+      oracledb.process: &process ["1234"]   # what the thin JDBC driver reports
+      oracledb.program: &program [JDBC Thin Client]
+      oracledb.osuser: &osuser [app]
+      oracledb.procedure_id: &no_procedure_id ["0"]
+      oracledb.procedure_name: &none [""]
+      oracledb.procedure_type: *none
+      db.query.comment_tags: *none
+      # The pool replaces a connection after half an hour: the logon was
+      # that many seconds ago.
+      oracledb.session.duration: ["{logon=int:20:1750}"]
+      oracledb.session.started: ["{time:-logon:iso}"]
+
+  # A session that waits for a row another session has changed and not yet
+  # committed, or (an insert) to see whether the key another has inserted
+  # will be: the receiver says whom it waits for, since when, and for what.
+  # Nothing waits like that while the instance has room. Saturated, it has a
+  # queue: a service holds its transaction open while it waits its turn for
+  # the next statement, and every look finds four of its sessions behind the
+  # one that has had the row longest, a few of them behind another that
+  # waits there too. A wait lasts seconds, and as many times longer as the
+  # instance is slower; the wait, the statement and the blocking began that
+  # long ago. Only a statement that changes rows waits.
+  # The waiters are the storm's own sessions, new ones in every look. The
+  # head of the queue is one session, a worker that is slow to commit: its
+  # sid is the day's (217 on the 17th), so that a day's queues have one
+  # head and another day's another.
+  db.server.query_sample#blocked:
+    rate: 0
+    surge: 0.5                # four in a look at saturation 0.8
+    load: 0
+    role: saturation
+    from_topology:
+      <<: *session
+      oracledb.blocking.object.owner: namespace
+    where: &changes {statement: ["INSERT*", "UPDATE*", "DELETE*", "MERGE*", "*FOR UPDATE*"]}
+    cases:
+      # A changed row is wanted in exclusive mode, and it is the table's.
+      - values:
+          oracledb.blocking.lock.mode: EXCLUSIVE
+          oracledb.blocking.object.name: "{collection}"
+      # An insert asks in share mode, and what it waits on is the index
+      # that holds the key.
+      - when: {operation: INSERT}
+        values:
+          oracledb.blocking.lock.mode: SHARE
+          oracledb.blocking.object.name: "{collection}_PK"
+    rows:
+      - <<: *insert_session
+        oracledb.blocking.object.owner: RISK
+        oracledb.blocking.lock.mode: SHARE
+        oracledb.blocking.object.name: RISK_DECISION_PK
+    keep:
+      w: "{took:4:0.7:0}"       # whole seconds in the wait, as v$session counts them
+    sets:
+      queue:
+        - &behind_head {oracledb.sid: "{int:24:46}{int:0:9}", oracledb.blocking.blocker.sid: "2{time:day}", oracledb.blocking.blocker.root_sid: "2{time:day}"}
+        - *behind_head
+        - *behind_head
+        - *behind_head
+        - *behind_head
+        # Two in seven wait for a row that another waiter changed before it
+        # joined the queue. (The two are never one session: the sid of the
+        # one ends in 0 to 4 and of the other in 5 to 9.)
+        - {oracledb.sid: "{int:24:46}{int:0:4}", oracledb.blocking.blocker.sid: "{int:24:46}{int:5:9}", oracledb.blocking.blocker.root_sid: "2{time:day}"}
+        - {oracledb.sid: "{int:24:46}{int:5:9}", oracledb.blocking.blocker.sid: "{int:24:46}{int:0:4}", oracledb.blocking.blocker.root_sid: "2{time:day}"}
+    attrs:
+      db.system.name: [oracle]
+      oracledb.status: [ACTIVE]
+      oracledb.state: [WAITING]
+      oracledb.wait_class: [Application]
+      oracledb.event: ["enq: TX - row lock contention"]
+      oracledb.query.wait_time: ["{w}.{int:0:9}{int:0:9}{int:0:9}{int:1:9}"]
+      oracledb.wait.start_time: ["{time:-w:iso}"]
+      oracledb.duration_sec: ["{w}"]
+      oracledb.query.started: ["{time:-w:iso}"]
+      oracledb.blocking.blocker.state: [VALID]
+      oracledb.blocking.start_time: ["{time:-w:iso}"]
+      oracledb.blocking.wait_duration: ["{w}"]
+      oracledb.blocking.lock.type: [TX]
+      oracledb.serial: ["{int:1000:65000}"]
+      client.port: ["{port=int:32768:60999}"]
+      network.peer.port: ["{port}"]
+      oracledb.child_number: *child
+      oracledb.child_address: *child_address
+      oracledb.process: *process
+      oracledb.program: *program
+      oracledb.osuser: *osuser
+      oracledb.procedure_id: *no_procedure_id
+      oracledb.procedure_name: *none
+      oracledb.procedure_type: *none
+      db.query.comment_tags: *none
+      # No wait is as long as the session is old.
+      oracledb.session.duration: ["{logon=int:300:1750}"]
+      oracledb.session.started: ["{time:-logon:iso}"]
+
+  # The head of the queue. It is in no call, so a look at the active
+  # sessions would not show it: the receiver adds the sessions that others
+  # wait for and that are idle. What it ran last is the change they wait
+  # for; each look finds it idle for some tens of seconds, as long as its
+  # worker takes to come back and commit (the receiver reports how long,
+  # and nothing of when it logged on).
+  db.server.query_sample#blocker:
+    rate: 0
+    surge: 0.125              # once in a look
+    load: 0
+    role: saturation
+    from_topology: *session
+    where: *changes
+    rows:
+      - *insert_session
+    attrs:
+      db.system.name: [oracle]
+      oracledb.sid: ["2{time:day}"]
+      oracledb.serial: ["1{time:day}{time:month}"]
+      client.port: ["4{time:day}{time:month}"]
+      network.peer.port: ["4{time:day}{time:month}"]
+      oracledb.status: [INACTIVE]
+      oracledb.state: [WAITED KNOWN TIME]
+      oracledb.wait_class: *none
+      oracledb.event: *none
+      oracledb.query.wait_time: ["0"]
+      oracledb.wait.start_time: *none
+      oracledb.duration_sec: ["{took:11:0.5:0}"]
+      oracledb.query.started: *none
+      oracledb.session.started: *none
+      oracledb.session.duration: ["0"]
+      oracledb.blocking.blocker.sid: *none
+      oracledb.blocking.blocker.root_sid: *none
+      oracledb.blocking.blocker.state: *none
+      oracledb.blocking.start_time: *none
+      oracledb.blocking.wait_duration: ["0"]
+      oracledb.blocking.lock.type: *none
+      oracledb.blocking.lock.mode: *none
+      oracledb.blocking.object.owner: *none
+      oracledb.blocking.object.name: *none
+      oracledb.child_number: *child
+      oracledb.child_address: *child_address
+      oracledb.process: *process
+      oracledb.program: *program
+      oracledb.osuser: *osuser
+      oracledb.procedure_id: *no_procedure_id
+      oracledb.procedure_name: *none
+      oracledb.procedure_type: *none
+      db.query.comment_tags: *none
+
+  # What each statement did in the last minute, from v$sql, on the
+  # receiver's timer: every statement the services run, once a minute, with
+  # the executions the traces have of it in that minute, the rows they
+  # touched and the time they took. The executions follow the traffic; the
+  # time follows it too, and an incident that slows the instance (the CPU
+  # time does not: a slow call waits). A minute that had more executions
+  # than usual had as many more rows, and a little more or less of the
+  # rest for each.
+  db.server.top_query:
+    every: 1m
+    at: 20s
+    per: row
+    from_topology:
+      db.query.text: obfuscated
+      db.namespace: namespace
+      oracle.db.service: namespace
+      oracledb.sql_id: id_base32
+      oracledb.plan_hash_value: id_short
+    cases:
+      # A lookup by key: the index's root and leaf, the table's block, and
+      # most of its time not on the CPU.
+      - values:
+          oracledb.command_type: "3"
+          oracledb.executions: "{count:{calls_per_minute}:0.2:0}"
+          oracledb.rows_processed: "{count:{rows_per_minute}:0.2:0}"
+          oracledb.buffer_gets: "{count:{calls_per_minute*4.6}:0.25:0}"
+          oracledb.elapsed_time: "{spent:{seconds_per_minute*0.85}:0.3:6}"
+          oracledb.cpu_time: "{count:{seconds_per_minute*0.3}:0.23:6}"
+      # A change also reads the block it changes in current mode, and
+      # every index of the table.
+      - when: {operation: INSERT}
+        values:
+          oracledb.command_type: "2"
+          oracledb.buffer_gets: "{count:{calls_per_minute*8.2}:0.25:0}"
+      - when: {operation: UPDATE}
+        values:
+          oracledb.command_type: "6"
+          oracledb.buffer_gets: "{count:{calls_per_minute*7.4}:0.25:0}"
+      - when: {operation: DELETE}
+        values:
+          oracledb.command_type: "7"
+          oracledb.buffer_gets: "{count:{calls_per_minute*9.1}:0.25:0}"
+      - when: {operation: MERGE}
+        values:
+          oracledb.command_type: "189"
+          oracledb.buffer_gets: "{count:{calls_per_minute*9.8}:0.25:0}"
+    rows:
+      - db.query.text: "SELECT risk_tier, chargeback_count, account_age_days FROM customer_profile WHERE customer_id = :1"
+        db.namespace: RISK
+        oracle.db.service: RISK
+        oracledb.sql_id: 4x9m2kqs7d1pz
+        oracledb.plan_hash_value: "2863714589"
+        oracledb.command_type: "3"
+        oracledb.executions: "{count:13:0.2:0}"
+        oracledb.rows_processed: "{count:13:0.2:0}"
+        oracledb.buffer_gets: "{count:60:0.25:0}"
+        oracledb.elapsed_time: "{spent:0.066:0.3:6}"
+        oracledb.cpu_time: "{count:0.023:0.23:6}"
+      - db.query.text: "INSERT INTO risk_decision ( order_id, customer_id, score, decision, decided_at ) VALUES ( :1, :2, :3, :4, SYSTIMESTAMP )"
+        db.namespace: RISK
+        oracle.db.service: RISK
+        oracledb.sql_id: bq7r0f5ytn3ga
+        oracledb.plan_hash_value: "0"
+        oracledb.command_type: "2"
+        oracledb.executions: "{count:13:0.2:0}"
+        oracledb.rows_processed: "{count:13:0.2:0}"
+        oracledb.buffer_gets: "{count:107:0.25:0}"
+        oracledb.elapsed_time: "{spent:0.055:0.3:6}"
+        oracledb.cpu_time: "{count:0.02:0.23:6}"
+    sets:
+      # Nearly every block is in the cache; a read that is not waits for
+      # the disk, and longer while the instance is slow.
+      disk:
+        - &cached {oracledb.disk_reads: "0", oracledb.physical_read_requests: "0", oracledb.physical_read_bytes: "0", oracledb.user_io_wait_time: "0"}
+        - *cached
+        - *cached
+        - *cached
+        - *cached
+        - {oracledb.disk_reads: "1", oracledb.physical_read_requests: "1", oracledb.physical_read_bytes: "8192", oracledb.user_io_wait_time: "{took:0.00033:0.25:6}"}
+        - {oracledb.disk_reads: "2", oracledb.physical_read_requests: "2", oracledb.physical_read_bytes: "16384", oracledb.user_io_wait_time: "{took:0.00068:0.2:6}"}
+    attrs:
+      db.system.name: [oracle]
+      db.server.name: ["{address}"]
+      oracledb.query_plan: []               # the receiver sends the plan as db.server.query_plan
+      oracledb.child_number: *child
+      oracledb.child_address: *child_address
+      oracledb.application_wait_time: ["0"]
+      oracledb.concurrency_wait_time: ["0"]
+      oracledb.cluster_wait_time: ["0"]
+      oracledb.direct_reads: ["0"]
+      oracledb.direct_writes: ["0"]
+      oracledb.physical_write_requests: ["0"]
+      oracledb.physical_write_bytes: ["0"]
+      oracledb.procedure_execution_count: ["0"]
+      oracledb.procedure_id: *no_procedure_id
+      oracledb.procedure_name: *none
+      oracledb.procedure_type: *none
+      db.query.comment_tags: *none
+      # The cursors were loaded when the month's partition was added.
+      oracledb.plan.first_load: ["{time:year}-{time:month}-01T00:00:07Z"]
+      oracledb.plan.last_load: ["{time:year}-{time:month}-01T00:00:07Z"]
+
+  # The plan of each of those statements, as rows of
+  # v$sql_plan_statistics_all: the receiver sends it with every top query,
+  # so as often. A plan suits its statement: by what the statement does,
+  # and for the lookup known here by what it is.
+  db.server.query_plan:
+    every: 1m
+    at: 20s
+    per: row
+    from_topology:
+      oracledb.sql_id: id_base32
+      oracledb.plan_hash_value: id_short
+      db.namespace: namespace
+    cases:
+      # A lookup by primary key ...
+      - values:
+          oracledb.query_plan: '[{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"2","CPU_COST":"","DEPTH":"0","FILTER_PREDICATES":"","ID":"0","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"","OBJECT_TYPE":"","OPERATION":"SELECT STATEMENT","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"","PARTITION_START":"","PARTITION_STOP":"","POSITION":"2","PROJECTION":"","STARTS":""},{"ACCESS_PREDICATES":"","BYTES":"19","CARDINALITY":"1","COST":"2","CPU_COST":"15463","DEPTH":"1","FILTER_PREDICATES":"","ID":"1","IO_COST":"2","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"{collection}","OBJECT_TYPE":"TABLE","OPERATION":"TABLE ACCESS","OPTIONS":"BY INDEX ROWID","OUTPUT_ROWS":"","PARENT_ID":"0","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"","STARTS":""},{"ACCESS_PREDICATES":"\"ID\"=:1","BYTES":"","CARDINALITY":"1","COST":"1","CPU_COST":"8171","DEPTH":"2","FILTER_PREDICATES":"","ID":"2","IO_COST":"1","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"{collection}_PK","OBJECT_TYPE":"INDEX (UNIQUE)","OPERATION":"INDEX","OPTIONS":"UNIQUE SCAN","OUTPUT_ROWS":"","PARENT_ID":"1","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"\"{collection}\".ROWID[ROWID,10]","STARTS":""}]'
+      # ... a single-row insert, and a change of the row with a key.
+      - when: {operation: INSERT}
+        values:
+          oracledb.query_plan: '[{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"1","CPU_COST":"","DEPTH":"0","FILTER_PREDICATES":"","ID":"0","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"","OBJECT_TYPE":"","OPERATION":"INSERT STATEMENT","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"","STARTS":""},{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"","CPU_COST":"","DEPTH":"1","FILTER_PREDICATES":"","ID":"1","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"{collection}","OBJECT_TYPE":"","OPERATION":"LOAD TABLE CONVENTIONAL","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"0","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"","STARTS":""}]'
+      - when: {operation: UPDATE}
+        values:
+          oracledb.query_plan: '[{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"1","CPU_COST":"","DEPTH":"0","FILTER_PREDICATES":"","ID":"0","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"","OBJECT_TYPE":"","OPERATION":"UPDATE STATEMENT","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"","STARTS":""},{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"","CPU_COST":"","DEPTH":"1","FILTER_PREDICATES":"","ID":"1","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"{collection}","OBJECT_TYPE":"","OPERATION":"UPDATE","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"0","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"","STARTS":""},{"ACCESS_PREDICATES":"\"ID\"=:1","BYTES":"13","CARDINALITY":"1","COST":"1","CPU_COST":"8171","DEPTH":"2","FILTER_PREDICATES":"","ID":"2","IO_COST":"1","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"{collection}_PK","OBJECT_TYPE":"INDEX (UNIQUE)","OPERATION":"INDEX","OPTIONS":"UNIQUE SCAN","OUTPUT_ROWS":"","PARENT_ID":"1","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"\"{collection}\".ROWID[ROWID,10]","STARTS":""}]'
+      - when: {operation: DELETE}
+        values:
+          oracledb.query_plan: '[{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"1","CPU_COST":"","DEPTH":"0","FILTER_PREDICATES":"","ID":"0","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"","OBJECT_TYPE":"","OPERATION":"DELETE STATEMENT","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"","STARTS":""},{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"","CPU_COST":"","DEPTH":"1","FILTER_PREDICATES":"","ID":"1","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"{collection}","OBJECT_TYPE":"","OPERATION":"DELETE","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"0","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"","STARTS":""},{"ACCESS_PREDICATES":"\"ID\"=:1","BYTES":"13","CARDINALITY":"1","COST":"1","CPU_COST":"8171","DEPTH":"2","FILTER_PREDICATES":"","ID":"2","IO_COST":"1","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"{collection}_PK","OBJECT_TYPE":"INDEX (UNIQUE)","OPERATION":"INDEX","OPTIONS":"UNIQUE SCAN","OUTPUT_ROWS":"","PARENT_ID":"1","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"\"{collection}\".ROWID[ROWID,10]","STARTS":""}]'
+      - when: {statement: "SELECT risk_tier, chargeback_count, account_age_days FROM customer_profile*"}
+        values:
+          oracledb.query_plan: &profile_plan '[{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"2","CPU_COST":"","DEPTH":"0","FILTER_PREDICATES":"","ID":"0","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"","OBJECT_TYPE":"","OPERATION":"SELECT STATEMENT","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"","PARTITION_START":"","PARTITION_STOP":"","POSITION":"2","PROJECTION":"","STARTS":""},{"ACCESS_PREDICATES":"","BYTES":"19","CARDINALITY":"1","COST":"2","CPU_COST":"15463","DEPTH":"1","FILTER_PREDICATES":"","ID":"1","IO_COST":"2","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"CUSTOMER_PROFILE","OBJECT_TYPE":"TABLE","OPERATION":"TABLE ACCESS","OPTIONS":"BY INDEX ROWID","OUTPUT_ROWS":"","PARENT_ID":"0","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"\"RISK_TIER\"[VARCHAR2,12], \"CHARGEBACK_COUNT\"[NUMBER,22], \"ACCOUNT_AGE_DAYS\"[NUMBER,22]","STARTS":""},{"ACCESS_PREDICATES":"\"CUSTOMER_ID\"=:1","BYTES":"","CARDINALITY":"1","COST":"1","CPU_COST":"8171","DEPTH":"2","FILTER_PREDICATES":"","ID":"2","IO_COST":"1","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"CUSTOMER_PROFILE_PK","OBJECT_TYPE":"INDEX (UNIQUE)","OPERATION":"INDEX","OPTIONS":"UNIQUE SCAN","OUTPUT_ROWS":"","PARENT_ID":"1","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"\"CUSTOMER_PROFILE\".ROWID[ROWID,10]","STARTS":""}]'
+    rows:
+      - oracledb.sql_id: 4x9m2kqs7d1pz
+        oracledb.plan_hash_value: "2863714589"
+        db.namespace: RISK
+        oracledb.query_plan: *profile_plan
+      - oracledb.sql_id: bq7r0f5ytn3ga
+        oracledb.plan_hash_value: "0"
+        db.namespace: RISK
+        oracledb.query_plan: '[{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"1","CPU_COST":"","DEPTH":"0","FILTER_PREDICATES":"","ID":"0","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"","OBJECT_TYPE":"","OPERATION":"INSERT STATEMENT","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"","STARTS":""},{"ACCESS_PREDICATES":"","BYTES":"","CARDINALITY":"","COST":"","CPU_COST":"","DEPTH":"1","FILTER_PREDICATES":"","ID":"1","IO_COST":"","LAST_CR_BUFFER_GETS":"","LAST_CU_BUFFER_GETS":"","LAST_ELAPSED_TIME":"","LAST_OUTPUT_ROWS":"","LAST_STARTS":"","OBJECT_NAME":"RISK_DECISION","OBJECT_TYPE":"","OPERATION":"LOAD TABLE CONVENTIONAL","OPTIONS":"","OUTPUT_ROWS":"","PARENT_ID":"0","PARTITION_START":"","PARTITION_STOP":"","POSITION":"1","PROJECTION":"","STARTS":""}]'
+    attrs:
+      db.system.name: [oracle]
+      oracledb.child_number: *child
+      oracledb.child_address: *child_address
+
+  # v$session_event on the receiver's timer: what each session has waited
+  # for since it logged on, idle waits left out, times in whole hundredths
+  # of a second. Half the rows are of the services' pooled sessions, at most
+  # half an hour old; the others are of background processes, a month old
+  # and in no container, and of the receiver's own session in the root. A
+  # background session keeps its sid, serial and time waited from one look
+  # to the next, and its busiest counts rise.
+  db.server.session.wait_sample:
+    rate: 0.6
+    load: 0
+    from_topology: {db.namespace: namespace}
+    rows:
+      - {db.namespace: RISK}
+    sets:
+      wait:
+        - &tonet {oracledb.sid: "{int:72:471}", oracledb.serial: "{int:1000:65000}", oracledb.event: "SQL*Net message to client", oracledb.wait_class: Network, oracledb.wait.count: "{int:3:66}", oracledb.wait.timeouts: "0", oracledb.wait.duration: "0"}
+        - *tonet
+        - *tonet
+        - *tonet
+        - &sync {<<: *tonet, oracledb.event: log file sync, oracledb.wait_class: Commit, oracledb.wait.count: "{int:1:8}"}
+        - *sync
+        - &sync2 {<<: *sync, oracledb.wait.count: "{int:9:24}", oracledb.wait.duration: "0.01"}
+        - *sync2
+        - &files {<<: *tonet, oracledb.event: Disk file operations I/O, oracledb.wait_class: User I/O, oracledb.wait.count: "{int:1:3}"}
+        - *files
+        - *files
+        - &read1 {<<: *tonet, oracledb.event: db file sequential read, oracledb.wait_class: User I/O, oracledb.wait.count: "{int:1:6}"}
+        - *read1
+        - &other {<<: *tonet, oracledb.event: events in waitclass Other, oracledb.wait_class: Other, oracledb.wait.count: "{int:1:12}"}
+        - *other
+        - {<<: *tonet, oracledb.event: "SQL*Net break/reset to client", oracledb.wait_class: Application, oracledb.wait.count: "2"}
+        - {<<: *tonet, oracledb.event: "library cache: mutex X", oracledb.wait_class: Concurrency, oracledb.wait.count: "{int:1:3}"}
+        - {<<: *tonet, oracledb.event: "cursor: pin S wait on X", oracledb.wait_class: Concurrency, oracledb.wait.count: "1", oracledb.wait.duration: "0.01"}
+        # An insert of a key another session had inserted and not yet committed.
+        - {<<: *tonet, oracledb.event: "enq: TX - row lock contention", oracledb.wait_class: Application, oracledb.wait.count: "1", oracledb.wait.duration: "{float:0.12:2.87:2}"}
+        # The database writer, the log writer, the checkpoint process ...
+        - &dbw0 {db.namespace: "", oracledb.sid: "9", oracledb.serial: "37402", oracledb.event: db file parallel write, oracledb.wait_class: System I/O, oracledb.wait.count: "{seq:2150400}", oracledb.wait.timeouts: "0", oracledb.wait.duration: "322.9"}
+        - {<<: *dbw0, oracledb.event: db file async I/O submit, oracledb.wait.count: "2150311", oracledb.wait.duration: "18.44"}
+        - &lgwr {<<: *dbw0, oracledb.sid: "10", oracledb.serial: "54167", oracledb.event: log file parallel write, oracledb.wait.count: "{seq:3442000}", oracledb.wait.duration: "1204.37"}
+        - {<<: *lgwr, oracledb.event: control file parallel write, oracledb.wait.count: "7446", oracledb.wait.duration: "6.18"}
+        - {<<: *lgwr, oracledb.event: events in waitclass Other, oracledb.wait_class: Other, oracledb.wait.count: "1873", oracledb.wait.duration: "0.02"}
+        - &ckpt {<<: *dbw0, oracledb.sid: "12", oracledb.serial: "25631", oracledb.event: control file parallel write, oracledb.wait.count: "{seq:861300}", oracledb.wait.duration: "1047.52"}
+        - {<<: *ckpt, oracledb.event: control file sequential read, oracledb.wait.count: "287114", oracledb.wait.duration: "21.86"}
+        # ... the system monitor, the manageability monitor, which starts a
+        # helper process for most of what it does ...
+        - {<<: *dbw0, oracledb.sid: "14", oracledb.serial: "60215", oracledb.event: db file sequential read, oracledb.wait_class: User I/O, oracledb.wait.count: "2518", oracledb.wait.duration: "1.6"}
+        - &mmon {<<: *dbw0, oracledb.sid: "17", oracledb.serial: "4423", oracledb.event: control file sequential read, oracledb.wait.count: "143902", oracledb.wait.duration: "9.71"}
+        - {<<: *mmon, oracledb.event: os thread startup, oracledb.wait_class: Concurrency, oracledb.wait.count: "8612", oracledb.wait.duration: "172.24"}
+        - {<<: *mmon, oracledb.event: db file sequential read, oracledb.wait_class: User I/O, oracledb.wait.count: "9120", oracledb.wait.duration: "5.47"}
+        # ... an archiver and the job queue coordinator.
+        - &arc1 {<<: *dbw0, oracledb.sid: "25", oracledb.serial: "11877", oracledb.event: Log archive I/O, oracledb.wait.count: "12264", oracledb.wait.duration: "53.11"}
+        - {<<: *arc1, oracledb.event: log file sequential read, oracledb.wait.count: "9930", oracledb.wait.duration: "12.4"}
+        - {<<: *arc1, oracledb.event: control file sequential read, oracledb.wait.count: "64511", oracledb.wait.duration: "4.02"}
+        - {<<: *dbw0, oracledb.sid: "31", oracledb.serial: "2966", oracledb.event: os thread startup, oracledb.wait_class: Concurrency, oracledb.wait.count: "2890", oracledb.wait.duration: "66.47"}
+        # The receiver's own session, logged on to the root.
+        - &otel {<<: *dbw0, db.namespace: CDB$ROOT, oracledb.sid: "268", oracledb.serial: "30517", oracledb.event: "SQL*Net message to client", oracledb.wait_class: Network, oracledb.wait.count: "{seq:158200}", oracledb.wait.duration: "0.31"}
+        - {<<: *otel, oracledb.event: control file sequential read, oracledb.wait_class: System I/O, oracledb.wait.count: "211536", oracledb.wait.duration: "14.2"}
+    attrs:
+      db.system.name: [oracle]
+
+  # PL/SQL that ran SQL in the last minute: the DBA's own housekeeping in the
+  # PDB, a logon trigger and a snapshot of tablespace usage that a scheduler
+  # job takes every five minutes. The numbers are the minute's. The services
+  # call no stored procedures. The trigger is reported in the minutes that
+  # had a logon; the snapshot (the next rule) at the collection after it ran.
+  db.server.top_procedure:
+    rate: 0.0086
+    load: 0
+    rows:
+      - &trigger
+        oracledb.procedure_id: "78431"
+        oracledb.procedure_name: DBAMON.LOGON_HISTORY_TRG
+        oracledb.procedure_type: TRIGGER
+        oracledb.procedure.schema.name: DBAMON
+        oracledb.procedure_execution_count: "1"
+        oracledb.cpu_time: "{float:0.000094:0.000213:6}"
+        oracledb.elapsed_time: "{float:0.000231:0.000518:6}"
+        oracledb.buffer_gets: "{int:7:13}"
+        oracledb.rows_processed: "1"
+        oracledb.procedure.last_active_time: "{time:-58:iso}"
+        oracledb.procedure.first_load_time: "{time:year}-{time:month}-01T00:00:05Z"
+      - *trigger
+      - *trigger
+      - &trigger2
+        oracledb.procedure_id: "78431"
+        oracledb.procedure_name: DBAMON.LOGON_HISTORY_TRG
+        oracledb.procedure_type: TRIGGER
+        oracledb.procedure.schema.name: DBAMON
+        oracledb.procedure_execution_count: "2"
+        oracledb.cpu_time: "{float:0.000188:0.000426:6}"
+        oracledb.elapsed_time: "{float:0.000462:0.001036:6}"
+        oracledb.buffer_gets: "{int:14:26}"
+        oracledb.rows_processed: "2"
+        oracledb.procedure.last_active_time: "{time:-58:iso}"
+        oracledb.procedure.first_load_time: "{time:year}-{time:month}-01T00:00:05Z"
+      - *trigger2
+    attrs: &procedure_figures
+      db.system.name: [oracle]
+      db.namespace: {topology: namespaces, default: [RISK]}
+      db.server.name: ["{address}"]
+      oracle.db.service: [SYS$USERS]        # what the cursors were first parsed under: a job, a local logon
+      oracledb.disk_reads: ["0"]
+      oracledb.physical_read_bytes: ["0"]
+      oracledb.direct_writes: ["0"]
+      oracledb.physical_write_bytes: ["0"]
+
+  # The job runs at two seconds past every fifth minute, and the receiver
+  # collects at twenty past.
+  db.server.top_procedure#snapshot:
+    every: 5m
+    at: 20s
+    keep:
+      ago: "{int:18:18}"
+    rows:
+      - oracledb.procedure_id: "78412"
+        oracledb.procedure_name: DBAMON.SNAP_TABLESPACE_USAGE
+        oracledb.procedure_type: PROCEDURE
+        oracledb.procedure.schema.name: DBAMON
+        oracledb.procedure_execution_count: "1"
+        oracledb.cpu_time: "{float:0.0118:0.0246:6}"
+        oracledb.elapsed_time: "{float:0.0262:0.0417:6}"
+        oracledb.buffer_gets: "{int:1370:2740}"
+        oracledb.rows_processed: "5"
+        oracledb.procedure.last_active_time: "{time:-ago:iso}"
+        oracledb.procedure.first_load_time: "{time:year}-{time:month}-01T00:05:02Z"
+    attrs: *procedure_figures
+
+  # Their source, from dba_source: the receiver sends it with every top
+  # procedure.
+  db.server.procedure_definition:
+    rate: 0.0086
+    load: 0
+    rows:
+      - &trigger_source
+        oracledb.procedure_id: "78431"
+        oracledb.procedure_name: DBAMON.LOGON_HISTORY_TRG
+        oracledb.procedure.definition: |-
+          TRIGGER logon_history_trg
+          AFTER LOGON ON DATABASE
+          BEGIN
+            IF SYS_CONTEXT('USERENV', 'SESSION_USER') NOT IN ('SYS', 'SYSTEM', 'DBSNMP') THEN
+              INSERT INTO dbamon.logon_history (logon_time, username, osuser, machine, program)
+              VALUES (SYSTIMESTAMP, SYS_CONTEXT('USERENV', 'SESSION_USER'), SYS_CONTEXT('USERENV', 'OS_USER'),
+                      SYS_CONTEXT('USERENV', 'HOST'), SYS_CONTEXT('USERENV', 'CLIENT_PROGRAM_NAME'));
+            END IF;
+          END;
+      - *trigger_source
+      - *trigger_source
+      - *trigger_source
+      - *trigger_source
+    attrs: &definition_attrs
+      db.system.name: [oracle]
+      db.namespace: {topology: namespaces, default: [RISK]}
+
+  db.server.procedure_definition#snapshot:
+    every: 5m
+    at: 20s
+    rows:
+      - oracledb.procedure_id: "78412"
+        oracledb.procedure_name: DBAMON.SNAP_TABLESPACE_USAGE
+        oracledb.procedure.definition: |-
+          PROCEDURE snap_tablespace_usage
+          AS
+          BEGIN
+            INSERT INTO dbamon.tablespace_usage_hist (snap_time, tablespace_name, used_bytes, max_bytes, used_percent)
+            SELECT SYSTIMESTAMP, m.tablespace_name, m.used_space * t.block_size, m.tablespace_size * t.block_size, m.used_percent
+              FROM dba_tablespace_usage_metrics m
+              JOIN dba_tablespaces t ON t.tablespace_name = m.tablespace_name;
+            COMMIT;
+          END snap_tablespace_usage;
+    attrs: *definition_attrs

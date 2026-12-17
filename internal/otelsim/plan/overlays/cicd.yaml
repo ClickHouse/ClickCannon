@@ -1,0 +1,552 @@
+# The delivery pipeline of the shop's services: GitHub Actions workflows that
+# run on six self-hosted runners in the cluster (an actions-runner-controller
+# scale set, shop-runners, held at six), as a small service of the platform
+# team reports them. It receives GitHub's workflow_run and workflow_job
+# webhooks, turns them into the CI/CD metrics and logs every run and job
+# that finishes; once a minute it asks GitHub for the runners.
+#
+# Every service repository (the vcs overlay lists them) uses the same five
+# workflows, so the metrics are per workflow name, over all repositories:
+#   CI                     on every push to a pull request, on main, and nightly
+#                          (jobs lint, unit-tests, integration-tests)
+#   CodeQL                 on every push to a pull request and on main
+#   Build and Push Image   on main, after a merge
+#   Deploy to Staging      when the image is built
+#   Deploy to Production   by hand, a couple of times a day
+# The vcs overlay has about 31 pull requests merged a week, 4 or 5 a day; with
+# the pushes before each merge that is some 77 runs a day. CI/CD follows the
+# engineers' day, which is roughly the shop's (load 0.8), and not its traffic:
+# no `per: calls` here.
+#
+# What GitHub does not have is left out: a run is queued (pending) or in
+# progress (executing), never finalizing.
+unit: cicd
+
+resource:
+  service.name: actions-telemetry
+  service.namespace: platform
+  service.version: 1.8.2
+  service.instance.id: "actions-telemetry-{i}"
+  telemetry.sdk.language: go
+  telemetry.sdk.name: opentelemetry
+  telemetry.sdk.version: 1.38.0
+  vcs.provider.name: github
+  vcs.owner.name: example-shop
+
+dimensions:
+  # The weights are runs a day.
+  cicd.pipeline.name:
+    values: [CI, CodeQL, Build and Push Image, Deploy to Staging, Deploy to Production]
+    weights: {CI: 40, CodeQL: 25, Build and Push Image: 5, Deploy to Staging: 5, Deploy to Production: 2}
+
+defaults:
+  # The semantic conventions report these about a pipeline entity; the
+  # service reports them itself, with the pipeline's name on each point.
+  entity: instance
+  # The runners are in the shop's cluster: when it is slow or full, builds
+  # take longer and wait for a runner, and the rules below say so. They do
+  # not fail because the shop does.
+  role: none
+
+metrics:
+  # Every run is observed twice when it ends: how long it waited for a runner
+  # (pending) and how long it then took (executing, with its result).
+  # 0.00001157 a second is one a day, and the weights of cicd.pipeline.name
+  # make that each workflow's runs a day. Three runs in a hundred fail; of
+  # CI's, about one in eight fails its tests or its linter, one in twenty is
+  # cancelled by a newer push to the same pull request, and now and then one
+  # hits the 30 minute limit of its integration tests. The rule's own median
+  # is Deploy to Staging's.
+  #
+  # The failed runs are the ones cicd.pipeline.run.errors counts. The twin is
+  # declared on this side because a series is matched to its twin by the
+  # attributes of the two that this metric has more of.
+  cicd.pipeline.run.duration:
+    model: distribution
+    base: 0.00001157
+    load: 0.8
+    noise: 0
+    median: 360
+    sigma: 0.4
+    twin: cicd.pipeline.run.errors
+    rows:
+      - {cicd.pipeline.name: CI, cicd.pipeline.run.state: pending, cicd.pipeline.result: ~, error.type: ~}
+      - {cicd.pipeline.name: CodeQL, cicd.pipeline.run.state: pending, cicd.pipeline.result: ~, error.type: ~}
+      - {cicd.pipeline.name: Build and Push Image, cicd.pipeline.run.state: pending, cicd.pipeline.result: ~, error.type: ~}
+      - {cicd.pipeline.name: Deploy to Staging, cicd.pipeline.run.state: pending, cicd.pipeline.result: ~, error.type: ~}
+      - {cicd.pipeline.name: Deploy to Production, cicd.pipeline.run.state: pending, cicd.pipeline.result: ~, error.type: ~}
+      - {cicd.pipeline.name: CI, cicd.pipeline.run.state: executing, cicd.pipeline.result: success, error.type: ~}
+      - {cicd.pipeline.name: CodeQL, cicd.pipeline.run.state: executing, cicd.pipeline.result: success, error.type: ~}
+      - {cicd.pipeline.name: Build and Push Image, cicd.pipeline.run.state: executing, cicd.pipeline.result: success, error.type: ~}
+      - {cicd.pipeline.name: Deploy to Staging, cicd.pipeline.run.state: executing, cicd.pipeline.result: success, error.type: ~}
+      - {cicd.pipeline.name: Deploy to Production, cicd.pipeline.run.state: executing, cicd.pipeline.result: success, error.type: ~}
+      - {cicd.pipeline.name: CI, cicd.pipeline.run.state: executing, cicd.pipeline.result: failure, error.type: failure}
+      - {cicd.pipeline.name: CodeQL, cicd.pipeline.run.state: executing, cicd.pipeline.result: failure, error.type: failure}
+      - {cicd.pipeline.name: Build and Push Image, cicd.pipeline.run.state: executing, cicd.pipeline.result: failure, error.type: failure}
+      - {cicd.pipeline.name: Deploy to Staging, cicd.pipeline.run.state: executing, cicd.pipeline.result: failure, error.type: failure}
+      - {cicd.pipeline.name: Deploy to Production, cicd.pipeline.run.state: executing, cicd.pipeline.result: failure, error.type: failure}
+      - {cicd.pipeline.name: CI, cicd.pipeline.run.state: executing, cicd.pipeline.result: timeout, error.type: timed_out}
+      - {cicd.pipeline.name: CI, cicd.pipeline.run.state: executing, cicd.pipeline.result: cancellation, error.type: ~}
+    weights:
+      cicd.pipeline.result: {success: 0.97}
+      error.type: {failure: 0.03}
+    cases:
+      - {when: {cicd.pipeline.name: CI}, median: 370}
+      - {when: {cicd.pipeline.name: CodeQL}, median: 275}
+      - {when: {cicd.pipeline.name: Build and Push Image}, median: 295}
+      - {when: {cicd.pipeline.name: Deploy to Production}, median: 450}
+      # CI's runs a day: 32.9 succeed, 4.8 fail, 0.29 time out, 2 are cancelled.
+      - {when: {cicd.pipeline.name: CI, cicd.pipeline.result: success}, base: 0.000381}
+      - {when: {cicd.pipeline.name: CI, error.type: failure}, base: 0.0000556, median: 330, sigma: 0.45}
+      - {when: {cicd.pipeline.name: CI, error.type: timed_out}, base: 0.00000336, median: 1830, sigma: 0.01}
+      - {when: {cicd.pipeline.name: CI, cicd.pipeline.result: cancellation}, base: 0.0000231, median: 95, sigma: 0.6}
+      # The wait for a runner is seconds, and more when all six are taken.
+      - {when: {cicd.pipeline.run.state: pending}, median: 6, sigma: 0.7, role: saturation}
+      - {when: {cicd.pipeline.run.state: executing}, role: latency}
+
+  # Runs that did not succeed, by GitHub's conclusion: the failed runs of the
+  # histogram above, with the same numbers.
+  cicd.pipeline.run.errors:
+    model: rate
+    base: 0.00001157
+    load: 0.8
+    noise: 0
+    rows:
+      - {cicd.pipeline.name: CI, error.type: failure}
+      - {cicd.pipeline.name: CI, error.type: timed_out}
+      - {cicd.pipeline.name: CodeQL, error.type: failure}
+      - {cicd.pipeline.name: Build and Push Image, error.type: failure}
+      - {cicd.pipeline.name: Deploy to Staging, error.type: failure}
+      - {cicd.pipeline.name: Deploy to Production, error.type: failure}
+    weights:
+      error.type: {failure: 0.03}
+    cases:
+      - {when: {cicd.pipeline.name: CI, error.type: failure}, base: 0.0000556}
+      - {when: {cicd.pipeline.name: CI, error.type: timed_out}, base: 0.00000336}
+
+  # Runs under way: runs a day times their mean duration, as a share of a day
+  # (CI: 40 x 401 s / 86400), and the few seconds each waits for a runner.
+  # With every runner taken a workflow has one run on them and others waiting.
+  cicd.pipeline.run.active:
+    model: level
+    base: 1
+    load: 0.8
+    noise: 0.1
+    role: saturation
+    attrs: {cicd.pipeline.run.state: [pending, executing]}
+    weights:
+      cicd.pipeline.run.state: {pending: 0.02, executing: 1}
+      cicd.pipeline.name: {CI: 0.186, CodeQL: 0.087, Build and Push Image: 0.0185, Deploy to Staging: 0.0227, Deploy to Production: 0.0114}
+    cases:
+      - {when: {cicd.pipeline.run.state: executing}, max: 1}
+      - {when: {cicd.pipeline.run.state: pending}, surge: 20}
+
+  # Trouble in the runner machinery itself, a few times a day (the weights):
+  # the scale set's listener gets a 503 from GitHub's job queue, the
+  # controller loses an update race on a runner object, a runner pod is
+  # killed for memory. When GitHub's API is failing the listener, which polls
+  # it all the time, sees it first; a full cluster kills more runner pods.
+  cicd.system.errors:
+    model: rate
+    base: 0.00001157
+    load: 0.5
+    noise: 0
+    role: errors
+    rows:
+      - {cicd.system.component: listener, error.type: "503"}
+      - {cicd.system.component: controller, error.type: "409"}
+      - {cicd.system.component: runner, error.type: OOMKilled}
+    weights: {cicd.system.component: {listener: 3, controller: 6, runner: 0.4}}
+    cases:
+      - {when: {cicd.system.component: listener}, surge: 0.05}
+      - {when: {cicd.system.component: runner}, role: saturation, surge: 0.002}
+
+  # The six runners: busy with a job (some 35000 job-seconds a day is 0.4 of
+  # a runner on average), idle, or for a few minutes not connected. In a full
+  # cluster the jobs take longer and the runners are all busy.
+  cicd.worker.count:
+    model: share
+    by: cicd.worker.state
+    total: 6
+    shares: {busy: 0.07, offline: 0.003}
+    slack: available
+    load: 0.8
+    noise: 1
+    role: saturation
+
+# One JSON line (Go's log/slog) per webhook that ends a run or a job. The rows
+# are values that belong together: a repository with its branch and pull
+# request, a job with its duration.
+logs:
+  # ---- runs: CI. A third of the successful ones are the nightly run or a
+  # push to main, the rest pushes to the open pull requests.
+  - rate: 0.000381
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow run completed","delivery":"{uuid}","repository":"example-shop/{repo}","workflow":"CI","run_id":{run=int:20410000000:20419999999},"run_number":{int:240:3900},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"event":"{event}","head_branch":"{branch}","head_sha":"{sha=hex:40}"{pr},"conclusion":"success","queued_seconds":{lognorm:6:0.7:1},"duration_seconds":{lognorm:370:0.4:1}}'
+    rows:
+      - &pr0 {repo: frontend, event: pull_request, branch: feature/SHOP-2291-gift-card-redemption, pr: ',"pull_request":1482'}
+      - &pr1 {repo: frontend, event: pull_request, branch: dependabot/npm_and_yarn/express-4.21.2, pr: ',"pull_request":1497'}
+      - &pr2 {repo: api-gateway, event: pull_request, branch: fix/SHOP-2317-retry-budget, pr: ',"pull_request":731'}
+      - &pr3 {repo: catalog-service, event: pull_request, branch: feature/SHOP-2254-variant-swatches, pr: ',"pull_request":588'}
+      - &pr4 {repo: cart-service, event: pull_request, branch: fix/SHOP-2302-rounding-on-discount, pr: ',"pull_request":412'}
+      - &pr5 {repo: checkout-service, event: pull_request, branch: feature/SHOP-2188-split-payments, pr: ',"pull_request":954'}
+      - &pr6 {repo: checkout-service, event: pull_request, branch: renovate/spring-boot-3.5.x, pr: ',"pull_request":967'}
+      - &pr7 {repo: inventory-service, event: pull_request, branch: chore/SHOP-2275-testcontainers-migration, pr: ',"pull_request":379'}
+      - &pr8 {repo: fraud-service, event: pull_request, branch: feature/SHOP-2284-velocity-rule-tuning, pr: ',"pull_request":203'}
+      - &pr9 {repo: payment-service, event: pull_request, branch: feature/SHOP-2296-paylane-3ds2, pr: ',"pull_request":645'}
+      - &pr10 {repo: user-service, event: pull_request, branch: dependabot/nuget/Microsoft.Data.SqlClient-6.0.2, pr: ',"pull_request":338'}
+      - &pr11 {repo: order-service, event: pull_request, branch: fix/SHOP-2311-duplicate-order-events, pr: ',"pull_request":521'}
+      - &pr12 {repo: notification-service, event: pull_request, branch: dependabot/pip/jinja2-3.1.6, pr: ',"pull_request":174'}
+      - &pr13 {repo: search-service, event: pull_request, branch: feature/SHOP-2240-synonym-expansion, pr: ',"pull_request":466'}
+      - &pr14 {repo: recommendation-service, event: pull_request, branch: experiment/SHOP-2263-embedding-cache, pr: ',"pull_request":287'}
+      - &pr15 {repo: assistant-service, event: pull_request, branch: feature/SHOP-2307-order-status-tool, pr: ',"pull_request":158'}
+      - &pr16 {repo: assistant-service, event: pull_request, branch: chore/bump-anthropic-sdk, pr: ',"pull_request":161'}
+      - {repo: frontend, event: schedule, branch: main, pr: ""}
+      - {repo: api-gateway, event: schedule, branch: main, pr: ""}
+      - {repo: catalog-service, event: schedule, branch: main, pr: ""}
+      - {repo: cart-service, event: schedule, branch: main, pr: ""}
+      - {repo: checkout-service, event: schedule, branch: main, pr: ""}
+      - {repo: inventory-service, event: schedule, branch: main, pr: ""}
+      - {repo: fraud-service, event: schedule, branch: main, pr: ""}
+      - {repo: payment-service, event: schedule, branch: main, pr: ""}
+      - {repo: user-service, event: schedule, branch: main, pr: ""}
+      - {repo: order-service, event: schedule, branch: main, pr: ""}
+      - {repo: notification-service, event: schedule, branch: main, pr: ""}
+      - {repo: search-service, event: schedule, branch: main, pr: ""}
+      - {repo: recommendation-service, event: schedule, branch: main, pr: ""}
+      - {repo: assistant-service, event: schedule, branch: main, pr: ""}
+      - &push_frontend {repo: frontend, event: push, branch: main, pr: ""}
+      - &push_checkout {repo: checkout-service, event: push, branch: main, pr: ""}
+      - &push_payment {repo: payment-service, event: push, branch: main, pr: ""}
+      - &push_assistant {repo: assistant-service, event: push, branch: main, pr: ""}
+    attrs:
+      cicd.pipeline.name: CI
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}"
+      cicd.pipeline.result: success
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+      vcs.ref.head.name: "{branch}"
+      vcs.ref.head.revision: "{sha}"
+  # A failed run: tests or the linter, on a pull request or (flaky) at night.
+  - rate: 5.56e-05
+    severity: warn
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"WARN","msg":"workflow run completed","delivery":"{uuid}","repository":"example-shop/{repo}","workflow":"CI","run_id":{run=int:20410000000:20419999999},"run_number":{int:240:3900},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"event":"{event}","head_branch":"{branch}","head_sha":"{sha=hex:40}"{pr},"conclusion":"failure","failed_jobs":["{pick:unit-tests|unit-tests|integration-tests|integration-tests|integration-tests|lint}"],"queued_seconds":{lognorm:6:0.7:1},"duration_seconds":{lognorm:330:0.45:1}}'
+    rows:
+      - *pr0
+      - *pr2
+      - *pr3
+      - *pr4
+      - *pr5
+      - *pr7
+      - *pr8
+      - *pr9
+      - *pr11
+      - *pr13
+      - *pr14
+      - *pr15
+      - *pr16
+      - {repo: search-service, event: schedule, branch: main, pr: ""}
+      - {repo: order-service, event: schedule, branch: main, pr: ""}
+    attrs:
+      cicd.pipeline.name: CI
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}"
+      cicd.pipeline.result: failure
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+      vcs.ref.head.name: "{branch}"
+      vcs.ref.head.revision: "{sha}"
+  # A run that hit the 30 minute limit of its integration tests.
+  - rate: 3.36e-06
+    severity: warn
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"WARN","msg":"workflow run completed","delivery":"{uuid}","repository":"example-shop/{repo}","workflow":"CI","run_id":{run=int:20410000000:20419999999},"run_number":{int:240:3900},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"event":"{event}","head_branch":"{branch}","head_sha":"{sha=hex:40}"{pr},"conclusion":"timed_out","failed_jobs":["integration-tests"],"queued_seconds":{lognorm:6:0.7:1},"duration_seconds":18{int:12:58}.{int:0:9}}'
+    rows:
+      - *pr5
+      - *pr9
+      - *pr11
+      - *pr13
+    attrs:
+      cicd.pipeline.name: CI
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}"
+      cicd.pipeline.result: timeout
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+      vcs.ref.head.name: "{branch}"
+      vcs.ref.head.revision: "{sha}"
+  # A run cancelled because a newer push to the same pull request replaced it.
+  - rate: 2.31e-05
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow run completed","delivery":"{uuid}","repository":"example-shop/{repo}","workflow":"CI","run_id":{run=int:20410000000:20419999999},"run_number":{int:240:3900},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"event":"{event}","head_branch":"{branch}","head_sha":"{sha=hex:40}"{pr},"conclusion":"cancelled","queued_seconds":{lognorm:6:0.7:1},"duration_seconds":{lognorm:95:0.6:1}}'
+    rows:
+      - *pr0
+      - *pr2
+      - *pr3
+      - *pr4
+      - *pr5
+      - *pr7
+      - *pr8
+      - *pr9
+      - *pr11
+      - *pr13
+      - *pr14
+      - *pr15
+      - *pr16
+    attrs:
+      cicd.pipeline.name: CI
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}"
+      cicd.pipeline.result: cancellation
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+      vcs.ref.head.name: "{branch}"
+      vcs.ref.head.revision: "{sha}"
+  # ---- runs: CodeQL, on the same pushes.
+  - rate: 0.000281
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow run completed","delivery":"{uuid}","repository":"example-shop/{repo}","workflow":"CodeQL","run_id":{run=int:20410000000:20419999999},"run_number":{int:240:3900},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"event":"{event}","head_branch":"{branch}","head_sha":"{sha=hex:40}"{pr},"conclusion":"success","queued_seconds":{lognorm:6:0.7:1},"duration_seconds":{lognorm:275:0.4:1}}'
+    rows:
+      - *pr0
+      - *pr1
+      - *pr2
+      - *pr3
+      - *pr4
+      - *pr5
+      - *pr6
+      - *pr7
+      - *pr8
+      - *pr9
+      - *pr10
+      - *pr11
+      - *pr12
+      - *pr13
+      - *pr14
+      - *pr15
+      - *pr16
+      - *push_frontend
+      - *push_checkout
+      - *push_payment
+      - *push_assistant
+    attrs:
+      cicd.pipeline.name: CodeQL
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}"
+      cicd.pipeline.result: success
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+      vcs.ref.head.name: "{branch}"
+      vcs.ref.head.revision: "{sha}"
+  # ---- runs: build and deploy, of whichever service was merged.
+  - rate: 5.61e-05
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow run completed","delivery":"{uuid}","repository":"example-shop/{repo=pick:frontend|api-gateway|catalog-service|cart-service|checkout-service|inventory-service|fraud-service|payment-service|user-service|order-service|notification-service|search-service|recommendation-service|assistant-service}","workflow":"Build and Push Image","run_id":{run=int:20410000000:20419999999},"run_number":{int:240:3900},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"event":"push","head_branch":"main","head_sha":"{sha=hex:40}","conclusion":"success","queued_seconds":{lognorm:6:0.7:1},"duration_seconds":{lognorm:295:0.4:1}}'
+    attrs:
+      cicd.pipeline.name: Build and Push Image
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}"
+      cicd.pipeline.result: success
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+      vcs.ref.head.name: "main"
+      vcs.ref.head.revision: "{sha}"
+  - rate: 5.61e-05
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow run completed","delivery":"{uuid}","repository":"example-shop/{repo=pick:frontend|api-gateway|catalog-service|cart-service|checkout-service|inventory-service|fraud-service|payment-service|user-service|order-service|notification-service|search-service|recommendation-service|assistant-service}","workflow":"Deploy to Staging","run_id":{run=int:20410000000:20419999999},"run_number":{int:240:3900},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"event":"workflow_run","head_branch":"main","head_sha":"{sha=hex:40}","conclusion":"success","environment":"staging","queued_seconds":{lognorm:6:0.7:1},"duration_seconds":{lognorm:360:0.4:1}}'
+    attrs:
+      cicd.pipeline.name: Deploy to Staging
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}"
+      cicd.pipeline.result: success
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+      vcs.ref.head.name: "main"
+      vcs.ref.head.revision: "{sha}"
+  - rate: 2.25e-05
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow run completed","delivery":"{uuid}","repository":"example-shop/{repo=pick:frontend|api-gateway|catalog-service|cart-service|checkout-service|inventory-service|fraud-service|payment-service|user-service|order-service|notification-service|search-service|recommendation-service|assistant-service}","workflow":"Deploy to Production","run_id":{run=int:20410000000:20419999999},"run_number":{int:240:3900},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"event":"workflow_dispatch","head_branch":"main","head_sha":"{sha=hex:40}","conclusion":"success","environment":"production","queued_seconds":{lognorm:6:0.7:1},"duration_seconds":{lognorm:450:0.4:1}}'
+    attrs:
+      cicd.pipeline.name: Deploy to Production
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}"
+      cicd.pipeline.result: success
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+      vcs.ref.head.name: "main"
+      vcs.ref.head.revision: "{sha}"
+  # The rare failure of one of them, or of CodeQL: three runs in a hundred of
+  # each, so mostly CodeQL's.
+  - rate: 1.28e-05
+    severity: warn
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"WARN","msg":"workflow run completed","delivery":"{uuid}","repository":"example-shop/{repo=pick:frontend|api-gateway|catalog-service|cart-service|checkout-service|inventory-service|fraud-service|payment-service|user-service|order-service|notification-service|search-service|recommendation-service|assistant-service}","workflow":"{workflow}","run_id":{run=int:20410000000:20419999999},"run_number":{int:240:3900},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"event":"{event}","head_branch":"main","head_sha":"{sha=hex:40}","conclusion":"failure","queued_seconds":{lognorm:6:0.7:1},"duration_seconds":{dur}}'
+    rows:
+      - &failed_codeql {workflow: CodeQL, event: push, dur: "{lognorm:275:0.4:1}"}
+      - *failed_codeql
+      - *failed_codeql
+      - *failed_codeql
+      - *failed_codeql
+      - *failed_codeql
+      - *failed_codeql
+      - *failed_codeql
+      - *failed_codeql
+      - *failed_codeql
+      - *failed_codeql
+      - *failed_codeql
+      - &failed_build {workflow: Build and Push Image, event: push, dur: "{lognorm:295:0.4:1}"}
+      - *failed_build
+      - &failed_staging {workflow: Deploy to Staging, event: workflow_run, dur: "{lognorm:360:0.4:1}"}
+      - *failed_staging
+      - {workflow: Deploy to Production, event: workflow_dispatch, dur: "{lognorm:450:0.4:1}"}
+    attrs:
+      cicd.pipeline.name: "{workflow}"
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}"
+      cicd.pipeline.result: failure
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+      vcs.ref.head.name: "main"
+      vcs.ref.head.revision: "{sha}"
+  # ---- jobs. Each takes one of the six runners; the scale set names its
+  # runner pods.
+  # CI's three jobs run side by side.
+  - rate: 0.00133
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow job completed","delivery":"{uuid}","repository":"example-shop/{repo=pick:frontend|api-gateway|catalog-service|cart-service|checkout-service|inventory-service|fraud-service|payment-service|user-service|order-service|notification-service|search-service|recommendation-service|assistant-service}","workflow":"CI","job":"{job}","job_id":{jid=int:58300000000:58399999999},"run_id":{run=int:20410000000:20419999999},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"head_sha":"{hex:40}","runner":"shop-runners-7xk2p-runner-{rp=hex:5}","runner_group":"Default","labels":["shop-runners"],"conclusion":"success","duration_seconds":{dur}}'
+    rows:
+      - {job: lint, dur: "{lognorm:52:0.3:1}"}
+      - {job: unit-tests, dur: "{lognorm:165:0.35:1}"}
+      - {job: integration-tests, dur: "{lognorm:335:0.4:1}"}
+    attrs:
+      cicd.pipeline.name: CI
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.task.name: "{job}"
+      cicd.pipeline.task.run.id: "{jid}"
+      cicd.pipeline.task.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}/job/{jid}"
+      cicd.pipeline.task.run.result: success
+      cicd.worker.name: "shop-runners-7xk2p-runner-{rp}"
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+  - rate: 5.56e-05
+    severity: warn
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"WARN","msg":"workflow job completed","delivery":"{uuid}","repository":"example-shop/{repo=pick:frontend|api-gateway|catalog-service|cart-service|checkout-service|inventory-service|fraud-service|payment-service|user-service|order-service|notification-service|search-service|recommendation-service|assistant-service}","workflow":"CI","job":"{job}","job_id":{jid=int:58300000000:58399999999},"run_id":{run=int:20410000000:20419999999},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"head_sha":"{hex:40}","runner":"shop-runners-7xk2p-runner-{rp=hex:5}","runner_group":"Default","labels":["shop-runners"],"conclusion":"failure","failed_step":"{step}","duration_seconds":{dur}}'
+    rows:
+      - {job: lint, step: Lint, dur: "{lognorm:41:0.3:1}"}
+      - {job: unit-tests, step: Run unit tests, dur: "{lognorm:140:0.4:1}"}
+      - {job: unit-tests, step: Run unit tests, dur: "{lognorm:140:0.4:1}"}
+      - {job: integration-tests, step: Run integration tests, dur: "{lognorm:290:0.45:1}"}
+      - {job: integration-tests, step: Run integration tests, dur: "{lognorm:290:0.45:1}"}
+      - {job: integration-tests, step: Run integration tests, dur: "{lognorm:290:0.45:1}"}
+    attrs:
+      cicd.pipeline.name: CI
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.task.name: "{job}"
+      cicd.pipeline.task.run.id: "{jid}"
+      cicd.pipeline.task.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}/job/{jid}"
+      cicd.pipeline.task.run.result: failure
+      cicd.worker.name: "shop-runners-7xk2p-runner-{rp}"
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+  # CodeQL analyses the repository's language.
+  - rate: 0.000289
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow job completed","delivery":"{uuid}","repository":"example-shop/{repo}","workflow":"CodeQL","job":"Analyze ({lang})","job_id":{jid=int:58300000000:58399999999},"run_id":{run=int:20410000000:20419999999},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"head_sha":"{hex:40}","runner":"shop-runners-7xk2p-runner-{rp=hex:5}","runner_group":"Default","labels":["shop-runners"],"conclusion":"success","duration_seconds":{lognorm:262:0.4:1}}'
+    rows:
+      - {repo: frontend, lang: javascript-typescript}
+      - {repo: api-gateway, lang: go}
+      - {repo: catalog-service, lang: go}
+      - {repo: cart-service, lang: csharp}
+      - {repo: checkout-service, lang: java-kotlin}
+      - {repo: inventory-service, lang: java-kotlin}
+      - {repo: fraud-service, lang: java-kotlin}
+      - {repo: payment-service, lang: javascript-typescript}
+      - {repo: user-service, lang: csharp}
+      - {repo: order-service, lang: python}
+      - {repo: notification-service, lang: python}
+      - {repo: search-service, lang: java-kotlin}
+      - {repo: recommendation-service, lang: python}
+      - {repo: assistant-service, lang: python}
+    attrs:
+      cicd.pipeline.name: CodeQL
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.task.name: "Analyze ({lang})"
+      cicd.pipeline.task.run.id: "{jid}"
+      cicd.pipeline.task.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}/job/{jid}"
+      cicd.pipeline.task.run.result: success
+      cicd.worker.name: "shop-runners-7xk2p-runner-{rp}"
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+  - rate: 5.79e-05
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow job completed","delivery":"{uuid}","repository":"example-shop/{repo=pick:frontend|api-gateway|catalog-service|cart-service|checkout-service|inventory-service|fraud-service|payment-service|user-service|order-service|notification-service|search-service|recommendation-service|assistant-service}","workflow":"Build and Push Image","job":"build-and-push","job_id":{jid=int:58300000000:58399999999},"run_id":{run=int:20410000000:20419999999},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"head_sha":"{hex:40}","runner":"shop-runners-7xk2p-runner-{rp=hex:5}","runner_group":"Default","labels":["shop-runners"],"conclusion":"success","duration_seconds":{lognorm:281:0.4:1}}'
+    attrs:
+      cicd.pipeline.name: Build and Push Image
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.task.name: "build-and-push"
+      cicd.pipeline.task.run.id: "{jid}"
+      cicd.pipeline.task.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}/job/{jid}"
+      cicd.pipeline.task.run.result: success
+      cicd.worker.name: "shop-runners-7xk2p-runner-{rp}"
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+  - rate: 8.1e-05
+    severity: info
+    load: 0.8
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"INFO","msg":"workflow job completed","delivery":"{uuid}","repository":"example-shop/{repo=pick:frontend|api-gateway|catalog-service|cart-service|checkout-service|inventory-service|fraud-service|payment-service|user-service|order-service|notification-service|search-service|recommendation-service|assistant-service}","workflow":"{workflow}","job":"deploy","job_id":{jid=int:58300000000:58399999999},"run_id":{run=int:20410000000:20419999999},"run_attempt":{pick:1|1|1|1|1|1|1|1|1|2},"head_sha":"{hex:40}","runner":"shop-runners-7xk2p-runner-{rp=hex:5}","runner_group":"Default","labels":["shop-runners"],"conclusion":"success","duration_seconds":{dur}}'
+    rows:
+      - {workflow: Deploy to Staging, dur: "{lognorm:345:0.4:1}"}
+      - {workflow: Deploy to Staging, dur: "{lognorm:345:0.4:1}"}
+      - {workflow: Deploy to Staging, dur: "{lognorm:345:0.4:1}"}
+      - {workflow: Deploy to Staging, dur: "{lognorm:345:0.4:1}"}
+      - {workflow: Deploy to Staging, dur: "{lognorm:345:0.4:1}"}
+      - {workflow: Deploy to Production, dur: "{lognorm:436:0.4:1}"}
+      - {workflow: Deploy to Production, dur: "{lognorm:436:0.4:1}"}
+    attrs:
+      cicd.pipeline.name: "{workflow}"
+      cicd.pipeline.run.id: "{run}"
+      cicd.pipeline.task.name: "deploy"
+      cicd.pipeline.task.run.id: "{jid}"
+      cicd.pipeline.task.run.url.full: "https://github.com/example-shop/{repo}/actions/runs/{run}/job/{jid}"
+      cicd.pipeline.task.run.result: success
+      cicd.worker.name: "shop-runners-7xk2p-runner-{rp}"
+      vcs.repository.name: "{repo}"
+      vcs.repository.url.full: "https://github.com/example-shop/{repo}"
+  # ---- the service's own trouble
+  # GitHub answers the runner poll with a 502 now and then, and when its API
+  # is failing, one poll in so many of the one a minute.
+  - rate: 1.16e-05
+    surge: 0.0167
+    role: errors
+    severity: error
+    load: 0.5
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"ERROR","msg":"list self-hosted runners failed","org":"example-shop","attempt":{pick:1|1|1|2},"err":"GET https://api.github.com/orgs/example-shop/actions/runners?per_page=100: 502 Server Error []"}'
+    attrs:
+      http.request.method: GET
+      http.response.status_code: "502"
+      url.full: "https://api.github.com/orgs/example-shop/actions/runners?per_page=100"
+      server.address: api.github.com
+      error.type: "502"
+  # A runner pod that lost its connection, until the controller replaces it:
+  # one of those killed for memory, in a full cluster.
+  - rate: 2.31e-05
+    surge: 0.002
+    role: saturation
+    severity: warn
+    load: 0.5
+    body: '{"time":"{time:year}-{time:month}-{time:day}T{time:hms}.{time:ns}Z","level":"WARN","msg":"runner offline","org":"example-shop","runner":"shop-runners-7xk2p-runner-{rp=hex:5}","runner_id":{rid=int:41200:41999},"busy":false,"labels":["shop-runners"]}'
+    attrs:
+      cicd.worker.id: "{rid}"
+      cicd.worker.name: "shop-runners-7xk2p-runner-{rp}"
+      cicd.worker.state: offline

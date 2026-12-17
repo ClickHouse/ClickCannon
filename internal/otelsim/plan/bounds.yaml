@@ -1,0 +1,74 @@
+# Bucket boundaries the semantic conventions advise for histograms, by metric
+# name. A histogram named here is reported with these boundaries whatever its
+# typical value is, as an instrumentation that follows the advice would; an
+# overlay's `bounds` still overrides them. Histograms not named here get
+# boundaries picked from their unit and typical value (see timeBounds).
+#
+# The advice is a sentence in the conventions' documentation ("This metric
+# SHOULD be specified with ExplicitBucketBoundaries of [...]"), not a field of
+# the registry the catalog is synced from, so this file is kept by hand. It
+# was read from semantic-conventions v1.46.0 and semantic-conventions-genai
+# v0.1.0. After a spec sync, search the docs of the new release for
+# "ExplicitBucketBoundaries" and bring this file up to date.
+#
+# An empty list is a single bucket with no boundaries.
+#
+# Every name must be a histogram of the catalog (a test checks it), so a
+# metric the docs describe but the registry does not define is left out: at
+# these versions that is http.client.request.time_in_queue, of .NET.
+
+# Request durations in seconds.
+http.server.request.duration: &request [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]
+http.client.request.duration: *request
+messaging.client.operation.duration: *request
+messaging.process.duration: *request
+dns.lookup.duration: *request
+faas.invoke_duration: *request
+faas.init_duration: *request
+faas.cpu_usage: *request
+aspnetcore.rate_limiting.request.time_in_queue: *request
+aspnetcore.rate_limiting.request_lease.duration: *request
+kestrel.tls_handshake.duration: *request
+# ASP.NET Core creates its authentication and Identity durations with the
+# same boundaries in its own code (its short-seconds list), whatever the
+# conventions' pages say of them.
+aspnetcore.authentication.authenticate.duration: *request
+aspnetcore.identity.sign_in.authenticate.duration: *request
+aspnetcore.identity.user.create.duration: *request
+aspnetcore.identity.user.delete.duration: *request
+aspnetcore.identity.user.update.duration: *request
+v8js.gc.duration: *request
+
+# Things that stay open: connections and sessions.
+http.client.connection.duration: &connection [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300]
+kestrel.connection.duration: *connection
+signalr.server.connection.duration: *connection
+mcp.client.operation.duration: *connection
+mcp.server.operation.duration: *connection
+mcp.client.session.duration: *connection
+mcp.server.session.duration: *connection
+
+db.client.operation.duration: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+db.client.response.returned_rows: [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
+azure.cosmosdb.client.operation.request_charge: [1, 5, 10, 25, 50, 100, 250, 500, 1000]
+
+# The general RPC advice. The gRPC page of the conventions gives a longer
+# list of its own (from gRPC's A66 proposal) for the same two metrics.
+rpc.server.call.duration: &rpc [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60]
+rpc.client.call.duration: *rpc
+
+jvm.gc.duration: [0.01, 0.1, 1, 10]
+
+gen_ai.client.operation.duration: &genai [0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92]
+gen_ai.server.request.duration: *genai
+gen_ai.server.time_per_output_token: [0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1, 2.5]
+gen_ai.server.time_to_first_token: [0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]
+gen_ai.invoke_agent.duration: [0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 51.2, 102.4, 204.8, 409.6, 900, 1800, 3600, 7200, 14400, 43200, 86400]
+gen_ai.invoke_agent.inference_calls: &calls [1, 2, 4, 8, 16, 32, 64, 128]
+gen_ai.invoke_agent.tool_calls: *calls
+gen_ai.client.inference.operation.input_tokens: &tokens [1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864]
+gen_ai.client.inference.operation.output_tokens: *tokens
+
+# The SDK's own durations are one bucket: only their count and sum are of use.
+otel.sdk.metric_reader.collection.duration: []
+otel.sdk.exporter.operation.duration: []

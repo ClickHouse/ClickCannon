@@ -1,0 +1,43 @@
+# The collector's sshcheck receiver: every minute it logs in to the bastion
+# host over SSH and, with check_sftp on, lists a directory over SFTP.
+#
+# All is well: both succeed. A login takes about a tenth of a second (the key
+# exchange and the public-key authentication), the SFTP request far less.
+# When an incident makes the bastion fail, its SSH daemon drops the connection
+# during the handshake; the receiver then tries SFTP all the same, with no
+# connection to try it on, so both checks report 0 and an error each.
+unit: sshcheck
+
+resource:
+  # Off by default in the receiver; switched on here, as it is by anyone who
+  # runs more than one check.
+  ssh.endpoint: "bastion.{env}.internal:22"
+
+metrics:
+  # The four turn over together, once an incident adds more than one failure
+  # in twelve. (Ratios, because a whole-number ratio is rounded to the
+  # nearest: a login does not fail in one metric and succeed in another.)
+  sshcheck.status: {model: ratio, base: 1, max: 1, load: 0, noise: 0, surge: -6, role: errors}
+  sshcheck.sftp_status: {model: ratio, base: 1, max: 1, load: 0, noise: 0, surge: -6, role: errors}
+  sshcheck.duration: {model: level, base: 96, load: 0, noise: 0.1, min: 1, role: latency}
+  sshcheck.sftp_duration: {model: level, base: 14, load: 0, noise: 0.15, min: 1, role: latency}
+  sshcheck.error:
+    model: ratio
+    base: 0
+    max: 1
+    load: 0
+    noise: 0
+    surge: 6
+    role: errors
+    attrs:
+      error.message: ["ssh: handshake failed: EOF"]
+  sshcheck.sftp_error:
+    model: ratio
+    base: 0
+    max: 1
+    load: 0
+    noise: 0
+    surge: 6
+    role: errors
+    attrs:
+      error.message: ["SSH client not initialized"]

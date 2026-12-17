@@ -1,0 +1,435 @@
+# Apache Flink, as the collector's flinkmetrics receiver reports it, plus the
+# jobmanager and taskmanager logs.
+#
+# No simulated service uses Flink, so the deployment is made up, but it is one
+# an online shop would run: an application cluster `order-enrichment` on
+# Kubernetes (one jobmanager, two taskmanagers with one slot each) whose single
+# streaming job reads the `orders` topic that checkout-service publishes to,
+# keys each order by its customer, adds the customer's profile (kept in keyed
+# state for an hour, so that the profile service is asked once), and writes
+# the result to the `orders-enriched` topic. Parallelism is 2, keyed state is
+# in RocksDB, a checkpoint is taken every minute.
+#
+# The job graph: three tasks, each with subtasks 0 and 1. The source is not
+# chained to the enrichment because of the keyBy between them, and the sink
+# starts a chain of its own.
+#
+#   Source: orders
+#   Enrich with customer profile
+#   orders-enriched: Writer -> orders-enriched: Committer
+#
+# The receiver reports four kinds of resource: the jobmanager (host.name is the
+# collector's host), each taskmanager (host.name and flink.taskmanager.id are
+# the pod name), the job, and each subtask of each task.
+unit: flink
+
+instances: 1
+
+entities:
+  # The three JVMs. Every row has to name the same attributes, so the
+  # jobmanager gets an empty flink.taskmanager.id.
+  jvm:
+    rows:
+      - {flink.resource.type: jobmanager, host.name: "{node}", flink.taskmanager.id: ""}
+      - {flink.resource.type: taskmanager, host.name: order-enrichment-taskmanager-1-1, flink.taskmanager.id: order-enrichment-taskmanager-1-1}
+      - {flink.resource.type: taskmanager, host.name: order-enrichment-taskmanager-1-2, flink.taskmanager.id: order-enrichment-taskmanager-1-2}
+  # The jobmanager alone, for what it writes in its log.
+  jobmanager:
+    rows:
+      - {flink.resource.type: jobmanager, host.name: "{node}", flink.taskmanager.id: ""}
+  # What the log lines of a taskmanager say about it. None of this is an
+  # attribute of a metric, so none of it is reported: `n` of 2 is the subtask
+  # that runs in its slot, `idx` the same counted from zero.
+  slot:
+    point: true
+    rows:
+      - {tm: order-enrichment-taskmanager-1-1, n: "1", idx: "0"}
+      - {tm: order-enrichment-taskmanager-1-2, n: "2", idx: "1"}
+  # The two taskmanagers again, for what only a taskmanager has (managed
+  # memory and the network buffers in direct memory) and for their logs.
+  taskmanager:
+    in: slot
+    rows:
+      - {flink.resource.type: taskmanager, host.name: "{tm}", flink.taskmanager.id: "{tm}"}
+  job:
+    rows:
+      - {flink.job.name: order-enrichment}
+  # The operators. `name` is the metric attribute (the operator's name as the
+  # REST API spells it); `task` is not an attribute of any metric, so it is
+  # never reported: the task the operator is chained into.
+  operator:
+    point: true
+    rows:
+      - {name: Source__orders, task: "Source: orders"}
+      - {name: Enrich_with_customer_profile, task: "Enrich with customer profile"}
+      - {name: orders-enriched__Writer, task: "orders-enriched: Writer -> orders-enriched: Committer"}
+      - {name: orders-enriched__Committer, task: "orders-enriched: Writer -> orders-enriched: Committer"}
+  # Subtask 0 of every task runs in the first taskmanager's slot, subtask 1 in
+  # the second's.
+  subtask:
+    in: operator
+    rows:
+      - {flink.job.name: order-enrichment, flink.task.name: "{task}", flink.subtask.index: "0", flink.taskmanager.id: order-enrichment-taskmanager-1-1, host.name: order-enrichment-taskmanager-1-1}
+      - {flink.job.name: order-enrichment, flink.task.name: "{task}", flink.subtask.index: "1", flink.taskmanager.id: order-enrichment-taskmanager-1-2, host.name: order-enrichment-taskmanager-1-2}
+
+scopes:
+  - {prefix: flink.jvm.memory.direct., entity: taskmanager}
+  - {prefix: flink.memory.managed., entity: taskmanager}
+  - {prefix: flink.jvm., entity: jvm}
+  - {prefix: flink.job., entity: job}
+  - {prefix: flink.operator., entity: subtask}
+  - {prefix: flink.task., entity: subtask}
+
+metrics:
+  # ---- the JVMs. Both kinds run with a 1 GiB heap (-Xms = -Xmx), G1 and the
+  # default 256 MiB metaspace limit. The taskmanagers do the work; when the
+  # job is short of capacity it is they that run out of CPU and heap, not the
+  # jobmanager.
+  # Status.JVM.CPU.Load is a fraction of the pod's one CPU, not a percentage,
+  # and the receiver passes it on as it is.
+  flink.jvm.cpu.load:
+    model: ratio
+    base: 0.02
+    min: 0.001
+    max: 1
+    load: 0.3
+    noise: 0.35
+    role: saturation
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        base: 0.006
+        role: none
+  # The same in nanoseconds: 20 ms of CPU a second at rest, all of the pod's
+  # one CPU at the most. A minute's worth moves less than one reading does.
+  flink.jvm.cpu.time:
+    model: rate
+    base: 20M
+    load: 0.3
+    noise: 0.05
+    role: saturation
+    surge: 870M
+    max: 1000M
+    twin: flink.jvm.cpu.load
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        base: 6M
+        role: none
+        surge: 0
+  flink.jvm.threads.count:
+    model: level
+    base: 96
+    spread: 0.03
+    load: 0
+    noise: 0.01
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        base: 71
+  flink.jvm.class_loader.classes_loaded:
+    model: constant
+    value: 11240
+    spread: 0.01
+    growth: 0.0004
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        value: 14460
+  flink.jvm.memory.heap.max: {model: constant, value: 1073741824}
+  flink.jvm.memory.heap.committed: {model: constant, value: 1073741824}
+  # Wherever G1 has got to between two collections; short of memory, nearly
+  # all of the heap.
+  flink.jvm.memory.heap.used:
+    model: ratio
+    base: 410M
+    min: 96M
+    max: 1073741824
+    load: 0.1
+    noise: 0.3
+    role: saturation
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        base: 240M
+        role: none
+  # The jobmanager has loaded more classes (the dispatcher, the REST
+  # endpoint) and has the larger metaspace.
+  flink.jvm.memory.metaspace.max: {model: constant, value: 268435456}
+  flink.jvm.memory.metaspace.committed:
+    model: constant
+    value: 68.4M
+    spread: 0.01
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        value: 88.2M
+  flink.jvm.memory.metaspace.used:
+    model: level
+    base: 66.1M
+    spread: 0.01
+    load: 0
+    noise: 0.002
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        base: 85.3M
+  # Metaspace, compressed class space and the code cache.
+  flink.jvm.memory.nonheap.max: {model: constant, value: 780140544}
+  flink.jvm.memory.nonheap.committed:
+    model: constant
+    value: 104.6M
+    spread: 0.01
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        value: 129.4M
+  flink.jvm.memory.nonheap.used:
+    model: level
+    base: 98.3M
+    spread: 0.01
+    load: 0
+    noise: 0.003
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        base: 121.8M
+  flink.jvm.memory.mapped.*: {model: constant, value: 0}
+  # A taskmanager collects its young generation every ten seconds or so, the
+  # jobmanager once a minute, and each collection takes about 9 ms. There are
+  # no full collections until the heap runs short; one takes 420 ms.
+  flink.jvm.gc.collections.count:
+    model: rate
+    base: 0.1
+    load: 0.3
+    role: saturation
+    attrs: {name: [G1_Young_Generation, G1_Old_Generation]}
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        base: 0.017
+        role: none
+      - when: {name: G1_Old_Generation}
+        base: 0
+        surge: 0.012
+      - when: {flink.resource.type: jobmanager, name: G1_Old_Generation}
+        surge: 0
+  flink.jvm.gc.collections.time:
+    model: rate
+    base: 0.1
+    load: 0.3
+    role: saturation
+    each: 9
+    sigma: 0.3
+    twin: flink.jvm.gc.collections.count
+    attrs: {name: [G1_Young_Generation, G1_Old_Generation]}
+    cases:
+      - when: {flink.resource.type: jobmanager}
+        base: 0.017
+        role: none
+      - when: {name: G1_Old_Generation}
+        base: 0
+        surge: 0.012
+        each: 420
+      - when: {flink.resource.type: jobmanager, name: G1_Old_Generation}
+        surge: 0
+
+  # ---- taskmanagers only: 128 MiB of network buffers allocated at start plus
+  # the Kafka clients' buffers, and 512 MiB of managed memory that RocksDB
+  # reserves in full as soon as a keyed operator runs in the slot.
+  flink.jvm.memory.direct.used: {model: level, base: 137.9M, spread: 0.004, load: 0, noise: 0.002}
+  flink.jvm.memory.direct.total_capacity: {model: level, base: 137.9M, spread: 0.004, load: 0, noise: 0.002, twin: flink.jvm.memory.direct.used}
+  flink.memory.managed.total: {model: constant, value: 536870912}
+  flink.memory.managed.used: {model: constant, value: 536870912}
+
+  # ---- the job
+  # execution.checkpointing.interval is 60 s: one checkpoint a minute whatever
+  # the load, about one in two thousand of them failing. When the job cannot
+  # keep up, checkpoints expire before the barriers get through: the more
+  # saturated, the more of them fail.
+  flink.job.checkpoint.count:
+    model: share_rate
+    by: checkpoint
+    total: 0.0166667
+    slack: completed
+    shares: {failed: 0.0005}
+    noise: 0
+    load: 0
+  # A checkpoint takes a fifth of a second of every minute; one that is
+  # waiting for its barriers is in progress until it expires.
+  flink.job.checkpoint.in_progress: {model: level, base: 0.004, load: 0, noise: 0.3, max: 1, role: saturation, surge: 0.9}
+  # Incremental RocksDB checkpoints of a small keyed state.
+  flink.job.last_checkpoint.size: {model: level, base: 186k, load: 0.6, noise: 0.25, min: 12k}
+  flink.job.last_checkpoint.time: {model: level, base: 210, load: 0.2, noise: 0.3, min: 40, role: latency}
+  # No restarts while all is well. When tasks fail the job restarts from the
+  # last checkpoint, which takes about four seconds each time.
+  flink.job.restart.count: {model: rate, base: 0, surge: 0.02, load: 0, role: errors}
+  flink.job.restarting.time:
+    model: rate
+    base: 0
+    surge: 0.02
+    load: 0
+    role: errors
+    each: 4200
+    sigma: 0.15
+    twin: flink.job.restart.count
+
+  # ---- operators and tasks, per subtask
+  # One record per order, and checkout-service publishes one order per
+  # checkout: 4 of 91 user requests, 0.044 a request, so 0.022 per call of the
+  # stand-in rate (two calls a request). Each of the two subtasks handles half
+  # of them: 0.011 per call. `base` is that times the 8 entities (four
+  # operators, two subtasks each) the calls are shared between.
+  #
+  # Every counter of an operator follows the operator's one watermark series,
+  # so that what it took in and what it put out are the same records.
+  flink.operator.record.count:
+    model: rate
+    base: 0.088
+    per: calls
+    load: 1
+    attrs: {record: [in, out]}
+    twin: flink.operator.watermark.output
+    cases:
+      # At-least-once delivery: at every checkpoint the writer hands the
+      # committer one summary and nothing to commit, and the committer passes
+      # nothing on. One a minute by the clock, which no rate is: a constant
+      # that grows by 1440 a day.
+      - when: {name: orders-enriched__Writer, record: out}
+        model: constant
+        value: 1
+        growth: 1440
+        per: none
+      - when: {name: orders-enriched__Committer, record: in}
+        model: constant
+        value: 1
+        growth: 1440
+        per: none
+      - when: {name: orders-enriched__Committer, record: out}
+        model: constant
+        value: 0
+        per: none
+  # A task counts what its first operator takes in and what its last one puts
+  # out: for the sink's task, the writer's records and the committer's nothing.
+  flink.task.record.count:
+    model: rate
+    base: 0.088
+    per: calls
+    load: 1
+    attrs: {record: [in, out]}
+    twin: flink.operator.watermark.output
+    cases:
+      - when: {flink.task.name: "orders-enriched: Writer -> orders-enriched: Committer", record: out}
+        model: constant
+        value: 0
+        per: none
+  # Event time follows the clock; every operator forwards the watermark it
+  # was given.
+  flink.operator.watermark.output: {model: timestamp, period: 1, role: none}
+
+# The log4j console pattern of the Flink images:
+#   %d{yyyy-MM-dd HH:mm:ss,SSS} %-5p %-60c %x - %m%n
+logs:
+  # ---- the jobmanager's log
+  - rate: 0.0166667
+    load: 0
+    severity: info
+    entity: jobmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} INFO  org.apache.flink.runtime.checkpoint.CheckpointCoordinator    [] - Completed checkpoint {seq:31573} for job 7d1f6b0c4e2a49b3a8c5e9f0d3b7a216 ({int:118000:262000} bytes, checkpointDuration={int:140:330} ms, finalizationTime={int:1:9} ms)."
+    attrs: {log.file.name: jobmanager.log}
+  # The job cannot keep up and the barriers do not get through in time.
+  - rate: 0
+    surge: 0.0162
+    load: 0
+    role: saturation
+    severity: warn
+    entity: jobmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} WARN  org.apache.flink.runtime.checkpoint.CheckpointFailureManager [] - Failed to trigger or complete checkpoint {seq:31574} for job 7d1f6b0c4e2a49b3a8c5e9f0d3b7a216. ({pick:0|0|1|1|2|3|4} consecutive failed attempts so far)\norg.apache.flink.runtime.checkpoint.CheckpointException: Checkpoint expired before completing.\n\tat org.apache.flink.runtime.checkpoint.PendingCheckpoint.abort(PendingCheckpoint.java:550) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.runtime.checkpoint.CheckpointCoordinator.abortPendingCheckpoint(CheckpointCoordinator.java:2248) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.runtime.checkpoint.CheckpointCoordinator.abortPendingCheckpoint(CheckpointCoordinator.java:2227) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.runtime.checkpoint.CheckpointCoordinator.access$700(CheckpointCoordinator.java:101) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.runtime.checkpoint.CheckpointCoordinator$CheckpointCanceller.run(CheckpointCoordinator.java:2311) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat java.util.concurrent.Executors$RunnableAdapter.call(Unknown Source) ~[?:?]\n\tat java.util.concurrent.FutureTask.run(Unknown Source) ~[?:?]\n\tat java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask.run(Unknown Source) ~[?:?]\n\tat java.util.concurrent.ThreadPoolExecutor.runWorker(Unknown Source) [?:?]\n\tat java.util.concurrent.ThreadPoolExecutor$Worker.run(Unknown Source) [?:?]\n\tat java.lang.Thread.run(Unknown Source) [?:?]"
+    attrs: {log.file.name: jobmanager.log}
+  # A sink subtask fails because the producer could not deliver in time, and
+  # the job restarts from the last checkpoint. These three lines come once
+  # for every restart the job counts.
+  - rate: 0
+    surge: 0.02
+    load: 0
+    role: errors
+    severity: info
+    entity: jobmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} INFO  org.apache.flink.runtime.executiongraph.ExecutionGraph       [] - orders-enriched: Writer -> orders-enriched: Committer ({sub}) ({attempt}) switched from RUNNING to FAILED on {tm} @ {ip} (dataPort={port}).\norg.apache.flink.util.FlinkRuntimeException: Failed to send data to Kafka orders-enriched-{p=int:0:5}@-1 with FlinkKafkaInternalProducer{transactionalId='null', inTransaction=false, closed=false} \n\tat org.apache.flink.connector.kafka.sink.KafkaWriter$WriterCallback.throwException(KafkaWriter.java:440) ~[?:?]\n\tat org.apache.flink.connector.kafka.sink.KafkaWriter$WriterCallback.lambda$onCompletion$0(KafkaWriter.java:421) ~[?:?]\n\tat org.apache.flink.streaming.runtime.tasks.mailbox.Mail.run(Mail.java:90) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.streaming.runtime.tasks.mailbox.MailboxProcessor.processMail(MailboxProcessor.java:367) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.streaming.runtime.tasks.StreamTask.runMailboxLoop(StreamTask.java:909) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.runtime.taskmanager.Task.run(Task.java:566) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat java.lang.Thread.run(Unknown Source) ~[?:?]\nCaused by: org.apache.kafka.common.errors.TimeoutException: Expiring {int:1:9} record(s) for orders-enriched-{p}:120000 ms has passed since batch creation"
+    attrs: {log.file.name: jobmanager.log}
+    rows:
+      - {sub: "1/2", attempt: e3b1c9f27a044d0f9d6c5a8b7e2f4c61_5d2a9c41f0b36e87a1c4d9e2b7f60835_0_0, tm: order-enrichment-taskmanager-1-1, ip: 10.244.1.14, port: "40317"}
+      - {sub: "2/2", attempt: e3b1c9f27a044d0f9d6c5a8b7e2f4c61_5d2a9c41f0b36e87a1c4d9e2b7f60835_1_0, tm: order-enrichment-taskmanager-1-2, ip: 10.244.2.9, port: "42733"}
+  - rate: 0
+    surge: 0.02
+    load: 0
+    role: errors
+    severity: info
+    entity: jobmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} INFO  org.apache.flink.runtime.executiongraph.ExecutionGraph       [] - Job order-enrichment (7d1f6b0c4e2a49b3a8c5e9f0d3b7a216) switched from state RUNNING to RESTARTING."
+    attrs: {log.file.name: jobmanager.log}
+  - rate: 0
+    surge: 0.02
+    load: 0
+    role: errors
+    severity: info
+    entity: jobmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} INFO  org.apache.flink.runtime.executiongraph.ExecutionGraph       [] - Job order-enrichment (7d1f6b0c4e2a49b3a8c5e9f0d3b7a216) switched from state RESTARTING to RUNNING."
+    attrs: {log.file.name: jobmanager.log}
+  # The source's enumerator cannot reach the brokers either.
+  - rate: 0
+    surge: 0.004
+    load: 0
+    role: errors
+    severity: error
+    entity: jobmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} ERROR org.apache.flink.runtime.source.coordinator.SourceCoordinatorContext [] - Exception while handling result from async call in SourceCoordinator-Source: orders. Triggering job failover.\norg.apache.flink.util.FlinkRuntimeException: Failed to list subscribed topic partitions due to \n\tat org.apache.flink.connector.kafka.source.enumerator.KafkaSourceEnumerator.checkPartitionChanges(KafkaSourceEnumerator.java:234) ~[?:?]\n\tat org.apache.flink.runtime.source.coordinator.ExecutorNotifier.lambda$null$1(ExecutorNotifier.java:83) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.util.ThrowableCatchingRunnable.run(ThrowableCatchingRunnable.java:40) [flink-dist-1.19.1.jar:1.19.1]\n\tat java.util.concurrent.ThreadPoolExecutor.runWorker(Unknown Source) [?:?]\n\tat java.util.concurrent.ThreadPoolExecutor$Worker.run(Unknown Source) [?:?]\n\tat java.lang.Thread.run(Unknown Source) [?:?]\nCaused by: java.lang.RuntimeException: Failed to get metadata for topics [orders].\n\tat org.apache.flink.connector.kafka.source.enumerator.subscriber.KafkaSubscriberUtils.getTopicMetadata(KafkaSubscriberUtils.java:47) ~[?:?]\n\t... 7 more\nCaused by: java.util.concurrent.ExecutionException: org.apache.kafka.common.errors.TimeoutException: Timed out waiting for a node assignment. Call: describeTopics"
+    attrs: {log.file.name: jobmanager.log}
+
+  # ---- each taskmanager's log: the Kafka clients of the source and the sink
+  # The brokers close a connection that has been idle for ten minutes.
+  - rate: 0.0008
+    load: 0
+    severity: info
+    entity: taskmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} INFO  org.apache.kafka.clients.NetworkClient                       [] - {pick:[Consumer clientId=order-enrichment-{idx}, groupId=order-enrichment]|[Producer clientId=producer-1]} Node {pick:0|1|2} disconnected."
+    attrs: {log.file.name: taskmanager.log}
+  - rate: 0
+    surge: 0.05
+    load: 0
+    role: errors
+    severity: warn
+    entity: taskmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} WARN  org.apache.kafka.clients.producer.internals.Sender           [] - [Producer clientId=producer-1] Got error produce response with correlation id {int:2000:940000} on topic-partition orders-enriched-{int:0:5}, retrying (2147483646 attempts left). Error: {pick:NOT_LEADER_OR_FOLLOWER|NOT_LEADER_OR_FOLLOWER|REQUEST_TIMED_OUT|NETWORK_EXCEPTION}"
+    attrs: {log.file.name: taskmanager.log}
+  - rate: 0
+    surge: 0.03
+    load: 0
+    role: errors
+    severity: warn
+    entity: taskmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} WARN  org.apache.kafka.clients.NetworkClient                       [] - {pick:[Consumer clientId=order-enrichment-{idx}, groupId=order-enrichment]|[Producer clientId=producer-1]} Connection to node {broker} ({host}/{addr}:9092) could not be established. Node may not be available."
+    attrs: {log.file.name: taskmanager.log}
+    rows:
+      - {broker: "0", host: kafka-0.production.internal, addr: 10.0.12.31}
+      - {broker: "1", host: kafka-1.production.internal, addr: 10.0.10.77}
+      - {broker: "2", host: kafka-2.production.internal, addr: 10.0.13.140}
+  # The taskmanager's side of a failed subtask: half of the failures each.
+  - rate: 0
+    surge: 0.01
+    load: 0
+    role: errors
+    severity: warn
+    entity: taskmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} WARN  org.apache.flink.runtime.taskmanager.Task                    [] - orders-enriched: Writer -> orders-enriched: Committer ({n}/2)#0 (e3b1c9f27a044d0f9d6c5a8b7e2f4c61_5d2a9c41f0b36e87a1c4d9e2b7f60835_{idx}_0) switched from RUNNING to FAILED with failure cause:\norg.apache.flink.util.FlinkRuntimeException: Failed to send data to Kafka orders-enriched-{p=int:0:5}@-1 with FlinkKafkaInternalProducer{transactionalId='null', inTransaction=false, closed=false} \n\tat org.apache.flink.connector.kafka.sink.KafkaWriter$WriterCallback.throwException(KafkaWriter.java:440) ~[?:?]\n\tat org.apache.flink.connector.kafka.sink.KafkaWriter$WriterCallback.lambda$onCompletion$0(KafkaWriter.java:421) ~[?:?]\n\tat org.apache.flink.streaming.runtime.tasks.mailbox.Mail.run(Mail.java:90) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.streaming.runtime.tasks.mailbox.MailboxProcessor.processMail(MailboxProcessor.java:367) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.streaming.runtime.tasks.StreamTask.runMailboxLoop(StreamTask.java:909) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat org.apache.flink.runtime.taskmanager.Task.run(Task.java:566) ~[flink-dist-1.19.1.jar:1.19.1]\n\tat java.lang.Thread.run(Unknown Source) ~[?:?]\nCaused by: org.apache.kafka.common.errors.TimeoutException: Expiring {int:1:9} record(s) for orders-enriched-{p}:120000 ms has passed since batch creation"
+    attrs: {log.file.name: taskmanager.log}
+  # A task thread too busy to start the checkpoint it was asked for.
+  - rate: 0
+    surge: 0.016
+    load: 0
+    role: saturation
+    severity: warn
+    entity: taskmanager
+    resource: entity
+    body: "{time:date} {time:hms},{time:ms} WARN  org.apache.flink.streaming.runtime.tasks.SubtaskCheckpointCoordinatorImpl [] - Time from receiving all checkpoint barriers/RPC to executing it exceeded threshold: {int:1012:4800}ms"
+    attrs: {log.file.name: taskmanager.log}

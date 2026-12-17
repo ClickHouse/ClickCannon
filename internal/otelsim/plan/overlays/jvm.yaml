@@ -1,0 +1,474 @@
+# The JVM, as the OpenTelemetry Java agent's runtime metrics report it from
+# every Java service: a Spring Boot application on JDK 21, started with
+# -XX:+UseG1GC -XX:InitialRAMPercentage=25 -XX:MaxRAMPercentage=75
+# -Xlog:gc:stdout:time,level,tags.
+#
+# Its container is the one the kubernetes unit describes: a limit of one CPU
+# and 1 GiB, of which it uses about 0.12 CPU and 400 MiB. The JVM is the only
+# process in it, so its own figures are that container seen from inside: one
+# available processor, 12% of it busy, a heap that began at 256 MiB, has not
+# had to grow and may reach 768 MiB, and 114 MiB of Metaspace and compiled
+# code.
+#
+# CPU follows the day as the container's does. What a request causes is
+# written per request the pod serves (`per: calls`): young collections,
+# executor tasks. A pod of the default shop serves 0.1 to 0.4 requests a
+# second, so it collects once every minute or few.
+#
+# In an incident the pod is starved of CPU and work piles up in it, as the
+# kubelet sees from outside (CPU at the limit, memory filling towards it):
+# Tomcat's pool grows towards its 200 threads, the task executor's queue
+# fills and it turns work away, Old Gen fills and the heap grows towards its
+# maximum, collections come many times as often and take longer, and the
+# concurrent cycles and full collections that a healthy JVM never needs
+# appear.
+unit: jvm
+
+dimensions:
+  # The three BufferPoolMXBeans of JDK 15 and later.
+  jvm.buffer.pool.name: [direct, mapped, "mapped - 'non-volatile memory'"]
+
+metrics:
+  # ---- memory pools
+  # The heap is 256 MiB in 1 MiB regions. G1 reports as committed to Survivor
+  # the regions it occupies, to Eden the rest of the young generation's
+  # target (60% of the heap when pauses are short) and to Old Gen what is
+  # left: the three add up to the heap's capacity. Only pools with a maximum
+  # report a limit: G1 Eden and Survivor and Metaspace have none.
+  #
+  # Used can never pass committed. Eden is held under its 148 MiB by `max`;
+  # Old Gen's used and committed rise together in an incident, used to 92% of
+  # committed; the fullest of the others is at 91% of its committed size and
+  # spread and noise together add at most 8%. Keep those margins when
+  # changing `spread`, `noise`, a weight or a `max`.
+  #
+  # The heap is the same in all four services, because the GC log line below
+  # states its sizes and a log line cannot differ from one service to the
+  # next. What differs is what follows the number of classes (jvm.class.*):
+  # Metaspace and the compiled code. The factors are sixteenths, which keep
+  # committed sizes whole pages.
+  jvm.memory.used:
+    model: level
+    base: 1Mi
+    spread: 0.02
+    load: 0
+    noise: 0.005
+    rows: &pools
+      - {jvm.memory.pool.name: G1 Eden Space, jvm.memory.type: heap}
+      - {jvm.memory.pool.name: G1 Survivor Space, jvm.memory.type: heap}
+      - {jvm.memory.pool.name: G1 Old Gen, jvm.memory.type: heap}
+      - {jvm.memory.pool.name: Metaspace, jvm.memory.type: non_heap}
+      - {jvm.memory.pool.name: Compressed Class Space, jvm.memory.type: non_heap}
+      - {jvm.memory.pool.name: CodeHeap 'non-nmethods', jvm.memory.type: non_heap}
+      - {jvm.memory.pool.name: CodeHeap 'profiled nmethods', jvm.memory.type: non_heap}
+      - {jvm.memory.pool.name: CodeHeap 'non-profiled nmethods', jvm.memory.type: non_heap}
+    weights:
+      jvm.memory.pool.name:               # MiB
+        G1 Eden Space: 74
+        G1 Survivor Space: 4
+        Metaspace: 78                     # includes the class space
+        Compressed Class Space: 10
+        CodeHeap 'non-nmethods': 1.38
+        CodeHeap 'profiled nmethods': 15.5
+        CodeHeap 'non-profiled nmethods': 6.8
+    cases:
+      - {when: {jvm.memory.type: non_heap, service.name: checkout-service}, base: 1.125Mi}
+      - {when: {jvm.memory.type: non_heap, service.name: fraud-service}, base: 1.0625Mi}
+      - {when: {jvm.memory.type: non_heap, service.name: search-service}, base: 0.9375Mi}
+      # Eden fills and is emptied by every young collection: a report finds
+      # it anywhere between the two.
+      - when: {jvm.memory.pool.name: G1 Eden Space}
+        noise: 0.3
+        max: 146Mi
+      # What survives a collection changes from one to the next.
+      - when: {jvm.memory.pool.name: G1 Survivor Space}
+        noise: 0.05
+      # Old Gen holds the application's long-lived state, 58 MiB, and in an
+      # incident everything that is waiting as well: it fills, and the heap
+      # grows to hold it.
+      - when: {jvm.memory.pool.name: G1 Old Gen}
+        model: ratio
+        base: 58Mi
+        max: 560Mi
+        role: saturation
+  jvm.memory.committed:
+    model: constant
+    value: 1
+    rows: *pools
+    weights:
+      jvm.memory.pool.name:
+        G1 Eden Space: 155189248          # 148 MiB
+        G1 Survivor Space: 5242880        #   5 MiB
+        Metaspace: 90701824               # 86.5 MiB
+        Compressed Class Space: 11796480
+        CodeHeap 'non-nmethods': 2555904
+        CodeHeap 'profiled nmethods': 18087936
+        CodeHeap 'non-profiled nmethods': 7864320
+    cases:
+      - {when: {jvm.memory.type: non_heap, service.name: checkout-service}, value: 1.125}
+      - {when: {jvm.memory.type: non_heap, service.name: fraud-service}, value: 1.0625}
+      - {when: {jvm.memory.type: non_heap, service.name: search-service}, value: 0.9375}
+      # The rest of the 256 MiB, 103 MiB. When Old Gen fills G1 grows the
+      # heap, and all of what it adds is Old Gen's: at an incident's full
+      # strength the heap is 97% of the 768 MiB it may have, which is what
+      # takes the container's memory to its limit.
+      - when: {jvm.memory.pool.name: G1 Old Gen}
+        model: ratio
+        base: 108003328
+        max: 610Mi
+        load: 0
+        noise: 0
+        role: saturation
+  jvm.memory.limit:
+    model: constant
+    value: 1
+    rows:
+      - {jvm.memory.pool.name: G1 Old Gen, jvm.memory.type: heap}
+      - {jvm.memory.pool.name: Compressed Class Space, jvm.memory.type: non_heap}
+      - {jvm.memory.pool.name: CodeHeap 'non-nmethods', jvm.memory.type: non_heap}
+      - {jvm.memory.pool.name: CodeHeap 'profiled nmethods', jvm.memory.type: non_heap}
+      - {jvm.memory.pool.name: CodeHeap 'non-profiled nmethods', jvm.memory.type: non_heap}
+    weights:
+      jvm.memory.pool.name:
+        G1 Old Gen: 805306368                         # 75% of 1 GiB
+        Compressed Class Space: 1073741824            # CompressedClassSpaceSize
+        CodeHeap 'non-nmethods': 5836800              # the three segments of
+        CodeHeap 'profiled nmethods': 122908672       # the 240 MiB code cache
+        CodeHeap 'non-profiled nmethods': 122912768
+  jvm.memory.init:
+    model: constant
+    value: 1
+    rows: *pools
+    weights:
+      jvm.memory.pool.name:
+        G1 Eden Space: 14680064           # the young generation G1 starts with
+        G1 Survivor Space: 0
+        G1 Old Gen: 253755392             # the rest of the first 256 MiB
+        Metaspace: 0
+        Compressed Class Space: 0
+        CodeHeap 'non-nmethods': 2555904
+        CodeHeap 'profiled nmethods': 2555904
+        CodeHeap 'non-profiled nmethods': 2555904
+  # Only the heap pools have a collection usage. A young collection empties
+  # Eden and leaves the survivors, which do not change until the next one.
+  # Old Gen's is what the last collection that looked at it left. At rest
+  # that was the concurrent cycle at the end of start-up, and the figure has
+  # not moved since; in an incident cycles follow one another and it stays
+  # just under what is in use.
+  jvm.memory.used_after_last_gc:
+    model: level
+    twin: jvm.memory.used
+    base: 1Mi
+    spread: 0.02
+    load: 0
+    noise: 0.005
+    rows:
+      - {jvm.memory.pool.name: G1 Eden Space, jvm.memory.type: heap}
+      - {jvm.memory.pool.name: G1 Survivor Space, jvm.memory.type: heap}
+      - {jvm.memory.pool.name: G1 Old Gen, jvm.memory.type: heap}
+    weights:
+      jvm.memory.pool.name: {G1 Eden Space: 0, G1 Survivor Space: 4}
+    cases:
+      - when: {jvm.memory.pool.name: G1 Survivor Space}
+        noise: 0.05
+      - when: {jvm.memory.pool.name: G1 Old Gen}
+        model: ratio
+        base: 44Mi
+        max: 500Mi
+        noise: 0
+        role: saturation
+
+  # ---- garbage collection
+  # JDK 21's G1 has three collector beans. Young collections: a 148 MiB Eden
+  # lasts about twenty requests, some 4 MB allocated a request and, at this
+  # little traffic, as much again by what a JVM does unasked (the agent's
+  # exports, health probes, Kafka polls). Under pressure a collection is
+  # needed for every request or so, mostly the mixed ones that clear Old Gen.
+  # The Remark and Cleanup pauses of a concurrent cycle and full collections
+  # ("G1 Old Generation") do not happen while Old Gen is a quarter of the
+  # heap: they are what an incident adds, a cycle or two a minute and a full
+  # collection every other minute, of nearly a second on one processor.
+  jvm.gc.duration:
+    base: 0.05
+    per: calls
+    load: 1
+    median: 0.0048
+    sigma: 0.5
+    role: saturation
+    surge: 1
+    rows:
+      - {jvm.gc.name: G1 Young Generation, jvm.gc.action: end of minor GC}
+      - {jvm.gc.name: G1 Concurrent GC, jvm.gc.action: end of concurrent GC pause}
+      - {jvm.gc.name: G1 Old Generation, jvm.gc.action: end of major GC}
+    cases:
+      - when: {jvm.gc.name: G1 Concurrent GC}
+        per: none
+        base: 0
+        surge: 0.06
+        median: 0.001
+        sigma: 1.2
+      - when: {jvm.gc.name: G1 Old Generation}
+        per: none
+        base: 0
+        surge: 0.01
+        median: 0.35
+        sigma: 0.3
+
+  # ---- CPU
+  # One processor, the container's limit, and the container's 0.12 CPU: the
+  # counter and the two utilisations say the same as the kubelet does, at
+  # rest and when the container is throttled at its limit. The counter adds
+  # up what the utilisation reads, a second of CPU for every second at 1.
+  jvm.cpu.count: {model: constant, value: 1}
+  jvm.cpu.time: {adds_up: jvm.cpu.recent_utilization}
+  jvm.cpu.recent_utilization: {model: ratio, base: 0.12, load: 0.85, noise: 0.05, role: saturation}
+  # In a container the JVM measures "the system" against the container's
+  # limit, so this is the process's utilisation and a little more.
+  jvm.system.cpu.utilization:
+    {model: ratio, twin: jvm.cpu.recent_utilization, base: 0.123, load: 0.85, noise: 0.05, role: saturation}
+  # The node's load average, which is not container-aware: the host unit's
+  # system.cpu.load_average.1m.
+  jvm.system.cpu.load_1m: {model: ratio, base: 2.6, max: 12, spread: 0.12, load: 0.6, noise: 0.15, role: saturation}
+
+  # ---- threads
+  # Live platform threads, about 47. Daemon: the JVM's own (compiler, signal
+  # dispatcher, reference handler), Tomcat's ten workers waiting for work
+  # with its poller and acceptor, the agent's exporters and other timers. Not
+  # daemon: the task executor's eight waiting threads, the scheduler, the
+  # Kafka listener. checkout-service, which calls five other services and
+  # Kafka, has a third more.
+  #
+  # In an incident the workers stop waiting: Tomcat adds threads, which run,
+  # wait on the services they call or block on each other's locks, and the
+  # task executor's eight are all at work. The totals move with
+  # jvm.executor.thread.count.
+  jvm.thread.count:
+    model: level
+    spread: 0.04
+    load: 0.03
+    noise: 0.02
+    rows:
+      - {jvm.thread.daemon: "true", jvm.thread.state: runnable}
+      - {jvm.thread.daemon: "true", jvm.thread.state: blocked}
+      - {jvm.thread.daemon: "true", jvm.thread.state: waiting}
+      - {jvm.thread.daemon: "true", jvm.thread.state: timed_waiting}
+      - {jvm.thread.daemon: "false", jvm.thread.state: runnable}
+      - {jvm.thread.daemon: "false", jvm.thread.state: waiting}
+      - {jvm.thread.daemon: "false", jvm.thread.state: timed_waiting}
+    weights:
+      service.name: {checkout-service: 1.3}
+    cases:
+      - when: {jvm.thread.daemon: "true", jvm.thread.state: runnable}
+        model: ratio
+        base: 9
+        max: 92
+        role: saturation
+      - when: {jvm.thread.daemon: "true", jvm.thread.state: blocked}
+        base: 0.04
+        surge: 15
+        role: saturation
+      - when: {jvm.thread.daemon: "true", jvm.thread.state: waiting}
+        base: 13
+        surge: -10
+        min: 2
+        role: saturation
+      - when: {jvm.thread.daemon: "true", jvm.thread.state: timed_waiting}
+        model: ratio
+        base: 12
+        max: 108
+        role: saturation
+      - when: {jvm.thread.daemon: "false", jvm.thread.state: runnable}
+        model: ratio
+        base: 2
+        max: 6.5
+        role: saturation
+      - when: {jvm.thread.daemon: "false", jvm.thread.state: waiting}
+        base: 9
+        surge: -7.5
+        min: 1
+        role: saturation
+      - when: {jvm.thread.daemon: "false", jvm.thread.state: timed_waiting}
+        model: ratio
+        base: 2
+        max: 6.5
+        role: saturation
+
+  # ---- classes
+  # A Spring Boot application with the agent loads some 17,000 classes while
+  # it starts and a few an hour after that: as many in two pods of one
+  # service, more in a service with more client libraries. Loaded less
+  # unloaded is the count.
+  jvm.class.loaded:
+    model: constant
+    value: 17460
+    spread: 0.003
+    growth: 0.002
+    weights: &classes
+      service.name: {checkout-service: 1.125, fraud-service: 1.0625, search-service: 0.9375}
+  jvm.class.unloaded: {model: constant, value: 62, spread: 0.003, growth: 0.002, weights: *classes}
+  jvm.class.count: {model: constant, value: 17398, spread: 0.003, growth: 0.002, weights: *classes}
+
+  # ---- NIO buffer pools
+  # Direct buffers of Tomcat and of the Kafka, gRPC and database clients;
+  # nothing is memory-mapped. A direct pool's used memory is its total
+  # capacity. The services that speak gRPC have Netty's buffers too, and
+  # checkout-service a Kafka producer's.
+  jvm.buffer.count:
+    model: level
+    base: 1
+    spread: 0.08
+    load: 0.2
+    noise: 0.03
+    weights:
+      jvm.buffer.pool.name: {direct: 24, mapped: 0, "mapped - 'non-volatile memory'": 0}
+      service.name: &buffers {checkout-service: 1.9, inventory-service: 1.25, fraud-service: 1.25}
+  jvm.buffer.memory.used:
+    model: level
+    base: 1Mi
+    spread: 0.08
+    load: 0.1
+    noise: 0.02
+    weights:
+      jvm.buffer.pool.name: {direct: 12, mapped: 0, "mapped - 'non-volatile memory'": 0}
+      service.name: *buffers
+  jvm.buffer.memory.limit:
+    model: level
+    twin: jvm.buffer.memory.used
+    base: 1Mi
+    spread: 0.08
+    load: 0.1
+    noise: 0.02
+    weights:
+      jvm.buffer.pool.name: {direct: 12, mapped: 0, "mapped - 'non-volatile memory'": 0}
+      service.name: *buffers
+
+  # ---- file descriptors
+  # The jars, the logs and some forty sockets; a socket more for every
+  # request that waits in an incident.
+  jvm.file_descriptor.count:
+    model: ratio
+    base: 236
+    max: 520
+    spread: 0.05
+    load: 0.1
+    noise: 0.02
+    role: saturation
+    weights:
+      service.name: {checkout-service: 1.25}
+  jvm.file_descriptor.limit: {model: constant, value: 1048576}
+
+  # ---- executors
+  # Tomcat's request pool (10 to 200 threads, unbounded queue) and Spring's
+  # task executor, configured with 8 threads and a queue of 100. Only a
+  # bounded queue reports a capacity. inventory-service and fraud-service
+  # serve gRPC on Netty: their Tomcat only answers the kubelet's probes.
+  jvm.executor.thread.core:
+    model: constant
+    value: 1
+    rows: &executors
+      - {jvm.executor.name: "http-nio-8080-exec-*", jvm.executor.owner.name: tomcat, jvm.executor.type: org.apache.tomcat.util.threads.ThreadPoolExecutor}
+      - {jvm.executor.name: "task-*", jvm.executor.owner.name: spring, jvm.executor.type: java.util.concurrent.ThreadPoolExecutor}
+    weights: {jvm.executor.owner.name: {tomcat: 10, spring: 8}}
+  jvm.executor.thread.limit:
+    model: constant
+    value: 1
+    rows: *executors
+    weights: {jvm.executor.owner.name: {tomcat: 200, spring: 8}}
+  jvm.executor.queue.capacity:
+    model: constant
+    value: 100
+    rows:
+      - {jvm.executor.name: "task-*", jvm.executor.owner.name: spring, jvm.executor.type: java.util.concurrent.ThreadPoolExecutor}
+  # Both pools sit idle at their core size: a request takes milliseconds of
+  # a thread. Saturated, Tomcat has every thread at work and adds more, up to
+  # its limit, and the task executor's eight are all busy; idle and active
+  # are still its eight.
+  jvm.executor.thread.count:
+    model: level
+    base: 0
+    load: 0
+    noise: 0
+    rows: *executors
+    cases:
+      - when: {jvm.executor.owner.name: tomcat, jvm.executor.thread.state: idle}
+        base: 10
+        surge: -12.5
+        role: saturation
+      - when: {jvm.executor.owner.name: tomcat, jvm.executor.thread.state: active}
+        model: ratio
+        base: 0.03
+        max: 200
+        load: 1
+        noise: 0.3
+        role: saturation
+      - when: {jvm.executor.owner.name: spring, jvm.executor.thread.state: idle}
+        model: ratio
+        base: 8
+        max: 8
+        surge: -7.76
+        role: saturation
+      - when: {jvm.executor.owner.name: spring, jvm.executor.thread.state: active}
+        model: ratio
+        base: 0.01
+        max: 8
+        role: saturation
+      # Nothing saturates a Tomcat that only serves probes.
+      - when: {jvm.executor.owner.name: tomcat, service.name: [inventory-service, fraud-service]}
+        role: none
+        surge: 0
+  # Nothing waits in a queue while threads are idle. Tomcat adds a thread
+  # before it queues a request, and has threads to add; the task executor
+  # queues, up to its hundred.
+  jvm.executor.queue.size:
+    model: constant
+    value: 0
+    rows: *executors
+    cases:
+      - when: {jvm.executor.owner.name: spring}
+        model: ratio
+        base: 0
+        max: 100
+        load: 0
+        noise: 0.2
+        role: saturation
+  # Tomcat: a task per request and, whatever the traffic, the kubelet's two
+  # probes every ten seconds. The task executor: an asynchronous task for
+  # every third request and one a minute from a schedule.
+  jvm.executor.task.completed:
+    base: 1.05
+    per: calls
+    load: 1
+    plus: 0.2
+    rows: *executors
+    cases:
+      - when: {jvm.executor.owner.name: tomcat, service.name: [inventory-service, fraud-service]}
+        per: none
+        base: 0
+      - when: {jvm.executor.owner.name: spring}
+        base: 0.35
+        plus: 0.0167
+  # Tomcat's queue never fills. The task executor turns a task away when its
+  # hundred are taken, which only happens in an incident: then, about one of
+  # the tasks in four.
+  jvm.executor.task.rejected:
+    base: 0
+    per: calls
+    surge: 0.1
+    role: saturation
+    rows: *executors
+    weights: {jvm.executor.owner.name: {tomcat: 0}}
+
+logs:
+  # The JVM's own GC log on stdout: a line per young collection, as often as
+  # jvm.gc.duration counts them, at rest and under pressure (at mean load
+  # 0.05 x (1 + 4s) + 0.8s = 0.05 + 1s for a saturation of s). The collected
+  # heap is Eden, 148 MiB; what is left is the survivors and Old Gen. One
+  # line, so that GC(n) counts up without gaps or repeats.
+  - rate: 0.05
+    per: calls
+    load: 1
+    role: saturation
+    surge: 0.8
+    severity: info
+    body: "[{time:date}T{time:clock}+0000][info][gc] GC({seq}) Pause Young (Normal) (G1 Evacuation Pause) {int:207:214}M->{int:60:65}M(256M) {lognorm:4.8:0.5:3}ms"
+    attrs: {log.iostream: stdout}

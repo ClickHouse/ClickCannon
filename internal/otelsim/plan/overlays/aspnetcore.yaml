@@ -1,0 +1,309 @@
+# ASP.NET Core's own meters apart from the request metrics (http.server.*,
+# which are planned with the traces): routing, authentication and
+# authorization, the rate limiter, the exception handler, Kestrel's memory
+# pool and ASP.NET Core Identity.
+#
+# The picture is the gRPC services behind the shop's gateway. A request
+# first takes a lease from a global concurrency limiter (64 at a time, 32
+# more may wait), is matched to its endpoint, carries a JWT that the Bearer
+# scheme validates and is checked against what the endpoint requires.
+# Identity, the user store behind a web application's own sign-in pages, is
+# not part of such an API.
+#
+# A request is counted once by each of these, so they all follow one clock:
+# the histogram of the leases (aspnetcore.rate_limiting.request_lease.duration),
+# which records every request the pod serves (`per: calls`). The metrics
+# that name it as their `twin` count the same requests, minute by minute.
+#
+# The request log ("Request starting ...", "Request finished ...") and the
+# error a failed request logs are written by the services with their traces.
+# The lines here are what the security middleware adds at Information level;
+# the limiter and the exception handler say what they do at Debug.
+unit: aspnetcore
+
+metrics:
+  # ---- rate limiter
+  # One global concurrency limiter, so there is no policy name to report. It
+  # is the first middleware: a request it turns away gets no further and is
+  # counted nowhere else. Every other request holds its lease until it has
+  # been answered, which is all of its time but the little spent before the
+  # limiter and on writing the response out: longer when the service is slow.
+  aspnetcore.rate_limiting.request_lease.duration:
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    median: 0.0037
+    sigma: 0.8
+    role: latency
+    cases:
+      - {when: {service.name: user-service}, median: 0.0052, sigma: 0.5}
+  # At rest every request gets its lease at once. When the pod is saturated
+  # requests hang, all 64 leases stay taken, the queue fills, and what does
+  # not fit in the queue is rejected (global_limiter); a few callers give up
+  # while they wait (request_canceled).
+  aspnetcore.rate_limiting.requests:
+    model: rate
+    twin: aspnetcore.rate_limiting.request_lease.duration
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    role: none
+    attrs: {aspnetcore.rate_limiting.result: [acquired, global_limiter, request_canceled]}
+    cases:
+      - {when: {aspnetcore.rate_limiting.result: global_limiter}, base: 0, role: saturation, surge: 0.3}
+      - {when: {aspnetcore.rate_limiting.result: request_canceled}, base: 0, role: saturation, surge: 0.02}
+  # Leases held at the moment of the export: requests a second times the few
+  # milliseconds one is held, so nearly always none. The limit is 64.
+  aspnetcore.rate_limiting.active_request_leases:
+    model: level
+    base: 0.004
+    load: 1
+    noise: 0.3
+    max: 64
+    role: saturation
+    surge: 640
+    cases:
+      - {when: {service.name: user-service}, base: 0.0013}
+  # Room for 32.
+  aspnetcore.rate_limiting.queued_requests: {model: ratio, base: 0, max: 32, load: 0, noise: 0.15, role: saturation}
+  # Recorded only for a request that had to wait, so never at rest. One that
+  # gives up has waited for most of its deadline, and is the same request
+  # the counter above has as request_canceled.
+  aspnetcore.rate_limiting.request.time_in_queue:
+    twin: aspnetcore.rate_limiting.request_lease.duration
+    base: 0
+    per: calls
+    load: 1
+    noise: 0
+    median: 0.12
+    sigma: 0.9
+    role: saturation
+    surge: 1
+    attrs: {aspnetcore.rate_limiting.result: [acquired, request_canceled]}
+    weights: {aspnetcore.rate_limiting.result: {request_canceled: 0.02}}
+    cases:
+      - {when: {aspnetcore.rate_limiting.result: request_canceled}, median: 2.4, sigma: 0.4}
+
+  # ---- routing
+  # One attempt a request, and it matches the gRPC method's endpoint: the one
+  # method of user-service, and on cart-service one of three, in the
+  # proportions its callers use them. A route's counter grows by its part of
+  # every request (`each`), so that the three add up to the requests minute
+  # by minute; three counters with weights would only do so in the long run.
+  # (Every .NET service reports the same series, so each has the other's
+  # routes at zero.) Only the services' own callers reach them, so no request
+  # fails to match and there is no failure series.
+  aspnetcore.routing.match_attempts:
+    model: rate
+    twin: aspnetcore.rate_limiting.request_lease.duration
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    each: 1
+    role: none
+    rows:
+      - {aspnetcore.routing.match_status: success, aspnetcore.routing.is_fallback: false, http.route: /shop.cart.v1.CartService/GetCart}
+      - {aspnetcore.routing.match_status: success, aspnetcore.routing.is_fallback: false, http.route: /shop.cart.v1.CartService/AddItem}
+      - {aspnetcore.routing.match_status: success, aspnetcore.routing.is_fallback: false, http.route: /shop.cart.v1.CartService/EmptyCart}
+      - {aspnetcore.routing.match_status: success, aspnetcore.routing.is_fallback: false, http.route: /shop.user.v1.UserService/GetUser}
+    cases:
+      - {when: {http.route: /shop.cart.v1.CartService/GetCart}, each: 0.479}
+      - {when: {http.route: /shop.cart.v1.CartService/AddItem}, each: 0.373}
+      - {when: {http.route: /shop.cart.v1.CartService/EmptyCart}, each: 0.148}
+      - {when: {service.name: cart-service, http.route: /shop.user.v1.UserService/GetUser}, base: 0}
+      - {when: {service.name: user-service, http.route: "/shop.cart.v1.CartService/*"}, base: 0}
+
+  # ---- authentication and authorization
+  # The Bearer handler reads and validates the token of every request, about
+  # a tenth of a millisecond of work. Now and then a token has expired: the
+  # failure carries the type of the token library's exception.
+  aspnetcore.authentication.authenticate.duration:
+    twin: aspnetcore.rate_limiting.request_lease.duration
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    median: 0.00011
+    sigma: 0.5
+    role: none
+    rows:
+      - {aspnetcore.authentication.result: success, aspnetcore.authentication.scheme: Bearer, error.type: ~}
+      - {aspnetcore.authentication.result: failure, aspnetcore.authentication.scheme: Bearer, error.type: Microsoft.IdentityModel.Tokens.SecurityTokenExpiredException}
+    cases:
+      - {when: {aspnetcore.authentication.result: failure}, base: 0.0009, median: 0.00016}
+  # Every request is then checked against what its endpoint requires: a
+  # signed-in caller, for a few endpoints one with a role. The endpoints name
+  # no policy, so there is none to report. A request with an expired token
+  # has nobody signed in, fails here and is answered with a 401 challenge; a
+  # caller without the role fails here and is answered with a 403. The
+  # authorization middleware challenges and forbids without naming a scheme,
+  # so these two counters carry none. (The noise on the 403s, the same on
+  # both metrics, keeps them out of the minutes of the 401s: everything
+  # that follows the clock shares its random stream.)
+  aspnetcore.authorization.attempts:
+    model: rate
+    twin: aspnetcore.rate_limiting.request_lease.duration
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    role: none
+    rows:
+      - {aspnetcore.user.is_authenticated: true, aspnetcore.authorization.result: success}
+      - {aspnetcore.user.is_authenticated: false, aspnetcore.authorization.result: failure}
+      - {aspnetcore.user.is_authenticated: true, aspnetcore.authorization.result: failure}
+    cases:
+      - {when: {aspnetcore.user.is_authenticated: false}, base: 0.0009}
+      - {when: {aspnetcore.user.is_authenticated: true, aspnetcore.authorization.result: failure}, base: 0.0001, noise: 0.3}
+  aspnetcore.authentication.challenges: {model: rate, twin: aspnetcore.rate_limiting.request_lease.duration, base: 0.0009, per: calls, load: 1, noise: 0, role: none}
+  aspnetcore.authentication.forbids: {model: rate, twin: aspnetcore.rate_limiting.request_lease.duration, base: 0.0001, per: calls, load: 1, noise: 0.3, role: none}
+  # A bearer token comes with each request: nothing signs in or out.
+  aspnetcore.authentication.sign_ins: {model: rate, base: 0, load: 0, role: none}
+  aspnetcore.authentication.sign_outs: {model: rate, base: 0, load: 0, role: none}
+
+  # ---- exception handler
+  # A failing service method is logged and answered by the gRPC handler and
+  # never gets this far. What the exception handler middleware does see is a
+  # request the caller gave up on while it was still being worked on: it
+  # counts those as aborted, under the full name of the exception type, and
+  # there are many more of them when the service is slow. (A service with
+  # HTTP endpoints would also count its failed requests here, as handled or
+  # unhandled, under the type of the exception that failed them.)
+  aspnetcore.diagnostics.exceptions:
+    model: rate
+    base: 0.0003
+    per: calls
+    load: 1
+    noise: 0
+    role: latency
+    surge: 0.04
+    rows:
+      - {aspnetcore.diagnostics.exception.result: aborted, error.type: System.OperationCanceledException}
+      - {aspnetcore.diagnostics.exception.result: aborted, error.type: System.Threading.Tasks.TaskCanceledException}
+    weights:
+      error.type: {System.OperationCanceledException: 0.65, System.Threading.Tasks.TaskCanceledException: 0.35}
+
+  # ---- Kestrel's memory pool
+  # Blocks of 4096 bytes for the pipes of the connections: five are rented
+  # and returned in the course of a request. Every ten seconds the pool hands
+  # a spare block back to the GC and the next request has it allocate a new
+  # one, so what it has allocated and what it has evicted grow together, a
+  # block at a time, and it holds five between requests. On user-service
+  # some ten seconds pass without a request, more of them at night: the pool
+  # is then emptied and filled again. A saturated pod has many more blocks
+  # in use at once, which the pool allocates and does not get back to evict.
+  aspnetcore.memory_pool.rented:
+    model: rate
+    twin: aspnetcore.rate_limiting.request_lease.duration
+    base: 1
+    per: calls
+    load: 1
+    noise: 0
+    each: 20480
+    role: none
+    attrs: {aspnetcore.memory_pool.owner: [kestrel]}
+  aspnetcore.memory_pool.allocated:
+    model: rate
+    base: 0.1
+    load: 0
+    noise: 0
+    each: 4096
+    role: saturation
+    surge: 1.2
+    attrs: {aspnetcore.memory_pool.owner: [kestrel]}
+    cases:
+      - {when: {service.name: user-service}, base: 0.14, load: -0.4}
+  aspnetcore.memory_pool.evicted:
+    model: rate
+    twin: aspnetcore.memory_pool.allocated
+    base: 0.1
+    load: 0
+    noise: 0
+    each: 4096
+    role: none
+    attrs: {aspnetcore.memory_pool.owner: [kestrel]}
+    cases:
+      - {when: {service.name: user-service}, base: 0.14, load: -0.4}
+  aspnetcore.memory_pool.pooled: {model: constant, value: 20480, attrs: {aspnetcore.memory_pool.owner: [kestrel]}}
+
+  # ---- ASP.NET Core Identity
+  # Passwords, two-factor codes and confirmation tokens of users the
+  # application keeps itself. An API that only validates tokens issued
+  # elsewhere has none of it: the counters stay at zero and the histograms
+  # are never recorded. To simulate an application that does, give these a
+  # base and take the attribute lines out.
+  aspnetcore.identity.*:
+    base: 0
+    load: 0
+    role: none
+    attrs:
+      aspnetcore.authentication.scheme: []
+      aspnetcore.identity.sign_in.type: []
+      aspnetcore.identity.token_purpose: []
+      aspnetcore.identity.user.update_type: []
+      aspnetcore.identity.user_type: []
+
+logs:
+  # ---- a token that expired in the last quarter of an hour: the handler
+  # logs the exception of the token library, then its verdict; the request
+  # is refused, then challenged (401)
+  - rate: 0.0009
+    per: calls
+    severity: info
+    scope: Microsoft.AspNetCore.Authentication.JwtBearer.JwtBearerHandler
+    body: "Failed to validate the token."
+    # How long ago the token expired: its date and its time go back together.
+    keep: {ago: "{int:1:900}"}
+    attrs:
+      "{OriginalFormat}": "Failed to validate the token."
+      exception.type: Microsoft.IdentityModel.Tokens.SecurityTokenExpiredException
+      exception.message: "IDX10223: Lifetime validation failed. The token is expired. ValidTo (UTC): '{time:-ago:month}/{time:-ago:day}/{time:-ago:year} {time:-ago:hms}', Current time (UTC): '{time:month}/{time:day}/{time:year} {time:hms}'."
+      exception.stacktrace: "Microsoft.IdentityModel.Tokens.SecurityTokenExpiredException: IDX10223: Lifetime validation failed. The token is expired. ValidTo (UTC): '{time:-ago:month}/{time:-ago:day}/{time:-ago:year} {time:-ago:hms}', Current time (UTC): '{time:month}/{time:day}/{time:year} {time:hms}'.\n   at Microsoft.IdentityModel.Tokens.ValidatorUtilities.ValidateLifetime(Nullable`1 notBefore, Nullable`1 expires, SecurityToken securityToken, TokenValidationParameters validationParameters)\n   at Microsoft.IdentityModel.Tokens.Validators.ValidateLifetime(Nullable`1 notBefore, Nullable`1 expires, SecurityToken securityToken, TokenValidationParameters validationParameters)\n   at Microsoft.IdentityModel.JsonWebTokens.JsonWebTokenHandler.ValidateTokenPayloadAsync(JsonWebToken jsonWebToken, TokenValidationParameters validationParameters, BaseConfiguration configuration)\n   at Microsoft.IdentityModel.JsonWebTokens.JsonWebTokenHandler.ValidateJWSAsync(JsonWebToken jsonWebToken, TokenValidationParameters validationParameters, BaseConfiguration configuration)"
+  - rate: 0.0009
+    per: calls
+    severity: info
+    scope: Microsoft.AspNetCore.Authentication.JwtBearer.JwtBearerHandler
+    body: "Bearer was not authenticated. Failure message: IDX10223: Lifetime validation failed. The token is expired. ValidTo (UTC): '{time:-ago:month}/{time:-ago:day}/{time:-ago:year} {time:-ago:hms}', Current time (UTC): '{time:month}/{time:day}/{time:year} {time:hms}'."
+    keep: {ago: "{int:1:900}"}
+    attrs:
+      AuthenticationScheme: Bearer
+      FailureMessage: "IDX10223: Lifetime validation failed. The token is expired. ValidTo (UTC): '{time:-ago:month}/{time:-ago:day}/{time:-ago:year} {time:-ago:hms}', Current time (UTC): '{time:month}/{time:day}/{time:year} {time:hms}'."
+      "{OriginalFormat}": "{AuthenticationScheme} was not authenticated. Failure message: {FailureMessage}"
+  - rate: 0.0009
+    per: calls
+    severity: info
+    scope: Microsoft.AspNetCore.Authorization.DefaultAuthorizationService
+    body: "Authorization failed. These requirements were not met:\nDenyAnonymousAuthorizationRequirement: Requires an authenticated user."
+    attrs:
+      Reason: "These requirements were not met:\nDenyAnonymousAuthorizationRequirement: Requires an authenticated user."
+      "{OriginalFormat}": "Authorization failed. {Reason}"
+  - rate: 0.0009
+    per: calls
+    severity: info
+    scope: Microsoft.AspNetCore.Authentication.JwtBearer.JwtBearerHandler
+    body: "AuthenticationScheme: Bearer was challenged."
+    attrs:
+      AuthenticationScheme: Bearer
+      "{OriginalFormat}": "AuthenticationScheme: {AuthenticationScheme} was challenged."
+
+  # ---- a caller without the role the endpoint asks for: refused, then
+  # forbidden (403)
+  - rate: 0.0001
+    per: calls
+    severity: info
+    scope: Microsoft.AspNetCore.Authorization.DefaultAuthorizationService
+    body: "Authorization failed. These requirements were not met:\nRolesAuthorizationRequirement:User.IsInRole must be true for one of the following roles: (support|admin)"
+    attrs:
+      Reason: "These requirements were not met:\nRolesAuthorizationRequirement:User.IsInRole must be true for one of the following roles: (support|admin)"
+      "{OriginalFormat}": "Authorization failed. {Reason}"
+  - rate: 0.0001
+    per: calls
+    severity: info
+    scope: Microsoft.AspNetCore.Authentication.JwtBearer.JwtBearerHandler
+    body: "AuthenticationScheme: Bearer was forbidden."
+    attrs:
+      AuthenticationScheme: Bearer
+      "{OriginalFormat}": "AuthenticationScheme: {AuthenticationScheme} was forbidden."

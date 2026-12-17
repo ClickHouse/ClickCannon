@@ -1,0 +1,1004 @@
+# MongoDB, as the collector's mongodb receiver reports it, plus mongod's own
+# structured (JSON) log.
+#
+# The three instances are the members of one replica set (rs0), each scraped
+# by a receiver of its own: the first is the primary, the other two are the
+# secondaries (the cases with `when: {i: [1, 2]}`). The services read from
+# the nearest member, so the three share the finds; inserts go to the primary
+# and reach the secondaries through replication.
+#
+# Rates are per call the services make to a member (`per: calls`), which is a
+# third of the cluster's calls: 0.649 finds and 0.351 inserts per call, so a
+# member serves 0.649 finds per call of its own and the primary 3 x 0.351 =
+# 1.053 inserts. What a member does on its own account (heartbeats, the
+# drivers' monitors, the receiver's commands, the session cache) is the
+# `plus` beside it.
+#
+# The receiver repeats the server-wide numbers of serverStatus for every
+# database it lists, system databases included, so db.namespace takes the
+# databases the services use plus admin, config and local. Such a metric is
+# the `twin` of one without db.namespace: its copies then share one random
+# stream and report the same number, as the copies of one scrape do.
+#
+# Sizes tell one story: a deployment 182 days old that has taken orders at
+# today's rate ever since (growth of 1/182 a day), with an oplog that has not
+# yet reached its 10 GiB cap, so the oplog window is the age of the set.
+unit: mongodb
+
+instances: 3
+
+resource:
+  # A UUID v5 of "address:port", as the receiver derives it.
+  service.instance.id: "f2b97cdf-93d7-5472-b173-99349dc848a{i}"
+
+entities:
+  # The collections the services use and who uses them: for the index
+  # statistics and for the lines of the log that name a namespace. They are
+  # told apart by data point attribute, under the instance's resource.
+  database:
+    point: true
+    attrs:
+      db.namespace: {topology: namespaces, default: [orders]}
+  collection:
+    in: database
+    point: true
+    attrs:
+      collection: {topology: collections, default: [orders]}
+  client:
+    in: collection
+    point: true
+    attrs:
+      app: {topology: clients, default: [order-service]}
+
+dimensions:
+  db.namespace: {topology: namespaces, default: [orders], also: [admin, config, local]}
+  # The two secondaries, as replSetGetStatus names them on every member.
+  mongodb.replica.name: ["mongodb-1.{env}.internal:{port}", "mongodb-2.{env}.internal:{port}"]
+
+metrics:
+  # ---- the server
+  mongodb.health: {model: constant, value: 1}
+  mongodb.uptime: {model: uptime}
+  # globalLock.totalTime: the time since the lock was created, at startup.
+  mongodb.global_lock.time: {model: uptime}
+  mongodb.database.count: {model: constant, value: 4}
+
+  # connections.current and connections.available add up to 51200 (80% of a
+  # 64000 file descriptor limit) at every point; the active ones are among
+  # the current. They are two pods with a pool for every member, their
+  # monitors, the other members, the receiver and a monitoring agent; the
+  # primary's pools also carry the writes. A pool keeps its connections
+  # whatever the load: for every one that ends another is accepted (the log
+  # below). Saturated, the pools fill to their 50 connections each, and what
+  # is available falls by what is in use: its surge is what saturation adds
+  # to the current ones, 97% of the 124 less the base.
+  mongodb.connection.count:
+    model: ratio
+    base: 46
+    max: 124
+    load: 0
+    noise: 0
+    role: saturation
+    cases:
+      - {when: {i: 1}, base: 41}
+      - {when: {i: 2}, base: 39}
+      - {when: {type: active}, base: 7, max: 60}
+      - {when: {type: active, i: [1, 2]}, base: 4}
+      - when: {type: available}
+        model: level
+        base: 51154
+        max: 0
+        surge: -74.28
+      - {when: {type: available, i: 1}, base: 51159, surge: -79.28}
+      - {when: {type: available, i: 2}, base: 51161, surge: -81.28}
+  # mem.resident and mem.virtual of a 32 GiB host with a 15.5 GiB cache that
+  # a 10 GB data set does not fill.
+  mongodb.memory.usage:
+    model: level
+    base: 6878658560
+    load: 0
+    noise: 0.002
+    growth: 0.0006
+    twin: mongodb.session.count
+    weights: {type: {resident: 1, virtual: 1.39}}
+    cases:
+      - {when: {i: 1}, base: 6731857920}
+      - {when: {i: 2}, base: 6794772480}
+  # Logical sessions go with the connections: in an incident both climb
+  # towards what the clients' pools allow.
+  mongodb.session.count:
+    model: ratio
+    base: 44
+    max: 124
+    load: 0.2
+    noise: 0.02
+    role: saturation
+    cases:
+      - {when: {i: 1}, base: 37, max: 118}
+      - {when: {i: 2}, base: 35, max: 116}
+  # Hard page faults: a couple an hour, and many once memory is short.
+  mongodb.page_faults: {model: rate, base: 0.0006, load: 0.3, role: saturation, surge: 2}
+  # asserts.user counts commands that failed with a user error: few while
+  # all is well, and one for every operation an incident makes fail (1.7
+  # operations per call on the primary, 0.65 on a secondary). The other kinds
+  # stay at zero.
+  mongodb.assert.count:
+    model: rate
+    base: 0.0034
+    per: calls
+    load: 1
+    role: errors
+    surge: 1.7
+    weights: {mongodb.assert.type: {user: 1, msg: 0, regular: 0, warning: 0, tripwire: 0}}
+    cases:
+      - {when: {i: [1, 2]}, base: 0.0013, surge: 0.65}
+
+  # ---- operations: opcounters.
+  # query: a member's share of the finds, and the receiver's own two a minute.
+  # insert: the whole cluster's, on the primary.
+  # update, delete: the session cache of every member refreshes its sessions
+  #   on the primary every five minutes (an update each) and reaps the expired.
+  # getmore: the two secondaries tailing the primary's oplog, a batch for
+  #   nearly every write and an empty one when five seconds bring nothing.
+  # command: the drivers' hello, the heartbeats of the other two members, the
+  #   receiver and a monitoring agent on every member; on the primary also
+  #   the secondaries reporting their progress after every batch.
+  mongodb.operation.count:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    weights: &ops {operation: {query: 0.649, insert: 1.053, getmore: 1.9, command: 3.8, update: 0, delete: 0}}
+    cases:
+      - &op_query {when: {operation: query}, plus: 0.0334}
+      - &op_update {when: {operation: update}, plus: 0.39}
+      - &op_delete {when: {operation: delete}, plus: 0.002}
+      - &op_getmore {when: {operation: getmore}, plus: 0.18}
+      - &op_command {when: {operation: command}, plus: 2.75}
+      - &op_secondary {when: {i: [1, 2], operation: [insert, update, delete, getmore]}, base: 0, plus: 0}
+      - &op_secondary_command {when: {i: [1, 2], operation: command}, base: 0, plus: 2.55}
+  # The same as gauges; a rate over one minute of few events is uneven.
+  mongodb.queries.rate: {model: level, base: 0.649, per: calls, plus: 0.0334, load: 1, noise: 0.3, min: 0}
+  mongodb.inserts.rate:
+    model: level
+    base: 1.053
+    per: calls
+    load: 1
+    noise: 0.25
+    min: 0
+    cases:
+      - {when: {i: [1, 2]}, base: 0}
+  mongodb.updates.rate:
+    model: level
+    base: 0
+    plus: 0.39
+    load: 0
+    noise: 0.5
+    min: 0
+    cases:
+      - {when: {i: [1, 2]}, plus: 0}
+  mongodb.deletes.rate:
+    model: level
+    base: 0
+    plus: 0.002
+    load: 0
+    noise: 0.5
+    min: 0
+    cases:
+      - {when: {i: [1, 2]}, plus: 0}
+  mongodb.getmores.rate:
+    model: level
+    base: 1.9
+    per: calls
+    plus: 0.18
+    load: 1
+    noise: 0.15
+    min: 0
+    cases:
+      - {when: {i: [1, 2]}, base: 0, plus: 0}
+  mongodb.commands.rate:
+    model: level
+    base: 3.8
+    per: calls
+    plus: 2.75
+    load: 1
+    noise: 0.06
+    min: 0
+    cases:
+      - {when: {i: [1, 2]}, base: 0, plus: 2.55}
+  # `top`, summed over the collections, in milliseconds: so much for every
+  # operation opcounters count, and four times that when the server is slow.
+  mongodb.operation.time:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    role: latency
+    twin: mongodb.operation.count
+    each: 3.2
+    sigma: 0.35
+    weights: *ops
+    cases:
+      - *op_query
+      - *op_update
+      - *op_delete
+      - *op_getmore
+      - *op_command
+      - *op_secondary
+      - *op_secondary_command
+      - {when: {operation: insert}, each: 0.85}
+      - {when: {operation: [getmore, update, delete]}, each: 0.05}
+      - {when: {operation: command}, each: 0.02}
+  # metrics.document: what clients insert, update and delete, which is what
+  # opcounters count on the primary, document for operation. What
+  # replication applies is not in it.
+  mongodb.document.operation.count:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    twin: mongodb.operation.count
+    attrs: {operation: [insert, update, delete]}
+    weights: {operation: {insert: 1.053, update: 0, delete: 0}}
+    cases:
+      - *op_update
+      - *op_delete
+      - {when: {i: [1, 2]}, base: 0, plus: 0}
+  # opcountersRepl: what a secondary applies from the oplog. Nothing on the
+  # primary.
+  mongodb.operation.repl.count:
+    model: rate
+    base: 0
+    load: 0
+    cases:
+      - {when: {i: [1, 2], operation: insert}, base: 1.053, per: calls, load: 1}
+      - {when: {i: [1, 2], operation: update}, plus: 0.39}
+      - {when: {i: [1, 2], operation: delete}, plus: 0.002}
+  mongodb.repl_inserts_per_sec:
+    model: level
+    base: 0
+    load: 0
+    noise: 0
+    cases:
+      - {when: {i: [1, 2]}, base: 1.053, per: calls, load: 1, noise: 0.25}
+  mongodb.repl_updates_per_sec:
+    model: level
+    base: 0
+    load: 0
+    noise: 0
+    cases:
+      - {when: {i: [1, 2]}, plus: 0.39, noise: 0.5}
+  mongodb.repl_deletes_per_sec:
+    model: level
+    base: 0
+    load: 0
+    noise: 0
+    cases:
+      - {when: {i: [1, 2]}, plus: 0.002, noise: 0.5}
+  mongodb.repl_*: {model: level, base: 0, load: 0, noise: 0}
+  # opLatencies: awaitData getmores and hello are left out of them, so reads
+  # are the finds (3.3 ms each), writes the inserts (3.3 ms with the majority
+  # wait) and commands the short administrative ones.
+  mongodb.operation.latency.count:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    weights: &latency {operation: {read: 0.649, write: 1.053, command: 3.8}}
+    cases:
+      - &latency_read {when: {operation: read}, plus: 0.0334}
+      - &latency_command {when: {operation: command}, plus: 1.95}
+      - &latency_secondary_write {when: {i: [1, 2], operation: write}, base: 0}
+      - &latency_secondary_command {when: {i: [1, 2], operation: command}, base: 0, plus: 1.75}
+  mongodb.operation.latency.time:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    role: latency
+    twin: mongodb.operation.latency.count
+    each: 3300
+    sigma: 0.35
+    weights: *latency
+    cases:
+      - *latency_read
+      - *latency_command
+      - *latency_secondary_write
+      - *latency_secondary_command
+      - {when: {operation: command}, each: 280}
+  # Everything a member is sent: the operations above, with what they bring
+  # (an order of 1.2 kB with an insert) and take away (the orders found, the
+  # oplog for the secondaries, serverStatus for the receiver).
+  mongodb.network.request.count:
+    model: rate
+    base: 7.4
+    per: calls
+    plus: 2.96
+    load: 1
+    cases:
+      - {when: {i: [1, 2]}, base: 0.649, plus: 2.58}
+  mongodb.network.io.receive:
+    model: rate
+    base: 7.4
+    per: calls
+    plus: 2.96
+    load: 1
+    twin: mongodb.network.request.count
+    each: 355
+    sigma: 1
+    cases:
+      - {when: {i: [1, 2]}, base: 0.649, plus: 2.58, each: 285}
+  mongodb.network.io.transmit:
+    model: rate
+    base: 7.4
+    per: calls
+    plus: 2.96
+    load: 1
+    twin: mongodb.network.request.count
+    each: 1500
+    sigma: 2
+    cases:
+      - {when: {i: [1, 2]}, base: 0.649, plus: 2.58, each: 2050}
+  # metrics.queryExecutor: a find by _id reads one key and one document, a
+  # user's order list eight of each. The only collection scans are the
+  # receiver's own two looks at the ends of the oplog every minute, a
+  # document each; neither is tailable.
+  mongodb.query_executor.index_key.scanned.count: {model: rate, base: 2.2, per: calls, load: 1}
+  mongodb.query_executor.document.scanned.count:
+    model: rate
+    base: 2.2
+    per: calls
+    plus: 0.0334
+    load: 1
+    twin: mongodb.query_executor.index_key.scanned.count
+  mongodb.query_executor.collection_scan.count: {model: rate, base: 0.0334, load: 0, noise: 0}
+  mongodb.query_executor.collection_scan.non_tailable.count:
+    model: rate
+    base: 0.0334
+    load: 0
+    noise: 0
+    twin: mongodb.query_executor.collection_scan.count
+  # globalLock.activeClients: next to nobody while an operation takes
+  # milliseconds, a crowd when the server is saturated. A secondary has no
+  # writing clients.
+  mongodb.active.reads: {model: level, base: 0.3, load: 0.5, noise: 0.5, min: 0, role: saturation, surge: 30}
+  mongodb.active.writes:
+    model: level
+    base: 0.08
+    load: 0.5
+    noise: 0.5
+    min: 0
+    role: saturation
+    surge: 12
+    cases:
+      - {when: {i: [1, 2]}, base: 0.02, surge: 1}
+  # The secondaries' two oplog cursors on the primary, and now and then a
+  # client's.
+  mongodb.cursor.count:
+    model: level
+    base: 2.08
+    load: 0.3
+    noise: 0.03
+    min: 2
+    cases:
+      - {when: {i: [1, 2]}, base: 0.08, min: 0}
+  mongodb.cursor.timeout.count: {model: rate, base: 0.00001, load: 0}
+
+  # ---- locks: the lock types and modes serverStatus.locks has on an 8.0
+  # member. Most are taken by the server's own threads (the diagnostic data
+  # collector every second, replication, the session cache), whatever the
+  # load.
+  mongodb.lock.acquire.count:
+    model: rate
+    base: 0.25
+    per: calls
+    plus: 0.5
+    load: 1
+    twin: mongodb.network.request.count
+    rows:
+      - {lock_type: parallel_batch_write_mode, lock_mode: intent_shared}
+      - {lock_type: replication_state_transition, lock_mode: intent_exclusive}
+      - {lock_type: global, lock_mode: intent_shared}
+      - {lock_type: global, lock_mode: intent_exclusive}
+      - {lock_type: global, lock_mode: exclusive}
+      - {lock_type: database, lock_mode: intent_shared}
+      - {lock_type: database, lock_mode: intent_exclusive}
+      - {lock_type: database, lock_mode: exclusive}
+      - {lock_type: collection, lock_mode: intent_shared}
+      - {lock_type: collection, lock_mode: intent_exclusive}
+      - {lock_type: collection, lock_mode: exclusive}
+    weights:
+      lock_type: {global: 48, replication_state_transition: 425, parallel_batch_write_mode: 6.4, database: 4.8, collection: 9.6}
+      lock_mode: {intent_shared: 1, intent_exclusive: 0.127, exclusive: 0.0000004}
+    cases:
+      - {when: {i: [1, 2]}, plus: 0.42}
+  # A lock is hardly ever waited for while all is well, and often when the
+  # server is slow. The time is so many microseconds for each wait counted.
+  mongodb.lock.acquire.wait_count:
+    model: rate
+    base: 0.0006
+    per: calls
+    load: 1
+    role: latency
+    surge: 0.4
+    twin: mongodb.network.request.count
+    rows: &waits
+      - {lock_type: global, lock_mode: intent_shared}
+      - {lock_type: global, lock_mode: intent_exclusive}
+      - {lock_type: database, lock_mode: intent_exclusive}
+      - {lock_type: collection, lock_mode: intent_exclusive}
+    weights: &wait_weights
+      lock_type: {global: 1, database: 0.3, collection: 0.5}
+      lock_mode: {intent_shared: 0.7, intent_exclusive: 1}
+  mongodb.lock.acquire.time:
+    model: rate
+    base: 0.0006
+    per: calls
+    load: 1
+    role: latency
+    surge: 0.4
+    twin: mongodb.network.request.count
+    each: 1400
+    sigma: 0.5
+    rows: *waits
+    weights: *wait_weights
+    cases:
+      - {when: {lock_type: global, lock_mode: intent_exclusive}, each: 2300}
+      - {when: {lock_type: database}, each: 800}
+      - {when: {lock_type: collection}, each: 1700}
+  # WiredTiger has no deadlocks to count.
+  mongodb.lock.deadlock.count:
+    model: rate
+    base: 0
+    load: 0
+    role: none
+    rows:
+      - {lock_type: collection, lock_mode: intent_exclusive}
+  # globalLock.currentQueue: nobody waits until the tickets run out. Only
+  # the primary has clients that write.
+  mongodb.global_lock.queue.count:
+    model: level
+    base: 0.03
+    load: 1
+    noise: 0.5
+    min: 0
+    role: saturation
+    surge: 12
+    weights: {mongodb.global_lock.queue.type: {read: 1, write: 0.6}}
+    cases:
+      - {when: {i: [1, 2], mongodb.global_lock.queue.type: write}, base: 0.004, surge: 1}
+
+  # ---- WiredTiger
+  # Everything fits in the cache, so almost every page request is a hit; a
+  # miss reads a page of 24 kB from disk. Under pressure pages are evicted
+  # and have to be read again.
+  mongodb.cache.operations:
+    model: rate
+    base: 190
+    per: calls
+    plus: 110
+    load: 1
+    twin: mongodb.wtcache.bytes.read
+    weights: {type: {hit: 1, miss: 0.0005}}
+    cases:
+      - {when: {type: miss}, role: saturation, surge: 10}
+  mongodb.wtcache.bytes.read:
+    model: rate
+    base: 0.095
+    per: calls
+    plus: 0.055
+    load: 1
+    role: saturation
+    surge: 10
+    each: 24k
+    sigma: 0.5
+  mongodb.wt.concurrent_transaction.ticket.in_use:
+    model: level
+    base: 0.4
+    load: 0.6
+    noise: 0.5
+    min: 0
+    max: 128
+    role: saturation
+    surge: 40
+    weights: {mongodb.wt.concurrent_transaction.ticket.type: {read: 1, write: 0.4}}
+    cases:
+      - {when: {i: [1, 2], mongodb.wt.concurrent_transaction.ticket.type: write}, base: 0.05, surge: 3}
+  # The journal, on every member alike (a secondary writes what the primary
+  # wrote): 3.4 records of 590 bytes and 2.4 syncs for an insert, and the log
+  # server's flush every 80 ms whatever the load.
+  mongodb.wt.log.write: {model: rate, base: 3.6, per: calls, plus: 0.12, load: 1, each: 590, sigma: 0.4}
+  mongodb.wt.log.operation.count:
+    model: rate
+    base: 1
+    per: calls
+    load: 1
+    twin: mongodb.wt.log.write
+    weights: {mongodb.wt.log.operation.type: {write: 3.6, sync: 2.55, flush: 0}}
+    cases:
+      - {when: {mongodb.wt.log.operation.type: write}, plus: 0.12}
+      - {when: {mongodb.wt.log.operation.type: sync}, plus: 0.1}
+      - {when: {mongodb.wt.log.operation.type: flush}, plus: 12.5}
+  # The journal's syncs and the files a checkpoint syncs every minute, 1.5 ms
+  # each.
+  mongodb.wt.fsync.count: {model: rate, base: 2.55, per: calls, plus: 0.3, load: 1}
+  mongodb.wt.log.sync.time:
+    model: rate
+    base: 2.55
+    per: calls
+    plus: 0.3
+    load: 1
+    role: latency
+    twin: mongodb.wt.fsync.count
+    each: 0.0015
+    sigma: 0.5
+  # One checkpoint a minute.
+  mongodb.flushes.rate: {model: level, base: 0.016667, load: 0, noise: 0}
+
+  # ---- replication
+  mongodb.replica.status:
+    model: state
+    by: mongodb.replica.state
+    current: primary
+    cases:
+      - {when: {i: [1, 2]}, current: secondary}
+  mongodb.replica_set.member.count:
+    model: constant
+    value: 1
+    attrs: {mongodb.replica.state: [startup, primary, secondary, recovering, startup2, unknown, arbiter, down, rollback, removed]}
+    weights: {mongodb.replica.state: {primary: 1, secondary: 2, startup: 0, recovering: 0, startup2: 0, unknown: 0, arbiter: 0, down: 0, rollback: 0, removed: 0}}
+  # The receiver works the lag out from what replSetGetStatus says of every
+  # secondary. Applied is the primary's optimeDate less the secondary's, and
+  # an optime's time is in whole seconds: 0 while all is well. Durable is the
+  # same of lastDurableWallTime, which has milliseconds: about twenty of
+  # them, and less even where a secondary reports it, which hears of the
+  # others' progress from heartbeats two seconds apart. The primary and the
+  # faster secondary are the majority that acknowledges a write, so that
+  # one's durable lag only grows as writes get slower; the other one falls a
+  # second behind when its host is saturated.
+  mongodb.replica_set.lag:
+    model: level
+    base: 0.02
+    load: 0.5
+    noise: 0.25
+    min: 0
+    role: latency
+    cases:
+      - {when: {i: [1, 2]}, noise: 0.45}
+      - {when: {mongodb.replica.name: "mongodb-2*"}, role: saturation, surge: 0.7}
+      - {when: {mongodb.replica_set.lag.type: applied}, base: 0, load: 0, noise: 0, surge: 0}
+      - {when: {mongodb.replica_set.lag.type: applied, mongodb.replica.name: "mongodb-2*"}, surge: 1.25}
+  # The oplog window less the applied lag, as the receiver subtracts them:
+  # the oplog still holds everything.
+  mongodb.replica_set.headroom:
+    model: constant
+    value: 15724800
+    growth: 0.005494505494505495
+    cases:
+      - when: {mongodb.replica.name: "mongodb-2*"}
+        model: level
+        base: 15724800
+        load: 0
+        noise: 0
+        role: saturation
+        surge: -1.25
+  # Every member keeps the same oplog: an entry of 1.5 kB for an order, and
+  # the session cache's updates.
+  mongodb.oplog.limit: {model: constant, value: 10737418240}
+  mongodb.oplog.usage: {model: constant, value: 6620000000, growth: 0.005494505494505495}
+  mongodb.oplog.window: {model: constant, value: 15724800, growth: 0.005494505494505495}
+  # metrics.getLastError.wtime: 2.1 ms of waiting for a majority per insert,
+  # on the primary.
+  mongodb.write_concern.wait.time:
+    model: rate
+    base: 0.00221
+    per: calls
+    load: 1
+    role: latency
+    cases:
+      - {when: {i: [1, 2]}, base: 0}
+
+  # ---- dbStats, per database. The numbers given are the services' database;
+  # the weights turn them into those of admin, config and local (local holds
+  # the oplog). Every member holds the same documents, in files of its own.
+  mongodb.collection.count:
+    model: constant
+    value: 1
+    weights: {db.namespace: {admin: 3, config: 10, local: 8}}
+  mongodb.index.count:
+    model: constant
+    value: 3
+    weights: {db.namespace: {admin: 1.3333, config: 5.6667, local: 2.3333}}
+  mongodb.object.count:
+    model: constant
+    value: 3452000
+    growth: 0.005494505494505495
+    weights: {db.namespace: {admin: 0.0000026072, config: 0.000049247, local: 2.8641}}
+  mongodb.data.size:
+    model: constant
+    value: 4073360000
+    growth: 0.005494505494505495
+    weights: {db.namespace: {admin: 0.00000054353, config: 0.0000054255, local: 1.62593}}
+  mongodb.storage.size:
+    model: constant
+    value: 1712455680
+    growth: 0.005494505494505495
+    weights: {db.namespace: {admin: 0.00004305396, config: 0.00015308075, local: 1.7402}}
+    cases:
+      - {when: {i: 1}, value: 1689321472}
+      - {when: {i: 2}, value: 1731842048}
+  mongodb.index.size:
+    model: constant
+    value: 371589120
+    growth: 0.005494505494505495
+    weights: {db.namespace: {admin: 0.00029761905, config: 0.0012015002, local: 0.00049603175}}
+    cases:
+      - {when: {i: 1}, value: 368246784}
+      - {when: {i: 2}, value: 374571008}
+  # numExtents: always 0 on WiredTiger.
+  mongodb.extent.count: {model: constant, value: 0}
+  # $indexStats: every find uses an index.
+  mongodb.index.access.count: {entity: collection, model: rate, base: 0.649, per: calls, load: 1}
+
+# Every member writes these lines: a log line cannot be limited to one
+# instance, so what only the primary would log (its slow inserts, an election
+# it loses) and what names another member (the pools between them) is left
+# out.
+logs:
+  # ---- connections coming and going: the drivers' pools and monitors. When
+  # the server is saturated the clients time out and reconnect, and their
+  # pools grow: a storm of them.
+  - rate: 0.08
+    per: calls
+    load: 0.5
+    role: saturation
+    surge: 0.25
+    severity: info
+    from_topology: {peer: client_address}
+    rows: &pods
+      - {peer: 10.244.0.7}
+      - {peer: 10.244.3.5}
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"NETWORK",  "id":22943,   "svc":"-", "ctx":"listener","msg":"Connection accepted","attr":{"remote":"{peer}:{int:32768:60999}","isLoadBalanced":false,"uuid":{"uuid":{"$uuid":"{uuid}"}},"connectionId":{seq:1{i}8342},"connectionCount":{int:38:47}}}'
+    attrs: {log.file.name: mongod.log}
+  - rate: 0.08
+    per: calls
+    load: 0.5
+    role: saturation
+    surge: 0.25
+    severity: info
+    entity: client
+    from_topology: {peer: client_address}
+    rows: *pods
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"NETWORK",  "id":51800,   "svc":"S", "ctx":"conn{c=seq:1{i}8342}","msg":"client metadata","attr":{"remote":"{peer}:{int:32768:60999}","client":"conn{c}","negotiatedCompressors":[],"doc":{"driver":{"name":"PyMongo|c","version":"4.13.2"},"os":{"type":"Linux","name":"Linux","architecture":"x86_64","version":"6.1.141-155.222.amzn2023.x86_64"},"platform":"CPython 3.12.11.final.0","application":{"name":"{app}"},"env":{"container":{"orchestrator":"kubernetes"}}}}}'
+    attrs: {log.file.name: mongod.log}
+  - rate: 0.08
+    per: calls
+    load: 0.5
+    role: saturation
+    surge: 0.25
+    severity: info
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"ACCESS",   "id":6788604, "svc":"S", "ctx":"conn{seq:1{i}8342}","msg":"Auth metrics report","attr":{"metric":"acquireUser","micros":0}}'
+    attrs: {log.file.name: mongod.log}
+  - rate: 0.08
+    per: calls
+    load: 0.5
+    role: saturation
+    surge: 0.25
+    severity: info
+    entity: client
+    from_topology: {peer: client_address}
+    rows: *pods
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"ACCESS",   "id":5286306, "svc":"S", "ctx":"conn{seq:1{i}8342}","msg":"Successfully authenticated","attr":{"client":"{peer}:{int:32768:60999}","isSpeculative":true,"isClusterMember":false,"mechanism":"SCRAM-SHA-256","user":"{app}","db":"admin","result":0,"metrics":{"conversation_duration":{"micros":{int:3900:9800},"summary":{"0":{"step":1,"step_total":2,"duration_micros":{int:60:190}},"1":{"step":2,"step_total":2,"duration_micros":{int:18:60}}}}},"extraInfo":{}}}'
+    attrs: {log.file.name: mongod.log}
+  - rate: 0.08
+    per: calls
+    load: 0.5
+    role: saturation
+    surge: 0.25
+    severity: info
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"NETWORK",  "id":6788700, "svc":"S", "ctx":"conn{seq:1{i}8342}","msg":"Received first command on ingress connection since session start or auth handshake","attr":{"elapsedMillis":{pick:0|0|1|1|1|2|2|3|5}}}'
+    attrs: {log.file.name: mongod.log}
+  # The connections that end are the older ones.
+  - rate: 0.08
+    per: calls
+    load: 0.5
+    role: saturation
+    surge: 0.25
+    severity: info
+    from_topology: {peer: client_address}
+    rows: *pods
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"NETWORK",  "id":22944,   "svc":"-", "ctx":"conn{c=seq:1{i}8042}","msg":"Connection ended","attr":{"remote":"{peer}:{int:32768:60999}","isLoadBalanced":false,"uuid":{"uuid":{"$uuid":"{uuid}"}},"connectionId":{c},"connectionCount":{int:38:47}}}'
+    attrs: {log.file.name: mongod.log}
+
+  # ---- the checkpoint WiredTiger takes every minute. The oldest timestamp
+  # is the history window of 300 seconds behind the checkpoint's: the number
+  # is kept as {w} where the thread's address has the same digits.
+  - rate: 0.016667
+    load: 0
+    severity: info
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"WTCHKPT",  "id":22430,   "svc":"S", "ctx":"Checkpointer","msg":"WiredTiger message","attr":{"message":{"ts_sec":{time:unix},"ts_usec":{int:100000:999999},"thread":"1:0x7f{i}{w=int:300:300}ff9640","session_name":"WT_SESSION.checkpoint","category":"WT_VERB_CHECKPOINT_PROGRESS","category_id":7,"verbose_level":"DEBUG_1","verbose_level_id":1,"msg":"saving checkpoint snapshot min: {s=seq:5{i}417}{low=int:100:999}, snapshot max: {s}{low} snapshot count: 0, oldest timestamp: ({time:-w:unix}, 1) , meta checkpoint timestamp: ({time:unix}, 1) base write gen: 86{i}17"}}}'
+    attrs: {log.file.name: mongod.log}
+  # Only when the disk is saturated does a checkpoint of so few pages take
+  # long enough for WiredTiger to report on it, every 20 seconds it runs.
+  - rate: 0
+    surge: 0.006
+    role: saturation
+    severity: info
+    rows:
+      - {secs: "20", pages: "{int:21:64}", mb: "0"}
+      - {secs: "20", pages: "{int:65:140}", mb: "1"}
+      - {secs: "40", pages: "{int:141:230}", mb: "2"}
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"WTCHKPT",  "id":22430,   "svc":"S", "ctx":"Checkpointer","msg":"WiredTiger message","attr":{"message":{"ts_sec":{time:unix},"ts_usec":{int:100000:999999},"thread":"1:0x7f{i}300ff9640","session_name":"WT_SESSION.checkpoint","category":"WT_VERB_CHECKPOINT_PROGRESS","category_id":7,"verbose_level":"DEBUG_1","verbose_level_id":1,"msg":"Checkpoint has been running for {secs} seconds and wrote: {pages} pages ({mb} MB)"}}}'
+    attrs: {log.file.name: mongod.log}
+
+  # ---- finds that took longer than slowms (100 ms): a find by _id or a
+  # user's order list is slow when it has to read cold pages from disk. Few
+  # while all is well; when the server is slow, many more cross the
+  # threshold. The cluster time the client sent with the command is that of
+  # a second before the line (the {b} kept at nBatches), which is before the
+  # command arrived: none of them takes that long.
+  - rate: 0.0003
+    per: calls
+    role: latency
+    surge: 0.008
+    severity: info
+    entity: client
+    from_topology: {peer: client_address}
+    rows: *pods
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"COMMAND",  "id":51803,   "svc":"S", "ctx":"conn1{i}{int:7900:8340}","msg":"Slow query","attr":{"type":"command","isFromUserConnection":true,"ns":"{db.namespace}.{collection}","collectionType":"normal","appName":"{app}","command":{"find":"{collection}","filter":{"_id":"ord_{hex:12}"},"limit":1,"singleBatch":true,"maxTimeMS":2000,"lsid":{"id":{"$uuid":"{uuid}"}},"$clusterTime":{"clusterTime":{"$timestamp":{"t":{time:-b:unix},"i":{int:1:4}}},"signature":{"hash":{"$binary":{"base64":"{pick:Qk|x9|Zt|Lm}{hex:6}{pick:Wd|Rr|+A|/v}{hex:7}{pick:Ny|Ue|Gh|sB}{hex:7}{pick:M|w|Q|E}=","subType":"0"}},"keyId":7448290561723891713}},"$db":"{db.namespace}"},"planSummary":"EXPRESS_IXSCAN { _id: 1 }","planningTimeMicros":{int:38:160},"keysExamined":1,"docsExamined":1,"nBatches":{b=int:1:1},"cursorExhausted":true,"numYields":0,"nreturned":1,"queryFramework":"classic","reslen":{int:1290:1460},"locks":{"FeatureCompatibilityVersion":{"acquireCount":{"r":1}},"Global":{"acquireCount":{"r":1}}},"readConcern":{"level":"local","provenance":"implicitDefault"},"storage":{"data":{"bytesRead":{int:9000:66000},"timeReadingMicros":{r=int:101:480}{int:100:400}}},"cpuNanos":{int:180000:560000},"remote":"{peer}:{int:32768:60999}","protocol":"op_msg","queues":{"execution":{"admissions":1},"ingress":{"admissions":1}},"workingMillis":{r},"durationMillis":{r}}}'
+    attrs: {log.file.name: mongod.log}
+  - rate: 0.0006
+    per: calls
+    role: latency
+    surge: 0.02
+    severity: info
+    entity: client
+    from_topology: {peer: client_address}
+    rows: *pods
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"COMMAND",  "id":51803,   "svc":"S", "ctx":"conn1{i}{int:7900:8340}","msg":"Slow query","attr":{"type":"command","isFromUserConnection":true,"ns":"{db.namespace}.{collection}","collectionType":"normal","appName":"{app}","command":{"find":"{collection}","filter":{"user_id":{int:100000:119999}},"sort":{"created_at":-1},"limit":20,"maxTimeMS":2000,"lsid":{"id":{"$uuid":"{uuid}"}},"$clusterTime":{"clusterTime":{"$timestamp":{"t":{time:-b:unix},"i":{int:1:4}}},"signature":{"hash":{"$binary":{"base64":"{pick:Qk|x9|Zt|Lm}{hex:6}{pick:Wd|Rr|+A|/v}{hex:7}{pick:Ny|Ue|Gh|sB}{hex:7}{pick:M|w|Q|E}=","subType":"0"}},"keyId":7448290561723891713}},"$db":"{db.namespace}"},"planSummary":"IXSCAN { user_id: 1, created_at: -1 }","planningTimeMicros":{int:90:420},"keysExamined":{n=int:5:12},"docsExamined":{n},"nBatches":{b=int:1:1},"cursorExhausted":true,"numYields":1,"nreturned":{n},"planCacheShapeHash":"5F2A91C4","queryHash":"5F2A91C4","planCacheKey":"8D03BE17","queryFramework":"classic","reslen":{int:6100:14900},"locks":{"FeatureCompatibilityVersion":{"acquireCount":{"r":2}},"Global":{"acquireCount":{"r":2}}},"readConcern":{"level":"local","provenance":"implicitDefault"},"storage":{"data":{"bytesRead":{int:60000:420000},"timeReadingMicros":{r=int:101:620}{int:100:400}}},"cpuNanos":{int:300000:600000},"remote":"{peer}:{int:32768:60999}","protocol":"op_msg","queues":{"execution":{"admissions":2},"ingress":{"admissions":1}},"workingMillis":{r},"durationMillis":{r}}}'
+    attrs: {log.file.name: mongod.log}
+
+  # ---- clients that gave up on a slow operation and closed the connection:
+  # the server ends the operation, or finds nobody to send the answer to
+  - rate: 0.0002
+    per: calls
+    role: latency
+    surge: 0.01
+    severity: info
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"-",        "id":20883,   "svc":"S", "ctx":"conn1{i}{int:7900:8340}","msg":"Interrupted operation as its client disconnected","attr":{"opId":{int:1200000:98000000}}}'
+    attrs: {log.file.name: mongod.log}
+  - rate: 0.0002
+    per: calls
+    role: latency
+    surge: 0.01
+    severity: info
+    from_topology: {peer: client_address}
+    rows: *pods
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"NETWORK",  "id":22989,   "svc":"S", "ctx":"conn{c=int:1{i}7900:1{i}8340}","msg":"Error sending response to client. Ending connection from remote","attr":{"error":{"code":9001,"codeName":"SocketException","errmsg":"{pick:Broken pipe|Broken pipe|Connection reset by peer}"},"remote":"{peer}:{int:32768:60999}","connectionId":{c}}}'
+    attrs: {log.file.name: mongod.log}
+
+  # ---- finds that fail: one that ran into the two seconds the service
+  # allows it is warned about and then logged as a slow query with its error.
+  # Rare while all is well; when the services' calls fail, so many of them.
+  # The cluster time the client sent with the command is that of two seconds
+  # before the line: the seconds of the duration, kept as {s}.
+  - rate: 0.0002
+    per: calls
+    role: errors
+    surge: 0.15
+    severity: info
+    entity: client
+    from_topology: {peer: client_address}
+    rows: *pods
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"COMMAND",  "id":51803,   "svc":"S", "ctx":"conn1{i}{int:7900:8340}","msg":"Slow query","attr":{"type":"command","isFromUserConnection":true,"ns":"{db.namespace}.{collection}","collectionType":"normal","appName":"{app}","command":{"find":"{collection}","filter":{"user_id":{int:100000:119999}},"sort":{"created_at":-1},"limit":20,"maxTimeMS":2000,"lsid":{"id":{"$uuid":"{uuid}"}},"$clusterTime":{"clusterTime":{"$timestamp":{"t":{time:-s:unix},"i":{int:1:4}}},"signature":{"hash":{"$binary":{"base64":"{pick:Qk|x9|Zt|Lm}{hex:6}{pick:Wd|Rr|+A|/v}{hex:7}{pick:Ny|Ue|Gh|sB}{hex:7}{pick:M|w|Q|E}=","subType":"0"}},"keyId":7448290561723891713}},"$db":"{db.namespace}"},"planSummary":"IXSCAN { user_id: 1, created_at: -1 }","planningTimeMicros":{int:90:420},"keysExamined":{n=int:0:3},"docsExamined":{n},"numYields":{int:1:3},"planCacheShapeHash":"5F2A91C4","queryHash":"5F2A91C4","planCacheKey":"8D03BE17","queryFramework":"classic","ok":0,"errMsg":"Executor error during find command: {db.namespace}.{collection} :: caused by :: operation exceeded time limit","errName":"MaxTimeMSExpired","errCode":50,"reslen":{int:288:306},"locks":{"FeatureCompatibilityVersion":{"acquireCount":{"r":3}},"Global":{"acquireCount":{"r":3}}},"readConcern":{"level":"local","provenance":"implicitDefault"},"storage":{"data":{"bytesRead":{int:9000:66000},"timeReadingMicros":{int:1650000:1990000}}},"cpuNanos":{int:300000:900000},"remote":"{peer}:{int:32768:60999}","protocol":"op_msg","queues":{"execution":{"admissions":3},"ingress":{"admissions":1}},"workingMillis":{s=int:2:2}00{u=int:0:9},"durationMillis":{s}00{u}}}'
+    attrs: {log.file.name: mongod.log}
+  - rate: 0.0002
+    per: calls
+    role: errors
+    surge: 0.15
+    severity: warn
+    entity: collection
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"W",  "c":"QUERY",    "id":23798,   "svc":"S", "ctx":"conn1{i}{int:7900:8340}","msg":"Plan executor error during find command","attr":{"error":{"code":50,"codeName":"MaxTimeMSExpired","errmsg":"operation exceeded time limit"},"stats":{"stage":"LIMIT","nReturned":0,"works":{w=int:2:9},"advanced":0,"needTime":{w},"needYield":0,"saveState":{y=int:1:3},"restoreState":{y},"isEOF":0,"limitAmount":20,"inputStage":{"stage":"FETCH","nReturned":0,"works":{w},"advanced":0,"needTime":{w},"needYield":0,"saveState":{y},"restoreState":{y},"isEOF":0,"docsExamined":0,"alreadyHasObj":0,"inputStage":{"stage":"IXSCAN","nReturned":0,"works":{w},"advanced":0,"needTime":{w},"needYield":0,"saveState":{y},"restoreState":{y},"isEOF":0,"keyPattern":{"user_id":1,"created_at":-1},"indexName":"user_id_1_created_at_-1","isMultiKey":false,"multiKeyPaths":{"user_id":[],"created_at":[]},"isUnique":false,"isSparse":false,"isPartial":false,"indexVersion":2,"direction":"forward","indexBounds":{"user_id":["[{uid=int:100000:119999}, {uid}]"],"created_at":["[MaxKey, MinKey]"]},"keysExamined":0,"seeks":1,"dupsTested":0,"dupsDropped":0}}},"cmd":{"find":"{collection}","filter":{"user_id":{uid}},"sort":{"created_at":-1},"limit":20,"maxTimeMS":2000,"$db":"{db.namespace}"}}}'
+    attrs: {log.file.name: mongod.log}
+
+  # ---- only when the server is saturated: a slow operation whose storage
+  # statistics could not be read in time, and the diagnostic data collector
+  # taking more than a second over serverStatus (in WiredTiger's part or in
+  # the allocator's, and all that comes after it).
+  - rate: 0
+    surge: 0.02
+    per: calls
+    role: saturation
+    severity: warn
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"W",  "c":"COMMAND",  "id":20525,   "svc":"S", "ctx":"conn1{i}{int:7900:8340}","msg":"Failed to gather storage statistics for slow operation","attr":{"opId":{int:1200000:98000000},"error":"lock acquire timeout"}}'
+    attrs: {log.file.name: mongod.log}
+  - rate: 0
+    surge: 0.01
+    role: saturation
+    severity: info
+    rows:
+      - {before: "0"}
+      - {before: "0"}
+      - {before: "{ms}"}
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"COMMAND",  "id":20499,   "svc":"-", "ctx":"ftdc","msg":"serverStatus was very slow","attr":{"timeStats":{"after basic":0,"after asserts":0,"after bucketCatalog":0,"after catalogStats":0,"after connections":0,"after electionMetrics":0,"after extra_info":0,"after flowControl":0,"after globalLock":0,"after indexBulkBuilder":0,"after indexStats":0,"after locks":0,"after logicalSessionRecordCache":0,"after mirroredReads":0,"after network":0,"after opLatencies":0,"after opcounters":0,"after opcountersRepl":0,"after oplogTruncation":0,"after readConcernCounters":0,"after repl":0,"after scramCache":0,"after security":0,"after storageEngine":0,"after tcmalloc":{before},"after trafficRecording":{before},"after transactions":{before},"after transportSecurity":{before},"after twoPhaseCommitCoordinator":{before},"after wiredTiger":{ms=int:1004:4800},"at end":{ms}}}}'
+    attrs: {log.file.name: mongod.log}
+
+  # ---- a failed login now and then, and once a week or so a new index
+  - rate: 8e-05
+    load: 0
+    severity: info
+    rows:
+      - {user: admin, error: "AuthenticationFailed: SCRAM authentication failed, storedKey mismatch", result: "18"}
+      - {user: admin, error: "AuthenticationFailed: SCRAM authentication failed, storedKey mismatch", result: "18"}
+      - {user: root, error: "UserNotFound: Could not find user \\\"root\\\" for db \\\"admin\\\"", result: "11"}
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"ACCESS",   "id":5286307, "svc":"S", "ctx":"conn1{i}{int:8350:9990}","msg":"Failed to authenticate","attr":{"client":"10.244.{int:0:3}.{int:20:120}:{int:32768:60999}","isSpeculative":false,"isClusterMember":false,"mechanism":"SCRAM-SHA-256","user":"{user}","db":"admin","error":"{error}","result":{result},"metrics":{"conversation_duration":{"micros":{int:3900:9800},"summary":{"0":{"step":1,"step_total":2,"duration_micros":{int:60:190}}}}},"extraInfo":{}}}'
+    attrs: {log.file.name: mongod.log}
+  - rate: 1.5e-06
+    load: 0
+    severity: info
+    entity: collection
+    body: '{"t":{"$date":"{time:date}T{time:hms}.{time:ms}+00:00"},"s":"I",  "c":"INDEX",    "id":20345,   "svc":"S", "ctx":"IndexBuildsCoordinatorMongod-{int:0:2}","msg":"Index build: done building","attr":{"buildUUID":{"uuid":{"$uuid":"{uuid}"}},"collectionUUID":{"uuid":{"$uuid":"0c3a7f52-7d1b-4e6a-9c1f-5a2b8e4d6f10"}},"namespace":"{db.namespace}.{collection}","index":"{pick:status_1_created_at_-1|payment_id_1|user_id_1_status_1|updated_at_1}","ident":"index-{int:60:400}-{int:1000000:9999999}{int:100000:999999}{int:100000:999999}","collectionIdent":"collection-7-4412906153377012418","commitTimestamp":{"$timestamp":{"t":{time:unix},"i":{int:1:3}}}}}'
+    attrs: {log.file.name: mongod.log}
+
+events:
+  # What the receiver finds running when it looks at $currentOp: the finds
+  # every member serves, obfuscated as the receiver does it, each caught
+  # about as often as the other. Neither holds a cursor, so the cursor fields
+  # are empty. The writes are the primary's, in the rule after this one.
+  db.server.query_sample:
+    rate: 0.008
+    per: calls
+    load: 1
+    role: latency
+    where: {operation: [find, aggregate, count, distinct]}
+    from_topology:
+      db.query.text: statement
+      db.namespace: namespace
+      db.collection.name: collection
+      db.operation.name: operation
+      mongodb.client.app.name: client
+      client.address: client_address
+    rows:
+      - db.query.text: '{"find":"orders","filter":{"_id":"?"},"limit":"?","singleBatch":"?","maxTimeMS":"?","$db":"orders"}'
+        db.namespace: orders
+        db.collection.name: orders
+        db.operation.name: find
+        mongodb.client.app.name: order-service
+        user.name: order-service
+        mongodb.operation.type: query
+        mongodb.operation.plan.summary: "EXPRESS_IXSCAN { _id: 1 }"
+        mongodb.query.framework: classic
+        mongodb.operation.yield.count: "0"
+      - db.query.text: '{"find":"orders","filter":{"user_id":"?"},"sort":{"created_at":-1},"limit":"?","maxTimeMS":"?","$db":"orders"}'
+        db.namespace: orders
+        db.collection.name: orders
+        db.operation.name: find
+        mongodb.client.app.name: order-service
+        user.name: order-service
+        mongodb.operation.type: query
+        mongodb.operation.plan.summary: "IXSCAN { user_id: 1, created_at: -1 }"
+        mongodb.query.framework: classic
+        mongodb.operation.yield.count: "{pick:0|0|0|1}"
+    attrs: &sample_attrs
+      db.system.name: [mongodb]
+      client.address: ["10.244.0.7", "10.244.3.5"]
+      client.port: ["{int:32768:60999}"]
+      mongodb.query.truncated: [false]
+      mongodb.lsid.id: ["{uuid}"]
+      mongodb.operation.id: ["{int:1200000:98000000}"]
+      mongodb.operation.state: [active]
+      mongodb.operation.duration: ["{lognorm:0.0016:0.7:6}"]
+      mongodb.operation.prepared_read_conflict.count: [0]
+      mongodb.operation.write_conflict.count: [0]
+      mongodb.operation.wait.details: [""]
+      mongodb.cursor.id: [""]
+      mongodb.cursor.originating_command: [""]
+      mongodb.cursor.await_data: [false]
+      mongodb.cursor.no_timeout: [false]
+      mongodb.cursor.tailable: [false]
+      mongodb.cursor.returned_batches: [0]
+      mongodb.cursor.returned_documents: [0]
+      # Used only when the topology supplies the statements.
+      user.name: {topology: clients, default: [order-service]}
+      mongodb.operation.type: [query]
+      mongodb.operation.plan.summary: ["IXSCAN { _id: 1 }"]
+      mongodb.query.framework: [classic]
+      mongodb.operation.yield.count: [0]
+
+  # The writes run on the primary alone: the orders the consumer persists,
+  # one document each. An insert takes about as long as a find, so each is
+  # caught as often as a find is (0.008 for the 0.649 finds of a call), and
+  # the primary takes 1.053 of them for each call of its own. $currentOp
+  # shows the command without its documents, and a write has no plan.
+  db.server.query_sample#writes:
+    when: {i: 0}
+    rate: 0.013
+    per: calls
+    load: 1
+    role: latency
+    where: {operation: [insert, update, delete, findAndModify]}
+    from_topology:
+      db.query.text: statement
+      db.namespace: namespace
+      db.collection.name: collection
+      db.operation.name: operation
+      mongodb.client.app.name: client
+      client.address: client_address
+    rows:
+      - db.query.text: '{"insert":"orders","ordered":"?","$db":"orders"}'
+        db.namespace: orders
+        db.collection.name: orders
+        db.operation.name: insert
+        mongodb.client.app.name: order-service
+        user.name: order-service
+        mongodb.operation.type: insert
+        mongodb.operation.plan.summary: ""
+        mongodb.query.framework: ""
+        mongodb.operation.yield.count: "0"
+    attrs:
+      <<: *sample_attrs
+      mongodb.operation.duration: ["{lognorm:0.0019:0.7:6}"]
+      # Used only when the topology supplies the statements.
+      mongodb.operation.type: [insert]
+      mongodb.operation.plan.summary: [""]
+      mongodb.query.framework: [""]
+
+  # One event per execution that took longer than slowms: the finds the
+  # "Slow query" lines of the log report, as often and in the same
+  # proportions.
+  db.server.top_query:
+    rate: 0.0009
+    per: calls
+    load: 1
+    role: latency
+    surge: 0.028
+    from_topology:
+      db.query.text: statement
+      db.namespace: namespace
+      db.collection.name: collection
+      db.operation.name: operation
+    rows:
+      - db.query.text: '{"find":"orders","filter":{"_id":"?"},"limit":"?","singleBatch":"?","maxTimeMS":"?","$db":"orders"}'
+        db.namespace: orders
+        db.collection.name: orders
+        db.operation.name: find
+        mongodb.operation.type: query
+        mongodb.operation.plan.summary: "EXPRESS_IXSCAN { _id: 1 }"
+        mongodb.explain_plan.text: '{"isCached":false,"stage":"EXPRESS_IXSCAN","keyPattern":"{ _id: 1 }","indexName":"_id_"}'
+        mongodb.explain_plan.hash: 6d0b21f47a95c3e8
+        mongodb.operation.keys_examined: "1"
+        mongodb.operation.docs_examined: "1"
+        mongodb.operation.docs_returned: "1"
+        mongodb.operation.response_length: "{int:1290:1460}"
+        mongodb.operation.cpu.time: "{float:0.00018:0.00056:6}"
+      - &list
+        db.query.text: '{"find":"orders","filter":{"user_id":"?"},"sort":{"created_at":-1},"limit":"?","maxTimeMS":"?","$db":"orders"}'
+        db.namespace: orders
+        db.collection.name: orders
+        db.operation.name: find
+        mongodb.operation.type: query
+        mongodb.operation.plan.summary: "IXSCAN { user_id: 1, created_at: -1 }"
+        mongodb.explain_plan.text: '{"stage":"LIMIT","limitAmount":"?","inputStage":{"stage":"FETCH","inputStage":{"stage":"IXSCAN","keyPattern":{"user_id":1,"created_at":-1},"indexName":"user_id_1_created_at_-1","isMultiKey":false,"multiKeyPaths":{"user_id":[],"created_at":[]},"isUnique":false,"isSparse":false,"isPartial":false,"indexVersion":2,"direction":"forward","indexBounds":{"user_id":["?"],"created_at":["?"]}}}}'
+        mongodb.explain_plan.hash: b83e5c1d09f2a647
+        mongodb.operation.keys_examined: "{n=int:5:12}"
+        mongodb.operation.docs_examined: "{n=int:5:12}"
+        mongodb.operation.docs_returned: "{n=int:5:12}"
+        mongodb.operation.response_length: "{int:6100:14900}"
+        mongodb.operation.cpu.time: "{float:0.0003:0.0006:6}"
+      - *list
+    attrs:
+      db.system.name: [mongodb]
+      mongodb.query.truncated: [false]
+      mongodb.operation.duration: ["{float:0.101:0.62:3}"]
+      mongodb.cursor.id: [""]
+      mongodb.cursor.originating_command: [""]
+      # Used only when the topology supplies the statements.
+      mongodb.operation.type: [query]
+      mongodb.operation.plan.summary: ["IXSCAN { _id: 1 }"]
+      mongodb.explain_plan.text: ['{"stage":"FETCH","inputStage":{"stage":"IXSCAN","keyPattern":{"_id":1},"indexName":"_id_","direction":"forward","indexBounds":{"_id":["?"]}}}']
+      mongodb.explain_plan.hash: [3fa90c7715d2e84b]
+      mongodb.operation.keys_examined: ["{n=int:1:20}"]
+      mongodb.operation.docs_examined: ["{n=int:1:20}"]
+      mongodb.operation.docs_returned: ["{n=int:1:20}"]
+      mongodb.operation.response_length: ["{int:1200:15000}"]
+      mongodb.operation.cpu.time: ["{float:0.0002:0.0008:6}"]

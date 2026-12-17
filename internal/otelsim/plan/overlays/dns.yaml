@@ -1,0 +1,71 @@
+# DNS lookups, as the services that measure them report them.
+#
+# dns.lookup.duration is a metric of the .NET runtime (the
+# System.Net.NameResolution meter, which the .NET auto-instrumentation turns
+# on with its HttpClient metrics); no other SDK in the shop has it. So it is
+# reported by the pods of the services written in .NET and by nobody else.
+#
+# A .NET process looks a name up when it opens a connection, not for every
+# request, and most connections stay open under traffic. So lookups are few,
+# they come on the clock and not with the requests, and each service has the
+# names of what it connects to:
+#   every service   the collector. The metric exporter's connection is used
+#                   once a minute, about as long as an idle connection is
+#                   kept, so every few minutes it is opened again.
+#   cart-service    catalog-service: its gRPC client comes from the HTTP client
+#                   factory, which replaces the handler, and with it the
+#                   connection, every two minutes. Redis hardly ever: the
+#                   client keeps its two connections and only looks the name
+#                   up again when it has lost one.
+#   user-service    SQL Server, when the connection pool, pruned in a quiet
+#                   spell, opens a connection again.
+# These are the default topology's two .NET services and the addresses their
+# spans carry. A topology cannot be asked what a service connects to here, so
+# they are named: in another topology the cases for them match nothing, and
+# its .NET services report the collector's name alone.
+unit: dns
+emitter: service
+languages: [dotnet]
+# The meter's own name is not in the language table; System.Net.Http, whose
+# connection metrics come from the same handler, is the nearest.
+scope_family: http.connection
+
+metrics:
+  # The collector's name has fewer than five dots, so the resolver tries the
+  # pod's four search domains before the name itself: a few milliseconds in
+  # all. `catalog-service` is found in the first search domain, in one round
+  # trip to the node's DNS cache. The databases are outside the cluster: four
+  # search domains, then the VPC's resolver.
+  #
+  # A histogram series is reported from its first observation on, so a name
+  # at no lookups a second is one the service does not have.
+  #
+  # A service's errors or slow requests do not slow the cluster's DNS. A
+  # saturated one is slow to resolve: lookups wait for a thread like
+  # everything else in a starved process.
+  dns.lookup.duration:
+    model: distribution
+    base: 0.006
+    load: 0
+    median: 0.0042
+    sigma: 0.7
+    role: saturation
+    attrs:
+      dns.question.name:
+        - otel-collector.observability.svc.cluster.local
+        - catalog-service
+        - redis-0.production.internal
+        - sqlserver-0.production.internal
+    cases:
+      - when: {dns.question.name: [catalog-service, redis-0.production.internal, sqlserver-0.production.internal]}
+        base: 0
+      - when: {service.name: cart-service, dns.question.name: catalog-service}
+        base: 0.0083
+        median: 0.0011
+        sigma: 0.5
+      - when: {service.name: cart-service, dns.question.name: redis-0.production.internal}
+        base: 0.0001
+        median: 0.006
+      - when: {service.name: user-service, dns.question.name: sqlserver-0.production.internal}
+        base: 0.001
+        median: 0.006

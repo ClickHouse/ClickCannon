@@ -1,0 +1,743 @@
+# HAProxy in front of the shop: what the collector's haproxy receiver reads
+# from the stats page ("show stat" as CSV), one resource per row of it, and
+# the HTTP log.
+#
+#   defaults              maxconn 2000, option httplog, log-health-checks,
+#                         timeout http-request 10s, queue 5s, server 30s
+#   frontend stats        bind :8404, the stats page the receiver reads
+#   frontend fe_https     bind :443 ssl, compression, a deny rule for scanners,
+#                         a redirect of www.shop.example.com to the bare name
+#   backend  be_frontend  roundrobin over the two frontend pods, each
+#                         "check inter 2s fall 3 rise 2 maxconn 100"
+#
+# Every user request passes through once (`per: calls`), and the log is
+# written about the requests users really make (`from_topology`): a line for
+# each request the pods answer well (`per: successes`) and one for each that
+# fails (`per: failures`), route by route, with the status the service's own
+# span has in the trace and about the time the request takes there. The
+# response counters of the stats page count the same. The log and the
+# counters can then be read beside the traces: while an incident makes a
+# route slow or makes it fail, that route is slow and has 5xx lines here, as
+# many as it has failed requests, and as many fewer 2xx lines.
+#
+# HAProxy fills a statistic only on the rows it applies to (the columns of the
+# CSV are marked F, B and S for frontend, backend and server), and the
+# receiver reports what is filled. So the rows are grouped by what they
+# report, and within a group each row has its own size:
+#   row       all five: sessions, bytes, responses by status class
+#   frontend  the two FRONTEND rows: connections, request rate, request errors
+#   proxy     the FRONTEND rows and BACKEND: denied requests, compression
+#   server    the two server rows: failed checks
+#   backside  BACKEND and its servers: selections, errors, retries, queue,
+#             average times, weight, downtime
+# The rows of a group share the calls equally, so a base of as many as the
+# group has rows is one for every request. `weights` by haproxy.service_name
+# then say what each row sees of it (a frontend one connection for eight
+# requests, a server half of what the backend gets), and cases what the
+# stats frontend sees instead: the receiver's own request, once a minute.
+unit: haproxy
+
+resource:
+  # The receiver names the instance by the endpoint it was given.
+  haproxy.addr: "http://{address}:{port}/stats"
+
+entities:
+  frontend:
+    rows:
+      - {haproxy.proxy_name: fe_https, haproxy.service_name: FRONTEND}
+      - {haproxy.proxy_name: stats, haproxy.service_name: FRONTEND}
+  proxy:
+    rows:
+      - {haproxy.proxy_name: fe_https, haproxy.service_name: FRONTEND}
+      - {haproxy.proxy_name: stats, haproxy.service_name: FRONTEND}
+      - {haproxy.proxy_name: be_frontend, haproxy.service_name: BACKEND}
+  server:
+    rows:
+      - {haproxy.proxy_name: be_frontend, haproxy.service_name: frontend-1}
+      - {haproxy.proxy_name: be_frontend, haproxy.service_name: frontend-2}
+  backside:
+    rows:
+      - {haproxy.proxy_name: be_frontend, haproxy.service_name: BACKEND}
+      - {haproxy.proxy_name: be_frontend, haproxy.service_name: frontend-1}
+      - {haproxy.proxy_name: be_frontend, haproxy.service_name: frontend-2}
+  row:
+    rows:
+      - {haproxy.proxy_name: fe_https, haproxy.service_name: FRONTEND}
+      - {haproxy.proxy_name: stats, haproxy.service_name: FRONTEND}
+      - {haproxy.proxy_name: be_frontend, haproxy.service_name: BACKEND}
+      - {haproxy.proxy_name: be_frontend, haproxy.service_name: frontend-1}
+      - {haproxy.proxy_name: be_frontend, haproxy.service_name: frontend-2}
+
+metrics:
+  # Counters that count requests follow the traffic exactly (load: 1), as the
+  # log does, so that the two stay in step through the day.
+
+  # ---- Every row -----------------------------------------------------------
+  # stot. A frontend's session is a connection (keep-alive, about eight
+  # requests each); behind it every request is a session of the backend and
+  # of the server it went to.
+  haproxy.sessions.total:
+    entity: row
+    base: 5
+    per: calls
+    load: 1
+    role: none
+    weights: &sessions {haproxy.service_name: {FRONTEND: 0.125, BACKEND: 1, frontend-1: 0.5, frontend-2: 0.5}}
+    cases:
+      - when: &stats {haproxy.proxy_name: stats, haproxy.service_name: FRONTEND}
+        per: none
+        base: 0.0167
+        load: 0
+  # rate: sessions in the last second. On the stats frontend that is the
+  # receiver's own.
+  haproxy.sessions.rate:
+    entity: row
+    model: level
+    base: 5
+    per: calls
+    load: 1
+    noise: 0.2
+    role: none
+    weights: *sessions
+    cases:
+      - when: *stats
+        model: constant
+        value: 1
+        per: none
+  # scur. Behind the frontend a session lasts as long as its request, 44 ms:
+  # at five requests a second a scrape rarely finds one. When the pods are
+  # saturated their sessions climb to the 100 each that maxconn allows, and
+  # what does not fit waits in the backend's queue (below). These are
+  # ratios, of the limit, without noise, so that the servers' sessions add
+  # up to the backend's; a ratio is held just short of its max, so the max
+  # is the limit and a little.
+  haproxy.sessions.count:
+    entity: row
+    model: ratio
+    base: 0.22
+    per: calls
+    max: 201
+    load: 1
+    noise: 0
+    surge: 60
+    role: saturation
+    weights: &halves {haproxy.service_name: {frontend-1: 0.5, frontend-2: 0.5}}
+    cases:
+      - when: {haproxy.service_name: [frontend-1, frontend-2]}
+        max: 100.5
+      # In front, browsers hold their connections open between requests, and
+      # many more of them when nothing comes back.
+      - when: {haproxy.service_name: FRONTEND}
+        model: level
+        base: 24
+        load: 0.9
+        noise: 0.08
+        min: 1
+        max: 2000
+        surge: 0
+      # The receiver's own connection.
+      - when: *stats
+        model: constant
+        value: 1
+        per: none
+        role: none
+  # slim: the frontends' maxconn, the backend's fullconn (a tenth of the
+  # frontend's maxconn, when the configuration gives none) and the servers'
+  # maxconn.
+  haproxy.sessions.limit:
+    entity: row
+    value: 2000
+    cases:
+      - when: {haproxy.service_name: BACKEND}
+        value: 200
+      - when: {haproxy.service_name: [frontend-1, frontend-2]}
+        value: 100
+  # bin and bout: 780 bytes in (headers, the odd form post) and 7.1 kB out
+  # (the bytes column of the log) for every request, one very unlike the
+  # next. Behind the frontend a session is a request, and the bytes come
+  # with it. On the stats frontend a session is the receiver's GET, 124
+  # bytes, and its answer, 3.3 kB of CSV.
+  haproxy.bytes.input:
+    entity: row
+    base: 5
+    per: calls
+    load: 1
+    role: none
+    twin: haproxy.sessions.total
+    each: 780
+    sigma: 0.5
+    weights: *halves
+    cases:
+      - when: *stats
+        per: none
+        base: 0.0167
+        load: 0
+        each: 124
+        sigma: 0
+  haproxy.bytes.output:
+    entity: row
+    base: 5
+    per: calls
+    load: 1
+    role: none
+    twin: haproxy.sessions.total
+    each: 7085
+    sigma: 0.9
+    weights: *halves
+    cases:
+      - when: *stats
+        per: none
+        base: 0.0167
+        load: 0
+        each: 3300
+        sigma: 0.01
+  # hrsp_1xx ... hrsp_other, as the log has them: a 2xx for every request
+  # the pods answer well and a 5xx for every one that fails, on the frontend
+  # and on the backend alike. A server counts what it answered itself: of
+  # the failures four in five, its own 500s (the 502, 503 and 504 are
+  # HAProxy's answers for it). What HAProxy answers without a server only
+  # the frontend counts: the redirects to the bare name (3xx), and the 408s
+  # and the scanners it denies (4xx).
+  haproxy.requests.total:
+    entity: row
+    base: 0
+    per: calls
+    load: 1
+    role: none
+    twin: haproxy.sessions.total
+    weights: *halves
+    cases:
+      - when: {status_code: 2xx}
+        base: 5
+        per: successes
+      - when: {status_code: 5xx}
+        base: 5
+        per: failures
+      - when: {haproxy.service_name: [frontend-1, frontend-2], status_code: 5xx}
+        base: 4
+      - when: {haproxy.service_name: FRONTEND, status_code: 3xx}
+        base: 0.25
+      - when: {haproxy.service_name: FRONTEND, status_code: 4xx}
+        base: 0.01
+        plus: 0.002
+      - when: *stats
+        per: none
+        base: 0
+        plus: 0
+        load: 0
+      - when: {haproxy.proxy_name: stats, haproxy.service_name: FRONTEND, status_code: 2xx}
+        base: 0.0167
+  # dresp: no "http-response deny" rules.
+  haproxy.responses.denied: {entity: row, value: 0}
+
+  # ---- The frontends -------------------------------------------------------
+  # conn_tot, and conn_rate and req_rate: connections and requests in the
+  # last second.
+  haproxy.connections.total:
+    entity: frontend
+    base: 0.25
+    per: calls
+    load: 1
+    role: none
+    cases:
+      - when: *stats
+        per: none
+        base: 0.0167
+        load: 0
+  haproxy.connections.rate:
+    entity: frontend
+    model: level
+    base: 0.25
+    per: calls
+    load: 1
+    noise: 0.25
+    role: none
+    cases:
+      - when: *stats
+        model: constant
+        value: 1
+        per: none
+  haproxy.requests.rate:
+    entity: frontend
+    model: level
+    base: 2.1
+    per: calls
+    load: 1
+    noise: 0.12
+    role: none
+    cases:
+      - when: *stats
+        model: constant
+        value: 1
+        per: none
+  # ereq: connections that never sent a complete request (a browser's spare
+  # connection timing out is the usual one). They are the <BADREQ> lines.
+  haproxy.requests.errors:
+    entity: frontend
+    base: 0.004
+    per: calls
+    load: 1
+    role: none
+    cases:
+      - when: *stats
+        per: none
+        base: 0
+
+  # ---- Frontends and backend -----------------------------------------------
+  # dreq: what "http-request deny" turns away, scanners probing for /.env and
+  # the like at any hour. They are the PR-- lines.
+  haproxy.requests.denied:
+    entity: proxy
+    value: 0
+    cases:
+      - when: {haproxy.proxy_name: fe_https}
+        model: rate
+        base: 0.002
+        load: 0
+        role: none
+  # "compression algo gzip" for text: three responses in four are compressed,
+  # from 24 kB to 6 kB on average, and counted on the frontend and on the
+  # backend alike. Nothing bypasses the compressor.
+  haproxy.compression.count:
+    entity: proxy
+    base: 2.25
+    per: calls
+    load: 1
+    role: none
+    cases:
+      - when: *stats
+        per: none
+        base: 0
+  haproxy.compression.input:
+    entity: proxy
+    base: 2.25
+    per: calls
+    load: 1
+    role: none
+    twin: haproxy.compression.count
+    each: 24000
+    sigma: 0.8
+    cases:
+      - when: *stats
+        per: none
+        base: 0
+  haproxy.compression.output:
+    entity: proxy
+    base: 2.25
+    per: calls
+    load: 1
+    role: none
+    twin: haproxy.compression.count
+    each: 6000
+    sigma: 0.8
+    cases:
+      - when: *stats
+        per: none
+        base: 0
+  haproxy.compression.bypass: {entity: proxy, value: 0}
+
+  # ---- The servers ---------------------------------------------------------
+  # chkfail: a check that times out while a pod is busy collecting garbage,
+  # two or three a day for each server; one alone does not take it down
+  # ("fall 3"). When the pods fail, so do their checks, up to one in two.
+  haproxy.failed_checks: {entity: server, model: rate, base: 0.00003, load: 0, surge: 0.25, role: errors}
+
+  # ---- The backend and its servers -----------------------------------------
+  # lbtot: roundrobin gives each server half of the requests.
+  haproxy.server_selected.total:
+    entity: backside
+    base: 3
+    per: calls
+    load: 1
+    role: none
+    weights: *halves
+  # cli_abrt: the user navigated away before the response was complete (the
+  # CD-- lines), the more often the longer it takes.
+  haproxy.clients.canceled:
+    entity: backside
+    base: 0.009
+    per: calls
+    load: 1
+    role: latency
+    weights: *halves
+  # What goes wrong, for a share of the requests that fail: econ (the pod
+  # refused the connection, one failure in twenty: the SC lines of the log)
+  # with wretr, the three retries each of them had first, and eresp (the pod
+  # closed the connection or never answered, three in twenty: the SH and sH
+  # lines).
+  haproxy.connections.errors:
+    entity: backside
+    base: 0.15
+    per: failures
+    load: 1
+    weights: *halves
+  haproxy.connections.retries:
+    entity: backside
+    base: 0.15
+    per: failures
+    load: 1
+    weights: *halves
+    twin: haproxy.connections.errors
+    each: 3
+  haproxy.responses.errors:
+    entity: backside
+    base: 0.45
+    per: failures
+    load: 1
+    weights: *halves
+  # wredis: no "option redispatch", so a retry goes to the same server.
+  haproxy.requests.redispatched: {entity: backside, value: 0}
+  # act, bck and weight: a server line without "backup" or "weight" is an
+  # active server of weight 1, up or down. The backend has as many as are
+  # up: two, and one at the odd scrape that finds a pod marked down while an
+  # incident makes them fail.
+  haproxy.active:
+    entity: backside
+    value: 1
+    cases:
+      - when: {haproxy.service_name: BACKEND}
+        model: level
+        base: 2
+        load: 0
+        noise: 0
+        min: 0
+        surge: -0.18
+        role: errors
+  haproxy.weight:
+    entity: backside
+    value: 1
+    twin: haproxy.active
+    cases:
+      - when: {haproxy.service_name: BACKEND}
+        model: level
+        base: 2
+        load: 0
+        noise: 0
+        min: 0
+        surge: -0.18
+        role: errors
+  haproxy.backup: {entity: backside, value: 0}
+  # downtime, in seconds: none. A pod that fails three checks in a row (the
+  # "is DOWN" line) is down for about six seconds, until two checks pass
+  # again; the two are not down together, so the backend never is.
+  haproxy.downtime:
+    entity: backside
+    model: rate
+    base: 0
+    load: 0
+    noise: 0
+    surge: 0.015
+    each: 6
+    sigma: 0.3
+    role: errors
+    cases:
+      - when: {haproxy.service_name: BACKEND}
+        surge: 0
+  # qcur: nothing waits unless the servers are at their maxconn, which only
+  # saturation brings them to. What cannot be served then waits in the
+  # backend's queue (not a server's: no request is tied to one): now and
+  # then a request, for a second or for the five of "timeout queue". (The
+  # receiver declares it a counter and reports the queue as it is, which
+  # goes up and down: `not_monotonic`.)
+  haproxy.requests.queued:
+    entity: backside
+    not_monotonic: true
+    value: 0
+    cases:
+      - when: {haproxy.service_name: BACKEND}
+        model: level
+        base: 0
+        load: 0
+        noise: 0
+        surge: 0.25
+        per: calls
+        role: saturation
+  # qtime, ctime, rtime, ttime: averages over the last 1024 requests that
+  # got a response, in milliseconds. No queueing while all is well, and
+  # 20 ms at the worst, when one request in fifty waits a second for a
+  # server; connections to the pods are reused, and a new one takes well
+  # under a millisecond; the pods answer in 44 ms (the Tr of the log), and
+  # the response is out within the next, but for the few the client aborts
+  # late.
+  haproxy.requests.average_time: {entity: backside, model: level, base: 0, load: 0, noise: 0, surge: 20, role: saturation}
+  haproxy.connections.average_time: {entity: backside, value: 0}
+  haproxy.responses.average_time: {entity: backside, model: level, base: 44, load: 0.15, noise: 0.06, role: latency}
+  haproxy.sessions.average: {entity: backside, model: level, base: 49, load: 0.15, noise: 0.06, role: latency, twin: haproxy.responses.average_time}
+
+logs:
+  # ---- The HTTP log ("option httplog"), as written to stdout ---------------
+  # client [accept date] frontend backend/server TR/Tw/Tc/Tr/Ta status bytes
+  # cookies termination-state actconn/feconn/beconn/srv_conn/retries
+  # srv_queue/backend_queue "request"
+  # What a field of the line says, the attribute parsed from it says too.
+  # A request a pod answered: the status is the one the service's span has,
+  # and the time about the span's.
+  - rate: 0.997
+    per: successes
+    severity: info
+    from_topology: {method: method, path: path, status: status}
+    # Tr, in milliseconds: about what the request takes the service.
+    cases:
+      - values: {ms: "{seconds*1000}"}
+    rows:
+      - {method: GET, path: /, status: "200", ms: "40"}
+      - {method: GET, path: "/products/{int:1000:99999}", status: "200", ms: "60"}
+      - {method: POST, path: /cart/items, status: "201", ms: "80"}
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ be_frontend/{pick:frontend-1|frontend-2} 0/0/0/{tr=took:{ms}:0.5:0}/{tr} {status} {size} - - ---- {fc=int:16:31}/{fc}/{pick:1|1|1|2|2|3}/{pick:0|0|1}/0 0/0 "{method} {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "{status}"
+      http.response.size: "{size=lognorm:5000:0.9:0}"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+
+  # A request for www.shop.example.com, which "http-request redirect prefix"
+  # sends on to the bare name: 301 from HAProxy itself, termination state
+  # LR, no server, and no service sees it.
+  - rate: 0.05
+    per: calls
+    severity: info
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ fe_https/<NOSRV> 0/-1/-1/-1/0 301 {size} - - LR-- {fc=int:16:31}/{fc}/0/0/0 0/0 "GET {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: GET
+      url.path: "{path=pick:/|/|/|/|/search|/cart|/favicon.ico}"
+      http.response.status_code: "301"
+      http.response.size: "{size=int:96:110}"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+
+  # The user left while the response was on its way: termination state CD,
+  # and fewer bytes than the response had. More of them when the answers are
+  # slow.
+  - rate: 0.003
+    per: calls
+    role: latency
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /search}
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ be_frontend/{pick:frontend-1|frontend-2} 0/0/0/{int:9:74}/{int:90:2400} 200 {size} - - CD-- {fc=int:16:31}/{fc}/{pick:1|1|1|2|2|3}/{pick:0|0|1}/0 0/0 "{method} {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "200"
+      http.response.size: "{size=int:1448:23168}"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+
+  # A scanner turned away by "http-request deny", at any hour: 403 from
+  # HAProxy itself, termination state PR, no server.
+  - rate: 0.002
+    load: 0
+    severity: info
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ fe_https/<NOSRV> 0/-1/-1/-1/0 403 192 - - PR-- {fc=int:16:31}/{fc}/0/0/0 0/0 "GET {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: GET
+      url.path: "{path=pick:/.env|/wp-login.php|/.git/config|/phpmyadmin/|/xmlrpc.php|/admin/}"
+      http.response.status_code: "403"
+      http.response.size: "192"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+
+  # A connection that sent no request before "timeout http-request".
+  - rate: 0.002
+    per: calls
+    severity: info
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ fe_https/<NOSRV> -1/-1/-1/-1/{int:10000:10002} 408 217 - - cR-- {fc=int:16:31}/{fc}/0/0/0 0/0 "<BADREQ>"'
+    attrs:
+      log.file.name: haproxy.log
+      http.response.status_code: "408"
+      http.response.size: "217"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+
+  # The collector reading the stats page, once a scrape, from its pod.
+  - rate: 0.0167
+    load: 0
+    severity: info
+    body: '10.244.1.17:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] stats stats/<STATS> 0/0/0/0/0 200 {size} - - LR-- {fc=int:16:31}/1/0/0/0 0/0 "GET /stats;csv HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: GET
+      url.path: "/stats;csv"
+      http.response.status_code: "200"
+      http.response.size: "{size=int:3270:3330}"
+      client.address: 10.244.1.17
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+
+  # What a failing request looks like from here: a 5xx for every request
+  # that fails in the traces, on the route that failed. Rare while all is
+  # well; when an incident makes the services fail, exactly as many more.
+  # Four times in five the pod answered, with the 500 its span has.
+  - rate: 0.8
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path, status: error_status}
+    cases:
+      - values: {ms: "{seconds*1000}"}
+    rows:
+      - {method: GET, path: /, status: "500", ms: "40"}
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ be_frontend/{pick:frontend-1|frontend-2} 0/0/0/{tr=took:{ms}:0.6:0}/{tr} {status} {size} - - ---- {fc=int:16:31}/{fc}/{pick:1|2|2|3}/{pick:0|1}/0 0/0 "{method} {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "{status}"
+      http.response.size: "{size=int:236:428}"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+  # One in ten it closed the connection without a response: 502, termination
+  # state SH.
+  - rate: 0.1
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ be_frontend/{pick:frontend-1|frontend-2} 0/0/0/-1/{int:2:48} 502 209 - - SH-- {fc=int:16:31}/{fc}/{pick:1|2|2|3}/{pick:0|1}/0 0/0 "{method} {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "502"
+      http.response.size: "209"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+  # One in twenty it refused the connection, three retries a second apart:
+  # 503, SC.
+  - rate: 0.05
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ be_frontend/{pick:frontend-1|frontend-2} 0/0/-1/-1/{int:3001:3009} 503 217 - - SC-- {fc=int:16:31}/{fc}/{pick:1|2|2|3}/{pick:0|1}/3 0/0 "{method} {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "503"
+      http.response.size: "217"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+  # And one in twenty it did not answer within "timeout server": 504, sH.
+  - rate: 0.05
+    per: failures
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ be_frontend/{pick:frontend-1|frontend-2} 0/0/0/-1/{int:30000:30003} 504 198 - - sH-- {fc=int:16:31}/{fc}/{pick:1|2|2|3}/{pick:0|1}/0 0/0 "{method} {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "504"
+      http.response.size: "198"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+
+  # Only when the pods are saturated, and their servers at maxconn: a
+  # request that waited in the backend's queue for a server (the second
+  # time, Tw, and the queue it found, last on the line)...
+  # (These two are HAProxy's own, on top of the lines above: one request in
+  # fifty and one in eighty of a saturated minute.)
+  - rate: 0
+    surge: 0.02
+    per: calls
+    role: saturation
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ be_frontend/{pick:frontend-1|frontend-2} {pick:0/212/0/38/250|0/1340/0/61/1401|0/487/0/29/516|0/2918/1/44/2963|0/96/0/117/213|0/760/0/52/812|0/1675/0/33/1708|0/344/0/83/427} 200 {size} - - ---- {fc=int:300:420}/{fc}/{int:200:203}/100/0 0/{int:1:4} "{method} {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "200"
+      http.response.size: "{size=lognorm:5000:0.9:0}"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+  # ...and one that waited out "timeout queue" without getting one: 503, sQ.
+  # It never reached a pod, so no service has a span of it.
+  - rate: 0
+    surge: 0.0125
+    per: calls
+    role: saturation
+    severity: info
+    from_topology: {method: method, path: path}
+    rows:
+      - {method: GET, path: /}
+    body: '{peer}:{cport} [{time:day}/{time:mon}/{time:year}:{time:hms}.{time:ms}] fe_https~ be_frontend/<NOSRV> 0/{tw=int:5000:5004}/-1/-1/{tw} 503 217 - - sQ-- {fc=int:300:420}/{fc}/{int:200:203}/0/0 0/{int:1:4} "{method} {path} HTTP/1.1"'
+    attrs:
+      log.file.name: haproxy.log
+      http.request.method: "{method}"
+      url.path: "{path}"
+      http.response.status_code: "503"
+      http.response.size: "217"
+      client.address: "{peer=ip}"
+      client.port: "{cport=int:32768:60999}"
+      network.protocol.version: "1.1"
+
+  # ---- The process's own messages, on stderr -------------------------------
+  # "option log-health-checks": a check that fails, and the one two seconds
+  # later that passes. Two or three a day for each server; when an incident
+  # makes the pods fail, a stream of them...
+  - rate: 0.00006
+    load: 0
+    role: errors
+    surge: 0.5
+    severity: warn
+    body: '[WARNING]  (8) : Health check for server be_frontend/{pick:frontend-1|frontend-2} failed, reason: {reason}, check duration: {took}ms, status: {left}/3 UP.'
+    rows:
+      - {reason: Layer7 timeout, took: "2001", left: "2"}
+      - {reason: Layer7 timeout, took: "2001", left: "2"}
+      - {reason: Layer7 timeout, took: "2002", left: "1"}
+      - {reason: Layer4 timeout, took: "2001", left: "2"}
+      - {reason: 'Layer7 wrong status, code: 503, info: "Service Unavailable"', took: "{int:1:4}", left: "2"}
+      - {reason: 'Layer7 wrong status, code: 503, info: "Service Unavailable"', took: "{int:1:4}", left: "1"}
+    attrs: {log.file.name: haproxy.log}
+  - rate: 0.00006
+    load: 0
+    role: errors
+    surge: 0.3
+    severity: warn
+    body: '[WARNING]  (8) : Health check for server be_frontend/{pick:frontend-1|frontend-2} succeeded, reason: Layer7 check passed, code: 200, check duration: {int:1:4}ms, status: 3/3 UP.'
+    attrs: {log.file.name: haproxy.log}
+  # ...and now and then three failures in a row: the pod is marked down, and
+  # up again a few seconds later.
+  - rate: 0
+    load: 0
+    surge: 0.03
+    role: errors
+    severity: warn
+    body: '[WARNING]  (8) : Server be_frontend/{pick:frontend-1|frontend-2} is DOWN, reason: {reason}, check duration: {took}ms. 1 active and 0 backup servers left. {int:0:2} sessions active, 0 requeued, 0 remaining in queue.'
+    rows:
+      - {reason: Layer7 timeout, took: "2001"}
+      - {reason: Layer7 timeout, took: "2002"}
+      - {reason: Layer4 timeout, took: "2001"}
+      - {reason: 'Layer7 wrong status, code: 503, info: "Service Unavailable"', took: "{int:1:4}"}
+    attrs: {log.file.name: haproxy.log}
+  - rate: 0
+    load: 0
+    surge: 0.03
+    role: errors
+    severity: warn
+    body: '[WARNING]  (8) : Server be_frontend/{pick:frontend-1|frontend-2} is UP, reason: Layer7 check passed, code: 200, check duration: {int:1:4}ms. 2 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.'
+    attrs: {log.file.name: haproxy.log}

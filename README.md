@@ -2,15 +2,16 @@
 
 # About
 
-A program for replaying OTel data into ClickHouse and simulating concurrent user queries against it. Five independent modes can be run in any combination:
+A program for replaying OTel data into ClickHouse and simulating concurrent user queries against it. Six independent modes can be run in any combination:
 
 - **disk** — reads `.native`/`.native.zst` files from disk and feeds them to the insert workers
 - **generate** — generates synthetic OTel data (logs, traces, or profiles) from a code-defined profile and feeds it to the insert workers
+- **otelsim** — simulates a whole system and generates its OpenTelemetry metrics, logs and traces, covering the semantic conventions and the Collector's receivers, for the insert workers or the OTLP exporter
 - **insert** — inserts data into ClickHouse via ch-go
 - **metric_gen**: synthesizes OTLP metrics (all five types) and exports them over gRPC to an OTel collector endpoint
 - **user** — simulates concurrent users running parameterized queries against ClickHouse
 
-`disk` and `generate` are mutually exclusive data sources — enable one or the other. Each mode is independently toggled via `enabled` in the config. You can run `generate` + `insert` to load synthetic data, `disk` + `insert` to replay existing data, or `user` alone against an already-populated table. `metric_gen` is self-contained (it has its own generator and OTLP exporter) and can run alone or alongside `user`.
+`disk`, `generate` and `otelsim` are mutually exclusive data sources — enable one of them. Each mode is independently toggled via `enabled` in the config. You can run `generate` + `insert` to load synthetic data, `disk` + `insert` to replay existing data, `otelsim` + `insert` to fill ClickStack's tables with a realistic system, or `user` alone against an already-populated table. `metric_gen` is self-contained (it has its own generator and OTLP exporter) and can run alone or alongside `user`.
 
 ([development blog post](https://clickhouse.com/blog/building-clickcannon-a-tool-for-benchmark-clickhouse))
 
@@ -41,6 +42,14 @@ The config path can also be set via environment variable:
 CLICKCANNON_CONFIG=my-config.yaml go run clickcannon
 ```
 
+Values in the config can come from the environment too: `${NAME}` is replaced by the variable's value (the config is refused if it is not set) and `${NAME:-default}` falls back to a default. Quote a reference whose value is text:
+```yaml
+insert:
+  clickhouse:
+    address: "${CLICKHOUSE_ADDRESS}"
+    password: "${CLICKHOUSE_PASSWORD:-}"
+```
+
 By default a random UUID is generated as the run ID each time the program starts. To set a specific run ID, set `CLICKCANNON_RUN_ID`:
 ```sh
 CLICKCANNON_RUN_ID=my-run-id go run clickcannon --config my-config.yaml
@@ -48,7 +57,7 @@ CLICKCANNON_RUN_ID=my-run-id go run clickcannon --config my-config.yaml
 
 # Data Sources
 
-ClickCannon supports two data sources: disk replay and synthetic generation. Use one or the other.
+ClickCannon supports three data sources: disk replay, synthetic generation from a profile, and the OpenTelemetry simulator. Use one of them.
 
 ## Generate (synthetic data)
 
@@ -89,6 +98,49 @@ Generators available: `Pool/V`, `Const`, `RandStr(n).Prefix(p)`, `Hex(n).Prefix(
 When generating traces, each worker independently produces complete traces with correlated `TraceId`/`SpanId`/`ParentSpanId` hierarchies. When generating profiles, each worker produces whole profiles — many unique-stack sample rows sharing a `ProfileId`, timestamp, duration, period, and resource attributes — where each row carries a random-depth call stack (function/file/mapping names, addresses, line numbers) and per-sample attributes. All randomness is seeded from `app.seed` for reproducible runs.
 
 `profiles` is supported by the disk, generate, and insert pipelines only — the otel export sink does not support it.
+
+## otelsim (OpenTelemetry simulator)
+
+`generate` produces rows of a given shape as fast as possible. `otelsim` produces telemetry that reads like a real system's: fourteen services calling each other, the cluster and hosts they run on, the databases, brokers and model providers they use, with the same pod, host and service names in the metrics, the logs and the traces, daily and weekly traffic, and incidents that show up in every signal at once.
+
+What it can emit comes from a catalog generated from the OpenTelemetry specifications: the semantic conventions, their GenAI registry and the metadata of every Collector receiver, about 2,000 metrics in 73 units (`kafka`, `postgresql`, `host`, `kubernetes`, `http`, `jvm`, `gen_ai`, ...). A YAML spec lists every unit and every metric, all switched on; switch off a unit, or single metrics of it, by changing `true` to `false`.
+
+```sh
+./clickcannon otelsim init                      # writes otelsim.yaml: everything listed, all on
+./clickcannon otelsim plan otelsim.yaml         # units, time series and rows per second it would generate
+./clickcannon otelsim sample --unit kafka       # what a unit's metrics and logs look like
+./clickcannon otelsim sample --trace "POST /checkout"
+```
+
+```yaml
+app:
+  log_level: info
+  log_to_console: true
+otelsim:
+  enabled: true
+  spec: otelsim.yaml
+  create_tables: true     # ClickStack's table definitions
+insert:
+  enabled: true
+  threads: 4
+  batch_size: 100000
+  clickhouse:
+    address: localhost:9000
+    database: otelsim
+```
+
+The run backfills the history the spec asks for (24 hours by default) as fast as ClickHouse takes it, then keeps generating in real time. Enable `otel` instead of `insert` to send the same data as OTLP to a collector, or neither for a dry run that only measures. A spec, a seed and a time window always give the same data, whatever the number of threads and whichever sink.
+
+The `otelsim` target of the Dockerfile builds an image that runs it into ClickHouse from environment variables alone: the address and credentials, the database and table names, the request rate, the metric interval, the retention. Its defaults are the database `otelsim`, 500 requests a second, metrics every 10 seconds and seven days' retention.
+
+```sh
+docker build --target otelsim -t clickcannon-otelsim .
+docker run --rm -e CLICKHOUSE_ADDRESS=host:9440 -e CLICKHOUSE_PASSWORD clickcannon-otelsim
+```
+
+A scheduled workflow (`.github/workflows/otelsim-sync.yml`, or `go run ./cmd/otelsim-sync` by hand) regenerates the catalog from the newest upstream releases and reports what changed; `clickcannon otelsim upgrade` then adds what is new to a spec without touching its choices.
+
+See [docs/otelsim/README.md](docs/otelsim/README.md) for the spec, the commands, the run options and the image, [docs/otelsim/overlays.md](docs/otelsim/overlays.md) for how a unit's behaviour is described, and [docs/otelsim/DESIGN.md](docs/otelsim/DESIGN.md) for how it works.
 
 ## Metric generator (OTLP metrics)
 

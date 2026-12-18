@@ -23,6 +23,12 @@ type Config struct {
 
 	Traces   TracesConfig   `yaml:"traces"`
 	Profiles ProfilesConfig `yaml:"profiles"`
+	Logs     LogsConfig     `yaml:"logs"`
+}
+
+// LogsConfig holds log-specific generation parameters.
+type LogsConfig struct {
+	JSONBody bool `yaml:"json_body"`
 }
 
 // TracesConfig holds trace-tree shape parameters used by the traces filler.

@@ -47,6 +47,11 @@ generate:
   # generate.RegisterProfile("<name>", ...) from init() and reference it here.
   # profile: otel_demo
 
+  # Log-specific settings (only used when data_type: logs)
+  logs:
+    # Format log Body as a JSON object instead of a plain message string
+    json_body: false
+
   # Trace-specific settings (only used when data_type: traces)
   traces:
     # Number of spans per trace (uniform random between min and max)

@@ -70,7 +70,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 
 	switch s.dataType {
 	case "logs":
-		logsFiller = NewLogsFiller(profile)
+		logsFiller = NewLogsFiller(profile, s.cfg.Logs)
 	case "traces":
 		tracesFiller = NewTracesFiller(profile, s.cfg.Traces)
 	case "profiles":

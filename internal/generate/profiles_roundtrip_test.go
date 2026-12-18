@@ -2,6 +2,7 @@ package generate
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"clickcannon/internal/block"
@@ -112,4 +113,45 @@ func equalUint64s(a, b []uint64) bool {
 		}
 	}
 	return true
+}
+
+func TestLogsFillerJSONBody(t *testing.T) {
+	p, err := GetProfile("otel_demo")
+	if err != nil {
+		t.Fatalf("GetProfile: %v", err)
+	}
+
+	filler := NewLogsFiller(p, LogsConfig{JSONBody: true})
+	cols := NewGenLogsColumns()
+	rng := NewRng("logs-json-test", 0)
+	const n = 20
+	if got := filler.Fill(context.Background(), rng, cols, n); got != n {
+		t.Fatalf("Fill wrote %d rows, want %d", got, n)
+	}
+
+	for i := 0; i < n; i++ {
+		body := cols.Body.Row(i)
+		var m map[string]any
+		if err := json.Unmarshal([]byte(body), &m); err != nil {
+			t.Fatalf("row %d invalid JSON %q: %v", i, body, err)
+		}
+		if got, want := m["level"], cols.SeverityText.Row(i); got != want {
+			t.Fatalf("row %d level = %v, want %q", i, got, want)
+		}
+		if got, want := m["service"], cols.ServiceName.Row(i); got != want {
+			t.Fatalf("row %d service = %v, want %q", i, got, want)
+		}
+		if got, want := m["trace_id"], cols.TraceID.Row(i); got != want {
+			t.Fatalf("row %d trace_id = %v, want %q", i, got, want)
+		}
+		if got, want := m["span_id"], cols.SpanID.Row(i); got != want {
+			t.Fatalf("row %d span_id = %v, want %q", i, got, want)
+		}
+		if m["msg"] == "" {
+			t.Fatalf("row %d msg is empty", i)
+		}
+		if len(cols.LogAttributes.Row(i)) != 0 {
+			t.Fatalf("row %d expected empty LogAttributes when json_body is enabled, got %d", i, len(cols.LogAttributes.Row(i)))
+		}
+	}
 }

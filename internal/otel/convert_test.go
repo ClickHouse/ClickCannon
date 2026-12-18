@@ -20,7 +20,7 @@ func TestConvertLogsFromGenerate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetProfile: %v", err)
 	}
-	filler := generate.NewLogsFiller(prof)
+	filler := generate.NewLogsFiller(prof, generate.LogsConfig{})
 	cols := generate.NewGenLogsColumns()
 	rng := generate.NewRng("seed", 0)
 

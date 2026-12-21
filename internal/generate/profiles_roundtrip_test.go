@@ -2,6 +2,7 @@ package generate
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"clickcannon/internal/block"
@@ -112,4 +113,83 @@ func equalUint64s(a, b []uint64) bool {
 		}
 	}
 	return true
+}
+
+func TestLogsFillerJSONBody(t *testing.T) {
+	p, err := GetProfile("otel_demo")
+	if err != nil {
+		t.Fatalf("GetProfile: %v", err)
+	}
+
+	filler := NewLogsFiller(p, LogsConfig{JSONBody: true})
+	cols := NewGenLogsColumns()
+	rng := NewRng("logs-json-test", 0)
+	const n = 20
+	if got := filler.Fill(context.Background(), rng, cols, n); got != n {
+		t.Fatalf("Fill wrote %d rows, want %d", got, n)
+	}
+
+	for i := 0; i < n; i++ {
+		body := cols.Body.Row(i)
+		var m map[string]any
+		if err := json.Unmarshal([]byte(body), &m); err != nil {
+			t.Fatalf("row %d invalid JSON %q: %v", i, body, err)
+		}
+		if got, want := m["level"], cols.SeverityText.Row(i); got != want {
+			t.Fatalf("row %d level = %v, want %q", i, got, want)
+		}
+		if got, want := m["service"], cols.ServiceName.Row(i); got != want {
+			t.Fatalf("row %d service = %v, want %q", i, got, want)
+		}
+		if got, want := m["trace_id"], cols.TraceID.Row(i); got != want {
+			t.Fatalf("row %d trace_id = %v, want %q", i, got, want)
+		}
+		if got, want := m["span_id"], cols.SpanID.Row(i); got != want {
+			t.Fatalf("row %d span_id = %v, want %q", i, got, want)
+		}
+		if m["msg"] == "" {
+			t.Fatalf("row %d msg is empty", i)
+		}
+		if len(cols.LogAttributes.Row(i)) != 0 {
+			t.Fatalf("row %d expected empty LogAttributes when json_body is enabled, got %d", i, len(cols.LogAttributes.Row(i)))
+		}
+	}
+}
+
+func TestSampleRowsPerBlock(t *testing.T) {
+	cfg := Config{
+		Enabled:              true,
+		Threads:              1,
+		RowsPerBlock:         1000,
+		BlockJitter:          0.2,
+		BlockBurstChance:     0.1,
+		BlockBurstMultiplier: 4,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if got, want := cfg.MaxRowsPerBlock(), 4800; got != want {
+		t.Fatalf("MaxRowsPerBlock = %d, want %d", got, want)
+	}
+
+	rngA := NewRng("seed:block", 0)
+	rngB := NewRng("seed:block", 0)
+	var sawNormal, sawBurst bool
+	for i := 0; i < 200; i++ {
+		n := cfg.SampleRowsPerBlock(rngA)
+		if n2 := cfg.SampleRowsPerBlock(rngB); n != n2 {
+			t.Fatalf("iter %d: non-deterministic sample %d != %d", i, n, n2)
+		}
+		switch {
+		case n >= 800 && n <= 1200:
+			sawNormal = true
+		case n >= 3200 && n <= 4800:
+			sawBurst = true
+		default:
+			t.Fatalf("iter %d: sample %d outside [800,1200] and [3200,4800]", i, n)
+		}
+	}
+	if !sawNormal || !sawBurst {
+		t.Fatalf("expected both normal and burst samples (sawNormal=%v, sawBurst=%v)", sawNormal, sawBurst)
+	}
 }

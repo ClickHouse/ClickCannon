@@ -335,3 +335,25 @@ func (g *MapGen) Generate(rng *Rng) map[string]string {
 	}
 	return m
 }
+
+// AppendJSON appends each sampled entry as ,"key":"val" directly to buf.
+func (g *MapGen) AppendJSON(buf []byte, rng *Rng) []byte {
+	if g == nil {
+		return buf
+	}
+	for i := range g.entries {
+		e := &g.entries[i]
+		if rng.Float64() >= e.prob {
+			continue
+		}
+		key := e.fixedKey
+		if e.keyPfx != "" {
+			key = e.keyPfx + rng.HexString(e.suffixLen)
+		}
+		buf = append(buf, ',')
+		buf = strconv.AppendQuote(buf, key)
+		buf = append(buf, ':')
+		buf = strconv.AppendQuote(buf, e.valueGen.Generate(rng))
+	}
+	return buf
+}

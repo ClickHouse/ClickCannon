@@ -59,11 +59,17 @@ generate:
   enabled: true
   threads: 8
   rows_per_block: 8192
+  block_jitter: 0
+  block_burst_chance: 0
+  block_burst_multiplier: 1
   rows_per_second: 0  # 0 = unlimited
   reuse_blocks: true
   block_retirement_uses: 50
   # Name of a code-defined profile. Defaults to otel_demo.
   profile: otel_demo
+  # Log-specific settings (only used when data_type: logs)
+  logs:
+    json_body: false
   # Trace-specific settings (only used when data_type: traces)
   traces:
     spans_per_trace_min: 3

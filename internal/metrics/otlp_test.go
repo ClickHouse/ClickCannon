@@ -676,3 +676,26 @@ func TestOTLPConfigValidate(t *testing.T) {
 		t.Fatal("metrics config without clickhouse_dsn or otlp must fail validation")
 	}
 }
+
+func TestMetricsQueueDropTracking(t *testing.T) {
+	w := &Worker{
+		log:          slog.New(slog.DiscardHandler),
+		metricsQueue: make(chan Entry, 1),
+		metrics:      make(map[metricKey]uint64),
+		blockPool:    block.NewGarbageBlockPool(func() block.SharedColumns { return nil }),
+		blockQueue:   make(chan block.SharedColumns, 1),
+	}
+
+	w.IncrementMetric(InsertRowsTotal, 1) // fills queue
+	w.IncrementMetric(InsertRowsTotal, 1) // dropped
+	w.SetMetric(ActiveInserters, 2)       // dropped
+
+	w.collectInternalMetrics()
+
+	if got := w.droppedTotal.Load(); got != 2 {
+		t.Fatalf("droppedTotal = %d, want 2", got)
+	}
+	if got := w.lastLogDropped; got != 2 {
+		t.Fatalf("lastLogDropped = %d, want 2", got)
+	}
+}

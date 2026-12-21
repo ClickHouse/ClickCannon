@@ -13,17 +13,18 @@ import (
 
 // worker generates synthetic data blocks and pushes them to the insert queue.
 type worker struct {
-	id           int
-	idStr        string
-	log          *slog.Logger
-	rng          *Rng
-	blockPool    block.Pool
-	insertQueue  chan<- block.SharedColumns
-	metrics      metrics.Store
-	limiter      *rate.Limiter // nil if unlimited
-	rowsPerBlock int
-	dataType     string
-	passthrough  bool // when true, blocks are released immediately (benchmarks generation throughput)
+	id          int
+	idStr       string
+	log         *slog.Logger
+	rng         *Rng
+	blockRng    *Rng
+	blockPool   block.Pool
+	insertQueue chan<- block.SharedColumns
+	metrics     metrics.Store
+	limiter     *rate.Limiter // nil if unlimited
+	cfg         *Config
+	dataType    string
+	passthrough bool // when true, blocks are released immediately (benchmarks generation throughput)
 
 	logsFiller     *LogsFiller
 	tracesFiller   *TracesFiller
@@ -44,9 +45,11 @@ func (w *worker) Run(ctx context.Context) error {
 		default:
 		}
 
+		rowsPerBlock := w.cfg.SampleRowsPerBlock(w.blockRng)
+
 		// Rate limit: wait for permission to generate a block
 		if w.limiter != nil {
-			if err := w.limiter.WaitN(ctx, w.rowsPerBlock); err != nil {
+			if err := w.limiter.WaitN(ctx, rowsPerBlock); err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}
@@ -65,32 +68,32 @@ func (w *worker) Run(ctx context.Context) error {
 				w.blockPool.Release(cols)
 				return fmt.Errorf("expected *GenLogsColumns, got %T", cols)
 			}
-			rowsFilled = w.logsFiller.Fill(ctx, w.rng, logCols, w.rowsPerBlock)
+			rowsFilled = w.logsFiller.Fill(ctx, w.rng, logCols, rowsPerBlock)
 		case "traces":
 			traceCols, ok := cols.(*GenTracesColumns)
 			if !ok {
 				w.blockPool.Release(cols)
 				return fmt.Errorf("expected *GenTracesColumns, got %T", cols)
 			}
-			rowsFilled = w.tracesFiller.Fill(ctx, w.rng, traceCols, w.rowsPerBlock)
+			rowsFilled = w.tracesFiller.Fill(ctx, w.rng, traceCols, rowsPerBlock)
 		case "profiles":
 			profileCols, ok := cols.(*GenProfilesColumns)
 			if !ok {
 				w.blockPool.Release(cols)
 				return fmt.Errorf("expected *GenProfilesColumns, got %T", cols)
 			}
-			rowsFilled = w.profilesFiller.Fill(ctx, w.rng, profileCols, w.rowsPerBlock)
+			rowsFilled = w.profilesFiller.Fill(ctx, w.rng, profileCols, rowsPerBlock)
 		}
 
 		// Partial fill from cancellation — discard the block
-		if rowsFilled < w.rowsPerBlock {
+		if rowsFilled < rowsPerBlock {
 			w.blockPool.Release(cols)
 			return nil
 		}
 
-		w.metrics.IncrementMetric(metrics.GenerateRowsTotal, uint64(w.rowsPerBlock))
+		w.metrics.IncrementMetric(metrics.GenerateRowsTotal, uint64(rowsPerBlock))
 		w.metrics.IncrementMetric(metrics.GenerateBlocksTotal, 1)
-		w.metrics.IncrementMetricWithAttr(metrics.GenerateRowsWorkerTotal, uint64(w.rowsPerBlock), "worker_id", w.idStr)
+		w.metrics.IncrementMetricWithAttr(metrics.GenerateRowsWorkerTotal, uint64(rowsPerBlock), "worker_id", w.idStr)
 
 		if w.passthrough {
 			w.blockPool.Release(cols)

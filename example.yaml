@@ -35,6 +35,12 @@ generate:
   threads: 2
   # How many rows to generate per block before pushing to the insert queue
   rows_per_block: 10000
+  # Optional uniform +/- fraction applied to rows_per_block (e.g. 0.2 = +/-20%). Must be in [0, 1).
+  block_jitter: 0
+  # Optional per-block probability [0, 1] of multiplying the (jittered) block size by block_burst_multiplier.
+  block_burst_chance: 0
+  # Multiplier (>= 1) applied when a block bursts.
+  block_burst_multiplier: 1
   # Rate limit in rows per second across all threads. 0 = unlimited.
   rows_per_second: 10000
   # Block reuse settings (same concept as disk.reuse_blocks)

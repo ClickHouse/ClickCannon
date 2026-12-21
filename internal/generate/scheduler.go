@@ -81,7 +81,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 
 	var limiter *rate.Limiter
 	if s.cfg.RowsPerSecond > 0 {
-		limiter = rate.NewLimiter(rate.Limit(s.cfg.RowsPerSecond), s.cfg.RowsPerBlock)
+		limiter = rate.NewLimiter(rate.Limit(s.cfg.RowsPerSecond), s.cfg.MaxRowsPerBlock())
 		s.log.Info("rate limiting enabled", "rows_per_second", s.cfg.RowsPerSecond)
 	} else {
 		s.log.Info("rate limiting disabled (unlimited)")
@@ -94,11 +94,12 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			idStr:          strconv.Itoa(i),
 			log:            s.log,
 			rng:            NewRng(s.seed, i),
+			blockRng:       NewRng(s.seed+":block", i),
 			blockPool:      s.blockPool,
 			insertQueue:    s.insertQueue,
 			metrics:        s.metrics,
 			limiter:        limiter,
-			rowsPerBlock:   s.cfg.RowsPerBlock,
+			cfg:            s.cfg,
 			dataType:       s.dataType,
 			passthrough:    s.passthrough,
 			logsFiller:     logsFiller,

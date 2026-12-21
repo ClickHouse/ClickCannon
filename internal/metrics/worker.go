@@ -8,6 +8,7 @@ import (
 	"maps"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,10 +40,13 @@ type Worker struct {
 	blockPool  block.Pool
 	blockQueue chan block.SharedColumns
 
-	metricsQueue chan Entry
-	mu           sync.Mutex
-	metrics      map[metricKey]uint64
-	pointMetrics []Entry
+	metricsQueue   chan Entry
+	droppedTotal   atomic.Uint64
+	lastLogDropped uint64
+	pushInFlight   atomic.Bool
+	mu             sync.Mutex
+	metrics        map[metricKey]uint64
+	pointMetrics   []Entry
 
 	// otlp is the optional OTLP exporter for the self-metrics, additive to the
 	// ClickHouse perf sink. Nil when disabled.
@@ -171,16 +175,25 @@ func (w *Worker) Run(ctx context.Context) error {
 		case m := <-w.metricsQueue:
 			w.applyMetricEntry(m)
 		case <-otlpTickerC:
+			w.drainQueue()
 			w.collectInternalMetrics()
 			w.otlp.export(ctx, w.snapshotCumulative())
 		case <-ticker.C:
+			w.drainQueue()
 			w.collectInternalMetrics()
 
 			if w.insertSQL != "" {
-				snapshot, pointSnapshot := w.snapshotAndReset()
-				if err := w.pushMetrics(ctx, snapshot, pointSnapshot); err != nil {
-					w.log.Error("failed to push metrics", "err", err)
+				if !w.pushInFlight.CompareAndSwap(false, true) {
+					w.log.Warn("previous clickhouse metrics push still in flight, skipping tick")
+					continue
 				}
+				snapshot, pointSnapshot := w.snapshotAndReset()
+				go func() {
+					defer w.pushInFlight.Store(false)
+					if err := w.pushMetrics(ctx, snapshot, pointSnapshot); err != nil {
+						w.log.Error("failed to push metrics", "err", err)
+					}
+				}()
 			} else {
 				w.resetMetrics()
 			}
@@ -247,6 +260,12 @@ func (w *Worker) collectInternalMetrics() {
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err == nil {
 		cpuUser = uint64(ru.Utime.Nano())
 		cpuSys = uint64(ru.Stime.Nano())
+	}
+
+	dropped := w.droppedTotal.Load()
+	if dropped > w.lastLogDropped {
+		w.log.Warn("metrics queue full, dropped entries", "dropped", dropped-w.lastLogDropped, "dropped_total", dropped)
+		w.lastLogDropped = dropped
 	}
 
 	w.mu.Lock()
@@ -364,50 +383,46 @@ func (w *Worker) mergeAttributes(pointAttr map[string]string) map[string]string 
 	return merged
 }
 
-func (w *Worker) IncrementMetric(name Name, delta uint64) {
+func (w *Worker) enqueue(e Entry) {
 	select {
-	case w.metricsQueue <- Entry{
-		Mode:  EntryModeIncrement,
-		Name:  name,
-		Value: delta,
-	}:
+	case w.metricsQueue <- e:
 	default:
+		w.droppedTotal.Add(1)
 	}
 }
 
+func (w *Worker) IncrementMetric(name Name, delta uint64) {
+	w.enqueue(Entry{
+		Mode:  EntryModeIncrement,
+		Name:  name,
+		Value: delta,
+	})
+}
+
 func (w *Worker) IncrementMetricWithAttr(name Name, delta uint64, attrKey, attrValue string) {
-	select {
-	case w.metricsQueue <- Entry{
+	w.enqueue(Entry{
 		Mode:      EntryModeIncrement,
 		Name:      name,
 		AttrKey:   attrKey,
 		AttrValue: attrValue,
 		Value:     delta,
-	}:
-	default:
-	}
+	})
 }
 
 func (w *Worker) DecrementMetric(name Name, delta uint64) {
-	select {
-	case w.metricsQueue <- Entry{
+	w.enqueue(Entry{
 		Mode:  EntryModeDecrement,
 		Name:  name,
 		Value: delta,
-	}:
-	default:
-	}
+	})
 }
 
 func (w *Worker) SetMetric(name Name, value uint64) {
-	select {
-	case w.metricsQueue <- Entry{
+	w.enqueue(Entry{
 		Mode:  EntryModeSet,
 		Name:  name,
 		Value: value,
-	}:
-	default:
-	}
+	})
 }
 
 func (w *Worker) GetMetric(name Name) uint64 {
@@ -418,26 +433,20 @@ func (w *Worker) GetMetric(name Name) uint64 {
 }
 
 func (w *Worker) AddMetricPoint(name Name, value uint64) {
-	select {
-	case w.metricsQueue <- Entry{
+	w.enqueue(Entry{
 		Mode:      EntryModePoint,
 		Timestamp: time.Now(),
 		Name:      name,
 		Value:     value,
-	}:
-	default:
-	}
+	})
 }
 
 func (w *Worker) AddMetricPointWithAttributes(name Name, value uint64, attributes map[string]string) {
-	select {
-	case w.metricsQueue <- Entry{
+	w.enqueue(Entry{
 		Mode:       EntryModePoint,
 		Timestamp:  time.Now(),
 		Name:       name,
 		Attributes: attributes,
 		Value:      value,
-	}:
-	default:
-	}
+	})
 }
